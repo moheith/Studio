@@ -1,8 +1,9 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react'
 import {
-  Play, Search, Plus, ArrowLeft, Layers, Heart,
+  Play, Search, Plus, Layers, Heart,
   Gamepad2, X, Compass, BookOpen, ChevronLeft, ChevronRight,
-  ArrowUpRight, Mail, Flame, Clock, SortAsc
+  ArrowUpRight, Mail, Flame, Clock, SortAsc, Shuffle, Menu,
+  ArrowRight, GitFork, Sparkles, Home,
 } from 'lucide-react'
 import type { Game, User, Page } from '../types'
 import ProfileMenu from '../components/ProfileMenu'
@@ -23,6 +24,18 @@ interface ArcadePageProps {
   toast: string
 }
 
+function genreAccentClass(genre: string): string {
+  const g = (genre || 'ARCADE').toUpperCase()
+  if (g.includes('3D') || g.includes('WEBGL') || g.includes('SHADER')) return 'ar-art-ocean'
+  if (g.includes('ADVENTURE') || g.includes('PLATFORM') || g.includes('RPG')) return 'ar-art-emerald'
+  if (g.includes('PUZZLE') || g.includes('TOOL') || g.includes('SIM')) return 'ar-art-slate'
+  return 'ar-art-sunset'
+}
+
+function parsePlayCount(val: string | number): number {
+  return parseFloat(String(val ?? 0).replace(/[^0-9.]/g, '')) || 0
+}
+
 export default function ArcadePage({
   user,
   games,
@@ -31,35 +44,51 @@ export default function ArcadePage({
   onLogout,
   setPage,
   onLogin,
-  notify
+  notify,
 }: ArcadePageProps) {
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedGenre, setSelectedGenre] = useState('ALL')
   const [selectedSort, setSelectedSort] = useState<'PLAYS' | 'LIKES' | 'NEWEST' | 'TITLE'>('PLAYS')
   const [featuredIndex, setFeaturedIndex] = useState(0)
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const searchRef = useRef<HTMLInputElement | null>(null)
 
-  // Keyboard "/" focuses search cleanly
+  // Keyboard "/" focuses search cleanly; Escape closes mobile drawer
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === '/' && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'TEXTAREA') {
         e.preventDefault()
         searchRef.current?.focus()
       }
+      if (e.key === 'Escape') setMobileMenuOpen(false)
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
-  const availableGenres = useMemo(() => {
-    const genres = Array.from(new Set(games.map(g => (g.genre || 'ARCADE').toUpperCase()).filter(Boolean)))
-    return ['ALL', ...genres]
+  const genreCounts = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const g of games) {
+      const key = (g.genre || 'ARCADE').toUpperCase()
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+    }
+    return counts
   }, [games])
+
+  const availableGenres = useMemo(() => {
+    const sorted = Array.from(genreCounts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([k]) => k)
+    return ['ALL', ...sorted]
+  }, [genreCounts])
+
+  const totalPlays = useMemo(() => games.reduce((sum, g) => sum + parsePlayCount(g.plays), 0), [games])
+  const uniqueCreators = useMemo(() => new Set(games.map((g) => g.creator.toLowerCase())).size, [games])
 
   const filteredGames = useMemo(() => {
     const query = searchQuery.trim().toLowerCase()
     return games
-      .filter(g => {
+      .filter((g) => {
         const matchSearch =
           !query ||
           g.title.toLowerCase().includes(query) ||
@@ -67,18 +96,12 @@ export default function ArcadePage({
           g.description.toLowerCase().includes(query) ||
           g.genre.toLowerCase().includes(query)
         const matchGenre =
-          selectedGenre === 'ALL' || g.genre.toUpperCase() === selectedGenre.toUpperCase()
+          selectedGenre === 'ALL' || (g.genre || 'ARCADE').toUpperCase() === selectedGenre.toUpperCase()
         return matchSearch && matchGenre
       })
       .sort((a, b) => {
-        if (selectedSort === 'PLAYS') {
-          const playsA = parseFloat(String(a.plays).replace(/[^0-9.]/g, '')) || 0
-          const playsB = parseFloat(String(b.plays).replace(/[^0-9.]/g, '')) || 0
-          return playsB - playsA
-        }
-        if (selectedSort === 'LIKES') {
-          return (b.likes_count || 0) - (a.likes_count || 0)
-        }
+        if (selectedSort === 'PLAYS') return parsePlayCount(b.plays) - parsePlayCount(a.plays)
+        if (selectedSort === 'LIKES') return (b.likes_count || 0) - (a.likes_count || 0)
         if (selectedSort === 'NEWEST') return b.id.localeCompare(a.id)
         return a.title.localeCompare(b.title)
       })
@@ -86,7 +109,7 @@ export default function ArcadePage({
 
   const spotlightList = useMemo(() => {
     return [...games]
-      .sort((a, b) => (parseFloat(String(b.plays)) || 0) - (parseFloat(String(a.plays)) || 0))
+      .sort((a, b) => parsePlayCount(b.plays) - parsePlayCount(a.plays))
       .slice(0, 5)
   }, [games])
 
@@ -97,132 +120,281 @@ export default function ArcadePage({
     setPage('profile', `/@${encodeURIComponent(creator)}`)
   }
 
+  const playRandomGame = () => {
+    const pool = filteredGames.length > 0 ? filteredGames : games
+    if (pool.length === 0) {
+      notify('No public games available yet — build the first one in Studio!')
+      return
+    }
+    const pick = pool[Math.floor(Math.random() * pool.length)]
+    onSelectGame(pick)
+  }
+
   return (
-    <div className="arc-shell">
-      {/* Top Navigation */}
-      <header className="arc-topbar">
-        <div className="arc-topbar-left">
-          <button className="arc-icon-back" onClick={() => setPage('home')} aria-label="Back to Home" title="Home">
-            <ArrowLeft size={15} />
-          </button>
-          <button className="arc-brand" onClick={() => setPage('home')}>
-            <span className="brand-mark">✳</span>
-            <span>yulya<span className="brand-light">arcade</span></span>
-          </button>
-          <nav className="arc-nav" aria-label="Arcade navigation">
-            <button className="arc-nav-item active"><Compass size={14} /><span>Discover</span></button>
-            <button className="arc-nav-item" onClick={() => setPage('templates')}><Layers size={14} /><span>Templates</span></button>
-            <button className="arc-nav-item" onClick={() => setPage('docs')}><BookOpen size={14} /><span>Docs</span></button>
-          </nav>
+    <div className="ar-shell">
+      {/* Unified Sticky Frosted Header */}
+      <header className="ar-topbar">
+        <div className="ar-topbar-inner">
+          <div className="ar-topbar-left">
+            <button type="button" className="lp-brand ar-brand-btn" onClick={() => setPage('home')}>
+              <span className="lp-brand-mark">✳</span>
+              <span>yulya<span className="lp-brand-light">arcade</span></span>
+            </button>
+
+            <nav className="ar-nav" aria-label="Arcade navigation">
+              <button type="button" className="ar-nav-link active">
+                <Compass size={14} /><span>Discover</span>
+              </button>
+              <button type="button" className="ar-nav-link" onClick={() => setPage('home')}>
+                <Home size={14} /><span>Home</span>
+              </button>
+              <button type="button" className="ar-nav-link" onClick={() => setPage('templates')}>
+                <Layers size={14} /><span>Templates</span>
+              </button>
+              <button type="button" className="ar-nav-link" onClick={() => setPage('docs')}>
+                <BookOpen size={14} /><span>Docs</span>
+              </button>
+            </nav>
+          </div>
+
+          {/* Desktop Command Search */}
+          <div className="ar-search-desktop">
+            <Search size={14} className="ar-search-icon" />
+            <input
+              ref={searchRef}
+              id="arcade-search-desktop"
+              name="arcade-search"
+              type="text"
+              placeholder="Search games, genres, or @creators…"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              aria-label="Search Arcade"
+            />
+            {searchQuery ? (
+              <button type="button" className="ar-search-clear" onClick={() => setSearchQuery('')} aria-label="Clear search">
+                <X size={13} />
+              </button>
+            ) : (
+              <kbd className="ar-search-kbd">/</kbd>
+            )}
+          </div>
+
+          <div className="ar-topbar-right">
+            <button type="button" className="lp-btn lp-btn-amber lp-btn-sm ar-create-btn" onClick={() => onOpenStudio()}>
+              <Plus size={14} />
+              <span>Create Game</span>
+            </button>
+            <ProfileMenu
+              user={user}
+              setPage={setPage as any}
+              onLogin={onLogin}
+              notify={notify}
+              onLogout={onLogout}
+              onOpenStudio={() => onOpenStudio()}
+            />
+            <button
+              type="button"
+              className="ar-mobile-toggle"
+              aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
+              aria-expanded={mobileMenuOpen}
+              onClick={() => setMobileMenuOpen((v) => !v)}
+            >
+              {mobileMenuOpen ? <X size={19} /> : <Menu size={19} />}
+            </button>
+          </div>
         </div>
 
-        <div className="arc-search-wrap">
-          <Search size={14} className="arc-search-icon" />
+        {mobileMenuOpen && (
+          <div className="lp-mobile-drawer" role="dialog" aria-label="Arcade mobile navigation">
+            <a href="/arcade" onClick={(e) => { e.preventDefault(); setMobileMenuOpen(false) }}>Discover Arcade</a>
+            <a href="/" onClick={(e) => { e.preventDefault(); setMobileMenuOpen(false); setPage('home') }}>Studio Home</a>
+            <a href="/templates" onClick={(e) => { e.preventDefault(); setMobileMenuOpen(false); setPage('templates') }}>Starter Templates</a>
+            <a href="/docs" onClick={(e) => { e.preventDefault(); setMobileMenuOpen(false); setPage('docs') }}>Documentation</a>
+            <div className="lp-mobile-drawer-cta">
+              <button
+                type="button"
+                className="lp-btn lp-btn-amber lp-btn-full"
+                onClick={() => { setMobileMenuOpen(false); onOpenStudio() }}
+              >
+                <Plus size={15} /> Create &amp; Publish a Game
+              </button>
+            </div>
+          </div>
+        )}
+      </header>
+
+      <main className="ar-main">
+        {/* Arcade Hero Intro & Live Stats */}
+        <section className="ar-hero-header">
+          <div className="ar-hero-glow" aria-hidden="true" />
+          <div className="ar-hero-row">
+            <div className="ar-hero-copy">
+              <div className="lp-hero-pill">
+                <span className="lp-live-dot" />
+                <span>Community Arcade · Isolated play.yulya.me</span>
+              </div>
+              <h1 className="ar-h1">
+                Play browser games built by the{' '}
+                <span className="lp-hero-accent">Yulya community.</span>
+              </h1>
+              <p className="ar-sub">
+                Every title launches instantly in your browser—no installs, strict sandbox isolation, and full creator attribution.
+              </p>
+            </div>
+
+            <div className="ar-hero-side">
+              <div className="ar-stats-strip">
+                <div className="ar-stat-box">
+                  <strong className="tabular-count">{games.length}</strong>
+                  <span>Live Games</span>
+                </div>
+                <div className="ar-stat-box">
+                  <strong className="tabular-count">{totalPlays.toLocaleString()}</strong>
+                  <span>Total Plays</span>
+                </div>
+                <div className="ar-stat-box">
+                  <strong className="tabular-count">{uniqueCreators}</strong>
+                  <span>Creators</span>
+                </div>
+              </div>
+              <div className="ar-hero-actions">
+                <button
+                  type="button"
+                  className="lp-btn lp-btn-ghost lp-btn-sm"
+                  onClick={playRandomGame}
+                  disabled={games.length === 0}
+                >
+                  <Shuffle size={14} />
+                  <span>Surprise Me</span>
+                </button>
+                <button
+                  type="button"
+                  className="lp-btn lp-btn-amber lp-btn-sm"
+                  onClick={() => onOpenStudio()}
+                >
+                  <Sparkles size={14} />
+                  <span>Publish Yours</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Mobile / Tablet Full-Width Search Bar */}
+        <div className="ar-search-mobile-wrap">
+          <Search size={15} className="ar-search-icon" />
           <input
-            ref={searchRef}
+            id="arcade-search-mobile"
+            name="arcade-search-mobile"
             type="text"
-            placeholder="Search games, tools, or @creators… (/)"
+            placeholder="Search games, genres, or @creators…"
             value={searchQuery}
-            onChange={e => setSearchQuery(e.target.value)}
-            aria-label="Search Arcade"
+            onChange={(e) => setSearchQuery(e.target.value)}
+            aria-label="Search Arcade games"
           />
           {searchQuery && (
-            <button className="arc-search-clear" onClick={() => setSearchQuery('')} aria-label="Clear search">
-              <X size={13} />
+            <button type="button" className="ar-search-clear" onClick={() => setSearchQuery('')} aria-label="Clear search">
+              <X size={14} />
             </button>
           )}
         </div>
 
-        <div className="arc-topbar-right">
-          <button className="button button-alabaster button-small arc-studio-btn" onClick={() => onOpenStudio()}>
-            <Plus size={14} />
-            <span>Build</span>
-          </button>
-          <ProfileMenu
-            user={user}
-            setPage={setPage as any}
-            onLogin={onLogin}
-            notify={notify}
-            onLogout={onLogout}
-            onOpenStudio={() => onOpenStudio()}
-          />
-        </div>
-      </header>
-
-      <main className="arc-main">
-        {/* Split-Stage Editorial Featured Showcase */}
+        {/* Cinematic Featured Spotlight Carousel */}
         {!searchQuery && selectedGenre === 'ALL' && featuredGame && (
-          <section className="arc-spotlight" aria-label="Featured Experience">
-            <div className="arc-spotlight-media" onClick={() => onSelectGame(featuredGame)}>
+          <section className="ar-spotlight" aria-label="Featured Community Game">
+            <div className="ar-spotlight-media" onClick={() => onSelectGame(featuredGame)}>
               {featuredGame.thumbnail ? (
-                <img src={featuredGame.thumbnail} alt={featuredGame.title} className="arc-spotlight-img" />
+                <img src={featuredGame.thumbnail} alt={featuredGame.title} className="ar-spotlight-img" />
               ) : (
-                <div className="arc-spotlight-placeholder">
-                  <span className="arc-placeholder-monogram">{featuredGame.title.slice(0, 2).toUpperCase()}</span>
-                  <span className="arc-placeholder-sub">{featuredGame.genre} · Playable Sandbox</span>
+                <div className={`ar-art-fallback ${genreAccentClass(featuredGame.genre)}`}>
+                  <div className="ar-art-grid-pattern" aria-hidden="true" />
+                  <span className="ar-art-monogram">{(featuredGame.title || 'YS').slice(0, 2).toUpperCase()}</span>
+                  <span className="ar-art-sub">{featuredGame.genre} · Playable in Browser</span>
                 </div>
               )}
-              <div className="arc-spotlight-play-chip">
-                <Play size={14} fill="currentColor" />
-                <span>Play Now</span>
+              <span className="ar-spotlight-badge">
+                <Flame size={12} /> Featured Spotlight
+              </span>
+              <div className="ar-spotlight-play-overlay">
+                <span className="ar-play-pill">
+                  <Play size={14} fill="currentColor" /> Play Now
+                </span>
               </div>
             </div>
 
-            <div className="arc-spotlight-info">
-              <div className="arc-spotlight-meta-row">
-                <span className="arc-genre-tag">{featuredGame.genre}</span>
-                <span className="arc-stat-chip tabular-count">
+            <div className="ar-spotlight-body">
+              <div className="ar-spotlight-meta">
+                <span className="ar-genre-badge">{featuredGame.genre}</span>
+                <span className="ar-meta-chip tabular-count">
                   <Play size={11} fill="currentColor" /> {featuredGame.plays} plays
                 </span>
                 {typeof featuredGame.likes_count === 'number' && featuredGame.likes_count > 0 && (
-                  <span className="arc-stat-chip tabular-count">
+                  <span className="ar-meta-chip tabular-count">
                     <Heart size={11} /> {featuredGame.likes_count}
+                  </span>
+                )}
+                {featuredGame.allow_remix && (
+                  <span className="ar-remix-chip">
+                    <GitFork size={11} /> Remixable
                   </span>
                 )}
               </div>
 
-              <h1 className="arc-spotlight-title">{featuredGame.title}</h1>
-              <p className="arc-spotlight-desc">
-                {featuredGame.description || 'Interactive browser experience built and published directly in Yulya Studio.'}
+              <h2 className="ar-spotlight-title">{featuredGame.title}</h2>
+              <p className="ar-spotlight-desc">
+                {featuredGame.description || 'Playable browser game crafted and published directly in Yulya Studio.'}
               </p>
 
-              <div className="arc-spotlight-creator-row">
+              <div className="ar-spotlight-creator">
+                <span className="ar-creator-avatar">{(featuredGame.creator || 'Y')[0].toUpperCase()}</span>
                 <span>Built by</span>
                 <button
                   type="button"
-                  className="arc-creator-link"
+                  className="ar-creator-btn"
                   onClick={(e) => openCreator(e, featuredGame.creator)}
                 >
                   @{featuredGame.creator}
                 </button>
               </div>
 
-              <div className="arc-spotlight-actions">
-                <button className="button button-alabaster" onClick={() => onSelectGame(featuredGame)}>
+              <div className="ar-spotlight-footer">
+                <button
+                  type="button"
+                  className="lp-btn lp-btn-amber lp-btn-lg ar-launch-btn"
+                  onClick={() => onSelectGame(featuredGame)}
+                >
                   <Play size={15} fill="currentColor" />
-                  <span>Launch Experience</span>
+                  <span>Play Game</span>
                 </button>
 
                 {spotlightList.length > 1 && (
-                  <div className="arc-carousel-controls">
+                  <div className="ar-carousel-nav">
                     <button
                       type="button"
-                      className="arc-carousel-btn"
+                      className="ar-carousel-btn"
                       onClick={() => setFeaturedIndex((i) => (i - 1 + spotlightList.length) % spotlightList.length)}
-                      aria-label="Previous featured project"
+                      aria-label="Previous featured game"
                     >
-                      <ChevronLeft size={15} />
+                      <ChevronLeft size={16} />
                     </button>
-                    <span className="arc-carousel-counter tabular-count">
-                      {(featuredIndex % spotlightList.length) + 1} / {spotlightList.length}
-                    </span>
+                    <div className="ar-carousel-dots" aria-hidden="true">
+                      {spotlightList.map((item, idx) => (
+                        <button
+                          key={item.projectId ?? item.id}
+                          type="button"
+                          className={`ar-carousel-dot ${idx === featuredIndex % spotlightList.length ? 'active' : ''}`}
+                          onClick={() => setFeaturedIndex(idx)}
+                          tabIndex={-1}
+                        />
+                      ))}
+                    </div>
                     <button
                       type="button"
-                      className="arc-carousel-btn"
+                      className="ar-carousel-btn"
                       onClick={() => setFeaturedIndex((i) => (i + 1) % spotlightList.length)}
-                      aria-label="Next featured project"
+                      aria-label="Next featured game"
                     >
-                      <ChevronRight size={15} />
+                      <ChevronRight size={16} />
                     </button>
                   </div>
                 )}
@@ -231,83 +403,96 @@ export default function ArcadePage({
           </section>
         )}
 
-        {/* Filter Bar + Sort Pills */}
-        <section className="arc-controls-bar" aria-label="Filter and sort experiences">
-          <div className="arc-genre-tabs">
-            {availableGenres.map((genre) => (
-              <button
-                key={genre}
-                type="button"
-                className={`arc-genre-btn ${selectedGenre === genre ? 'active' : ''}`}
-                onClick={() => setSelectedGenre(genre)}
-              >
-                {genre}
-              </button>
-            ))}
+        {/* Genre Filter Bar + Sort Dock */}
+        <section className="ar-controls" aria-label="Filter and sort games">
+          <div className="ar-genre-rail">
+            {availableGenres.map((genre) => {
+              const count = genre === 'ALL' ? games.length : (genreCounts.get(genre) ?? 0)
+              return (
+                <button
+                  key={genre}
+                  type="button"
+                  className={`ar-genre-pill ${selectedGenre === genre ? 'active' : ''}`}
+                  onClick={() => setSelectedGenre(genre)}
+                >
+                  <span>{genre}</span>
+                  <span className="ar-genre-count tabular-count">{count}</span>
+                </button>
+              )
+            })}
           </div>
 
-          <div className="arc-sort-group">
-            <span className="arc-count-label tabular-count">
-              {filteredGames.length} {filteredGames.length === 1 ? 'experience' : 'experiences'}
+          <div className="ar-sort-bar">
+            <span className="ar-results-count tabular-count">
+              {filteredGames.length} {filteredGames.length === 1 ? 'game' : 'games'}
             </span>
-            <div className="arc-sort-pills" role="group" aria-label="Sort order">
-              <button type="button" className={`arc-sort-pill ${selectedSort === 'PLAYS' ? 'active' : ''}`} onClick={() => setSelectedSort('PLAYS')}>
-                <Flame size={12} /> Popular
+            <div className="ar-sort-group" role="group" aria-label="Sort games">
+              <button type="button" className={`ar-sort-btn ${selectedSort === 'PLAYS' ? 'active' : ''}`} onClick={() => setSelectedSort('PLAYS')}>
+                <Flame size={12} /><span>Popular</span>
               </button>
-              <button type="button" className={`arc-sort-pill ${selectedSort === 'LIKES' ? 'active' : ''}`} onClick={() => setSelectedSort('LIKES')}>
-                <Heart size={12} /> Top Liked
+              <button type="button" className={`ar-sort-btn ${selectedSort === 'LIKES' ? 'active' : ''}`} onClick={() => setSelectedSort('LIKES')}>
+                <Heart size={12} /><span>Liked</span>
               </button>
-              <button type="button" className={`arc-sort-pill ${selectedSort === 'NEWEST' ? 'active' : ''}`} onClick={() => setSelectedSort('NEWEST')}>
-                <Clock size={12} /> Newest
+              <button type="button" className={`ar-sort-btn ${selectedSort === 'NEWEST' ? 'active' : ''}`} onClick={() => setSelectedSort('NEWEST')}>
+                <Clock size={12} /><span>New</span>
               </button>
-              <button type="button" className={`arc-sort-pill ${selectedSort === 'TITLE' ? 'active' : ''}`} onClick={() => setSelectedSort('TITLE')}>
-                <SortAsc size={12} /> A–Z
+              <button type="button" className={`ar-sort-btn ${selectedSort === 'TITLE' ? 'active' : ''}`} onClick={() => setSelectedSort('TITLE')}>
+                <SortAsc size={12} /><span>A–Z</span>
               </button>
             </div>
           </div>
         </section>
 
         {/* Main 16:9 Games Grid */}
-        <section className="arc-grid-section">
+        <section className="ar-grid-section" aria-label="Community Games">
           {filteredGames.length > 0 ? (
-            <div className="arc-grid">
+            <div className="ar-grid">
               {filteredGames.map((game) => (
                 <article
                   key={game.projectId ?? game.id}
-                  className="arc-card"
+                  className="ar-card"
                   onClick={() => onSelectGame(game)}
                   tabIndex={0}
                   onKeyDown={(e) => e.key === 'Enter' && onSelectGame(game)}
                 >
-                  <div className="arc-card-media">
+                  <div className="ar-card-media">
                     {game.thumbnail ? (
-                      <img src={game.thumbnail} alt={game.title} className="arc-card-img" loading="lazy" />
+                      <img src={game.thumbnail} alt={game.title} className="ar-card-img" loading="lazy" />
                     ) : (
-                      <div className="arc-card-fallback">
-                        <span className="arc-fallback-abbr">{game.title.slice(0, 2).toUpperCase()}</span>
-                        <span className="arc-fallback-slug">/{game.id}</span>
+                      <div className={`ar-art-fallback ${genreAccentClass(game.genre)}`}>
+                        <div className="ar-art-grid-pattern" aria-hidden="true" />
+                        <span className="ar-art-monogram">{(game.title || 'YS').slice(0, 2).toUpperCase()}</span>
+                        <span className="ar-art-slug">/{game.id}</span>
                       </div>
                     )}
-                    <span className="arc-card-genre">{game.genre}</span>
-                    <div className="arc-card-hover">
-                      <span className="arc-hover-launch">
-                        <Play size={14} fill="currentColor" /> Play
+                    <span className="ar-card-genre">{game.genre}</span>
+                    {game.allow_remix && (
+                      <span className="ar-card-remix" title="Open to remix">
+                        <GitFork size={10} /> Remix
+                      </span>
+                    )}
+                    <div className="ar-card-hover">
+                      <span className="ar-play-pill">
+                        <Play size={13} fill="currentColor" /> Play
                       </span>
                     </div>
                   </div>
 
-                  <div className="arc-card-body">
-                    <h3 className="arc-card-title">{game.title}</h3>
-                    <p className="arc-card-desc">{game.description || 'Playable browser experience on Yulya Studio.'}</p>
-                    <div className="arc-card-footer">
+                  <div className="ar-card-body">
+                    <h3 className="ar-card-title">{game.title}</h3>
+                    <p className="ar-card-desc">
+                      {game.description || 'Playable browser game built with Yulya Studio.'}
+                    </p>
+                    <div className="ar-card-footer">
                       <button
                         type="button"
-                        className="arc-card-creator"
+                        className="ar-card-creator"
                         onClick={(e) => openCreator(e, game.creator)}
                       >
-                        @{game.creator}
+                        <span className="ar-mini-avatar">{(game.creator || 'Y')[0].toUpperCase()}</span>
+                        <span>@{game.creator}</span>
                       </button>
-                      <div className="arc-card-stats tabular-count">
+                      <div className="ar-card-stats tabular-count">
                         <span><Play size={10} fill="currentColor" /> {game.plays}</span>
                         {typeof game.likes_count === 'number' && game.likes_count > 0 && (
                           <span><Heart size={10} /> {game.likes_count}</span>
@@ -319,41 +504,96 @@ export default function ArcadePage({
               ))}
             </div>
           ) : (
-            <div className="arc-empty">
-              <Gamepad2 size={32} />
-              <h3>{games.length === 0 ? 'No public experiences yet' : 'No matching experiences'}</h3>
+            <div className="ar-empty">
+              <div className="ar-empty-icon"><Gamepad2 size={28} /></div>
+              <h3>{games.length === 0 ? 'The arcade shelf is ready for its first hit' : 'No matching games found'}</h3>
               <p>
                 {games.length === 0
-                  ? 'Publish your first playable project from Yulya Studio to appear on the Community Arcade.'
-                  : 'Try a different keyword or reset your category filter.'}
+                  ? 'Build a 2D arcade game, Three.js 3D world, or interactive tool in Yulya Studio and publish it live in one click.'
+                  : 'Try another search keyword or switch back to ALL genres.'}
               </p>
               {games.length === 0 ? (
-                <button className="button button-alabaster" onClick={() => onOpenStudio()}>
+                <button type="button" className="lp-btn lp-btn-amber lp-btn-lg" onClick={() => onOpenStudio()}>
                   <Plus size={15} /> Open Studio &amp; Build
                 </button>
               ) : (
-                <button className="button button-outline" onClick={() => { setSearchQuery(''); setSelectedGenre('ALL') }}>
+                <button
+                  type="button"
+                  className="lp-btn lp-btn-ghost lp-btn-sm"
+                  onClick={() => { setSearchQuery(''); setSelectedGenre('ALL') }}
+                >
                   Reset Filters
                 </button>
               )}
             </div>
           )}
         </section>
+
+        {/* Creator Invitation Band */}
+        <section className="ar-publish-band">
+          <div className="lp-cta-card">
+            <div className="lp-cta-copy">
+              <div className="lp-eyebrow">BUILD &amp; PUBLISH FREE</div>
+              <h2>Put your next game on this shelf.</h2>
+              <p>Start from Canvas 2D, Three.js, Phaser 3, or React + TypeScript—and ship directly to <code>play.yulya.me</code> in minutes.</p>
+            </div>
+            <div className="lp-cta-actions">
+              <button type="button" className="lp-btn lp-btn-amber lp-btn-lg" onClick={() => onOpenStudio()}>
+                Open Yulya Studio <ArrowRight size={16} />
+              </button>
+              <button type="button" className="lp-btn lp-btn-ghost lp-btn-lg" onClick={() => setPage('templates')}>
+                Starter Templates
+              </button>
+            </div>
+          </div>
+        </section>
       </main>
 
-      <footer className="arc-footer">
-        <div className="arc-footer-inner">
-          <div className="arc-footer-left">
-            <span className="brand-mark">✳</span>
-            <span>Yulya Arcade · Isolated Sandbox on <code>play.yulya.me</code></span>
+      {/* Unified 3-Column Footer matching Landing Page */}
+      <footer className="lp-footer">
+        <div className="lp-footer-inner">
+          <div className="lp-footer-grid">
+            <div className="lp-footer-brand">
+              <a className="lp-brand" href="/" onClick={(e) => { e.preventDefault(); setPage('home') }}>
+                <span className="lp-brand-mark">✳</span>
+                <span>yulya<span className="lp-brand-light">studio</span></span>
+              </a>
+              <p className="lp-footer-tagline">
+                Browser-native game IDE, multimodal Gemini copilot, and isolated online arcade on <code>play.yulya.me</code>.
+              </p>
+              <div className="lp-footer-pills">
+                <a href="mailto:support@yulya.me" className="lp-footer-pill">
+                  <Mail size={13} /> support@yulya.me
+                </a>
+                <a href="https://moheith.tech" target="_blank" rel="noreferrer" className="lp-footer-pill">
+                  Creator Portfolio · moheith.tech <ArrowUpRight size={12} />
+                </a>
+              </div>
+            </div>
+
+            <div className="lp-footer-col">
+              <h4>Platform</h4>
+              <a href="/" onClick={(e) => { e.preventDefault(); setPage('home') }}>Studio Home</a>
+              <a href="/templates" onClick={(e) => { e.preventDefault(); setPage('templates') }}>Starter Templates</a>
+              <a href="/docs" onClick={(e) => { e.preventDefault(); setPage('docs') }}>Documentation</a>
+            </div>
+
+            <div className="lp-footer-col">
+              <h4>Legal &amp; Support</h4>
+              <a href="/terms" onClick={(e) => { e.preventDefault(); setPage('terms') }}>Terms of Service</a>
+              <a href="/privacy" onClick={(e) => { e.preventDefault(); setPage('privacy') }}>Privacy Policy</a>
+              <a href="mailto:support@yulya.me">support@yulya.me</a>
+            </div>
           </div>
-          <div className="arc-footer-links">
-            <button type="button" onClick={() => setPage('home')}>Home</button>
-            <button type="button" onClick={() => setPage('docs')}>Docs</button>
-            <button type="button" onClick={() => setPage('terms')}>Terms</button>
-            <button type="button" onClick={() => setPage('privacy')}>Privacy</button>
-            <a href="mailto:support@yulya.me"><Mail size={12} /> support@yulya.me</a>
-            <a href="https://moheith.tech" target="_blank" rel="noreferrer">moheith.tech <ArrowUpRight size={11} /></a>
+
+          <div className="lp-footer-bottom">
+            <span>&copy; {new Date().getFullYear()} Yulya Studio. All rights reserved.</span>
+            <span>
+              Crafted by{' '}
+              <a href="https://moheith.tech" target="_blank" rel="noreferrer" className="lp-portfolio-link">
+                moheith.tech
+              </a>
+            </span>
           </div>
         </div>
       </footer>
