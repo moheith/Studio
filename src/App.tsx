@@ -1,9 +1,9 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import type * as React from 'react'
 import {
-  ArrowRight, ArrowUpRight, Check, Gamepad2,
-  Globe2, LockKeyhole, Mail, Menu,
-  Play, Sparkles,
+  ArrowDown, ArrowRight, ArrowUpRight, Box, Check, Code2, Cpu, Eye, Gamepad2,
+  Globe2, Layers, LockKeyhole, Mail, Menu,
+  Play, ShieldCheck, Sparkles, Wand2,
   X, Zap,
 } from 'lucide-react'
 import {
@@ -1184,145 +1184,340 @@ export default function App() {
   }} />{modal === 'new-file' && <Modal close={() => setModal(null)}><div className="eyebrow">PROJECT FILE</div><h2>Create a browser asset</h2><label>File path<input autoFocus value={newFileName} onChange={e => setNewFileName(e.target.value)} placeholder="assets/scene.js" /></label><button className="button button-primary modal-submit" onClick={() => addFile()}>Create file</button></Modal>}{modal === 'api-key' && <KeyModal value={apiKey} setValue={setApiKey} close={() => setModal(null)} save={saveKey} remove={removeKey} hasKey={hasKey}/>} {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}</>
 
   const filteredGames = selectedGenre === 'ALL' ? games : games.filter(g => g.genre.toUpperCase() === selectedGenre.toUpperCase())
+  const engineStarters = [
+    { id: 'canvas-arcade', name: 'Canvas 2D', tag: '60 FPS ARCADE', desc: 'Crisp pixel & vector game loop with keyboard, mouse, and touch controls.', icon: Gamepad2 },
+    { id: 'threejs-3d', name: 'Three.js 3D', tag: 'WEBGL2 WORLDS', desc: 'Interactive 3D worlds, custom shaders, lighting, and physics in one tab.', icon: Box },
+    { id: 'phaser-platformer', name: 'Phaser 3', tag: '2D PLATFORMER', desc: 'Sprites, tilemaps, arcade physics, and camera follow ready out of the box.', icon: Layers },
+    { id: 'glsl-shader', name: 'GLSL Shaders', tag: 'GPU FRAGMENTS', desc: 'Real-time procedural visuals, raymarching, water, and post-FX.', icon: Cpu },
+    { id: 'react-ts-tailwind', name: 'React + TS', tag: 'ESBUILD-WASM', desc: 'Interactive UI games, editors, and browser tools bundled in milliseconds.', icon: Code2 },
+  ]
 
-  return <div className="site-shell editorial-shell">
-    <header className="topbar home-topbar">
-      <a className="brand" href="#home" onClick={(e) => { e.preventDefault(); window.scrollTo({ top: 0, behavior: 'smooth' }) }}>
-        <span className="brand-mark">✳</span>
-        <span>yulya<span className="brand-light">studio</span></span>
-      </a>
-      <nav className={`main-nav ${mobileNav ? 'nav-open' : ''}`}>
-        <a href="#showcase" onClick={(e) => { e.preventDefault(); setMobileNav(false); document.getElementById('showcase')?.scrollIntoView({ behavior: 'smooth' }) }}>Workspace</a>
-        <a href="/arcade" onClick={(e) => { e.preventDefault(); setMobileNav(false); setPage('arcade') }}>Arcade</a>
-        <a href="/templates" onClick={(e) => { e.preventDefault(); setMobileNav(false); setPage('templates') }}>Templates</a>
-        <a href="/docs" onClick={(e) => { e.preventDefault(); setMobileNav(false); setPage('docs') }}>Docs</a>
-      </nav>
-      <div className="top-actions">
-        {user ? (
-          <button className="button button-alabaster button-small" onClick={() => setPage('profile')}>
-            My Studio
+  const launchStarter = (tplId: string) => {
+    setProjectTemplate(tplId)
+    if (user) {
+      setModal('new-project')
+    } else {
+      setPage('templates')
+    }
+  }
+
+  return <div className="lp-shell">
+    <header className="lp-topbar">
+      <div className="lp-topbar-inner">
+        <a className="lp-brand" href="#home" onClick={(e) => { e.preventDefault(); setMobileNav(false); window.scrollTo({ top: 0, behavior: 'smooth' }) }}>
+          <span className="lp-brand-mark">✳</span>
+          <span>yulya<span className="lp-brand-light">studio</span></span>
+        </a>
+
+        <nav className="lp-nav" aria-label="Primary navigation">
+          <a href="#showcase" onClick={(e) => { e.preventDefault(); document.getElementById('showcase')?.scrollIntoView({ behavior: 'smooth' }) }}>Play Demo</a>
+          <a href="#engines" onClick={(e) => { e.preventDefault(); document.getElementById('engines')?.scrollIntoView({ behavior: 'smooth' }) }}>Engines</a>
+          <a href="/arcade" onClick={(e) => { e.preventDefault(); setPage('arcade') }}>Arcade</a>
+          <a href="/templates" onClick={(e) => { e.preventDefault(); setPage('templates') }}>Templates</a>
+          <a href="/docs" onClick={(e) => { e.preventDefault(); setPage('docs') }}>Docs</a>
+        </nav>
+
+        <div className="lp-top-actions">
+          {user ? (
+            <button className="lp-btn lp-btn-amber lp-btn-sm" onClick={() => setPage('profile')}>
+              My Studio
+            </button>
+          ) : (
+            <button className="lp-btn lp-btn-amber lp-btn-sm" onClick={() => setPage('login')}>
+              Start Building
+            </button>
+          )}
+          <ProfileMenu user={user} setPage={setPage} onLogout={logout} onOpenStudio={() => openStudio()} onLogin={completeLogin} notify={notify} />
+          <button
+            type="button"
+            className="lp-mobile-toggle"
+            aria-label={mobileNav ? 'Close menu' : 'Open menu'}
+            aria-expanded={mobileNav}
+            onClick={() => setMobileNav((v) => !v)}
+          >
+            {mobileNav ? <X size={19} /> : <Menu size={19} />}
           </button>
-        ) : (
-          <button className="button button-alabaster button-small" onClick={() => setPage('login')}>
-            Start Building
-          </button>
-        )}
-        <ProfileMenu user={user} setPage={setPage} onLogout={logout} onOpenStudio={() => openStudio()} onLogin={completeLogin} notify={notify} />
-        <button className="icon-button mobile-menu" aria-label="Toggle menu" onClick={() => setMobileNav(!mobileNav)}><Menu size={19}/></button>
+        </div>
       </div>
-    </header>
 
-    <main>
-      <section className="hero editorial-hero" id="home">
-        <div className="hero-copy">
-          <div className="hero-kicker">Browser IDE · Isolated Sandbox · Gemini Multimodal</div>
-          <h1 className="editorial-hero-h1">
-            Build, test, and publish playable worlds in one tab.
-          </h1>
-          <p className="hero-description">
-            Write HTML5, WebGL, or React + TypeScript directly in the browser. Pair with Gemini for live coding, Nano Banana art, TTS audio, and headless playtesting—then ship on isolated <code>play.yulya.me</code>.
-          </p>
-          <div className="hero-actions">
-            <button className="button button-alabaster" onClick={() => user ? setPage('profile') : setPage('login')}>
-              {user ? 'Open My Studio' : 'Start Building Free'}
+      {mobileNav && (
+        <div className="lp-mobile-drawer" role="dialog" aria-label="Mobile navigation">
+          <a href="#showcase" onClick={(e) => { e.preventDefault(); setMobileNav(false); document.getElementById('showcase')?.scrollIntoView({ behavior: 'smooth' }) }}>Play Live Demo</a>
+          <a href="#engines" onClick={(e) => { e.preventDefault(); setMobileNav(false); document.getElementById('engines')?.scrollIntoView({ behavior: 'smooth' }) }}>Game Engines</a>
+          <a href="/arcade" onClick={(e) => { e.preventDefault(); setMobileNav(false); setPage('arcade') }}>Community Arcade</a>
+          <a href="/templates" onClick={(e) => { e.preventDefault(); setMobileNav(false); setPage('templates') }}>Starter Templates</a>
+          <a href="/docs" onClick={(e) => { e.preventDefault(); setMobileNav(false); setPage('docs') }}>Documentation</a>
+          <div className="lp-mobile-drawer-cta">
+            <button className="lp-btn lp-btn-amber lp-btn-full" onClick={() => { setMobileNav(false); setPage(user ? 'profile' : 'login') }}>
+              {user ? 'Open My Studio' : 'Start Making a Game — Free'} <ArrowRight size={15} />
             </button>
-            <button className="button button-outline" onClick={() => setPage('arcade')}>
-              <Gamepad2 size={15}/> Explore Arcade
-            </button>
-          </div>
-          <div className="hero-spec-strip">
-            <span>Monaco + esbuild-wasm</span>
-            <span>Canvas 2D &amp; Three.js</span>
-            <span>BYOK AES-256-GCM</span>
-            <span>One-click ZIP export</span>
           </div>
         </div>
+      )}
+    </header>
 
-        <div className="hero-visual-col">
-          <Suspense fallback={<div className="hero-3d-stage hero-3d-loading">Loading 3D studio scene…</div>}>
-            <Hero3DCanvas />
-          </Suspense>
+    <main className="lp-main">
+      {/* HERO SECTION */}
+      <section className="lp-hero" id="home">
+        <div className="lp-hero-glow" aria-hidden="true" />
+        <div className="lp-hero-inner">
+          <div className="lp-hero-copy">
+            <div className="lp-hero-pill">
+              <span className="lp-live-dot" />
+              <span>Browser Game Studio · Zero Install</span>
+            </div>
+
+            <h1 className="lp-hero-h1">
+              Make real games.{' '}
+              <span className="lp-hero-accent">Play them live</span>{' '}
+              in seconds.
+            </h1>
+
+            <p className="lp-hero-desc">
+              Build 2D arcade hits, Three.js 3D worlds, or interactive web apps directly in your browser.
+              Code with Monaco, generate sprites &amp; voiceovers with Gemini, let the AI headlessly playtest your game—and ship one link on isolated <code>play.yulya.me</code>.
+            </p>
+
+            <div className="lp-hero-ctas">
+              <button className="lp-btn lp-btn-amber lp-btn-lg" onClick={() => user ? setPage('profile') : setPage('login')}>
+                {user ? 'Open My Studio' : 'Start Making a Game'}
+                <ArrowRight size={16} />
+              </button>
+              <button className="lp-btn lp-btn-ghost lp-btn-lg" onClick={() => setPage('arcade')}>
+                <Gamepad2 size={16} />
+                <span>Play Arcade</span>
+              </button>
+            </div>
+
+            <div className="lp-hero-meta-row">
+              <button
+                type="button"
+                className="lp-jump-demo"
+                onClick={() => document.getElementById('showcase')?.scrollIntoView({ behavior: 'smooth' })}
+              >
+                <ArrowDown size={14} />
+                <span>Try the live playable mini-game below</span>
+              </button>
+            </div>
+
+            <div className="lp-hero-specs">
+              <span>Monaco + esbuild-wasm</span>
+              <span>Canvas 2D · Three.js · Phaser</span>
+              <span>BYOK AES-256-GCM</span>
+              <span>Instant ZIP Export</span>
+            </div>
+          </div>
+
+          <div className="lp-hero-stage">
+            <Suspense fallback={<div className="lp-3d-frame lp-3d-loading">Initializing 3D archipelago…</div>}>
+              <Hero3DCanvas />
+            </Suspense>
+          </div>
         </div>
       </section>
 
-      <StudioShowcase />
+      {/* PLAYABLE GAME + LIVE CODE LAB */}
+      <StudioShowcase onLaunchStudio={() => (user ? setModal('new-project') : setPage('login'))} />
 
-      <section className="arcade-section editorial-arcade-preview" id="discover">
-        <div className="section-heading">
+      {/* STARTER GAME ENGINES STRIP */}
+      <section className="lp-section lp-engines-section" id="engines">
+        <div className="lp-section-head lp-section-head-row">
           <div>
-            <h2 className="editorial-section-title">Published on Yulya Arcade</h2>
-            <p className="editorial-section-sub">Play community projects directly in their isolated sandbox, or inspect and remix open templates.</p>
+            <div className="lp-eyebrow">PICK YOUR ENGINE · LAUNCH IN ONE CLICK</div>
+            <h2 className="lp-h2">Every web game stack, ready to run.</h2>
           </div>
-          <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-            <button className="button button-outline button-small" onClick={() => api<{projects: Array<Record<string, unknown>>}>('/api/gallery').then(data => { setGames(data.projects.map(projectToGame)); notify('Arcade refreshed'); }).catch(() => notify('Could not refresh games'))}>Refresh</button>
-            <button className="button button-alabaster button-small" onClick={() => setPage('arcade')}>Browse Full Arcade</button>
+          <button className="lp-btn lp-btn-ghost lp-btn-sm" onClick={() => setPage('templates')}>
+            Explore All Templates <ArrowRight size={14} />
+          </button>
+        </div>
+
+        <div className="lp-engines-grid">
+          {engineStarters.map((eng) => {
+            const Icon = eng.icon
+            return (
+              <button
+                key={eng.id}
+                type="button"
+                className="lp-engine-card"
+                onClick={() => launchStarter(eng.id)}
+              >
+                <div className="lp-engine-top">
+                  <div className="lp-engine-icon"><Icon size={18} /></div>
+                  <span className="lp-engine-tag">{eng.tag}</span>
+                </div>
+                <h3>{eng.name}</h3>
+                <p>{eng.desc}</p>
+                <span className="lp-engine-cta">
+                  Start with {eng.name} <ArrowUpRight size={13} />
+                </span>
+              </button>
+            )
+          })}
+        </div>
+      </section>
+
+      {/* BUILT FOR GAME CREATORS — 4 CORE SUPERPOWERS */}
+      <section className="lp-section lp-features-section" id="features">
+        <div className="lp-section-head">
+          <div className="lp-eyebrow">STUDIO ARCHITECTURE</div>
+          <h2 className="lp-h2">Everything you need from first prototype to playable launch.</h2>
+          <p className="lp-lead">
+            No downloads, local bundlers, or server config. Just open a tab, build with real code and multimodal AI, and share a link anyone can play on desktop or phone.
+          </p>
+        </div>
+
+        <div className="lp-features-grid">
+          <article className="lp-feature-card">
+            <div className="lp-feature-icon"><Code2 size={18} /></div>
+            <h3>Monaco IDE + esbuild-wasm</h3>
+            <p>Full multi-file code editor with TypeScript &amp; JSX bundled inside your browser in milliseconds—instant hot preview with zero build servers to wait on.</p>
+          </article>
+          <article className="lp-feature-card">
+            <div className="lp-feature-icon"><Wand2 size={18} /></div>
+            <h3>Multimodal Gemini Chat</h3>
+            <p>Bring your own Google AI Studio key for every live Gemini model, inline Nano Banana 2.1 game art, Gemini 3.8 TTS voice lines, and pasted visual mockups.</p>
+          </article>
+          <article className="lp-feature-card">
+            <div className="lp-feature-icon"><Eye size={18} /></div>
+            <h3>Headless Game Playtester</h3>
+            <p>Stream only your game canvas headlessly to Gemini so it can press keys, click menus, inspect runtime state, and squash visual bugs without leaving the IDE.</p>
+          </article>
+          <article className="lp-feature-card">
+            <div className="lp-feature-icon"><ShieldCheck size={18} /></div>
+            <h3>Isolated play.yulya.me Sandbox</h3>
+            <p>Every game runs on its own isolated play origin with strict CSP and zero studio cookies, while your API keys stay AES-256-GCM encrypted at rest.</p>
+          </article>
+        </div>
+      </section>
+
+      {/* COMMUNITY ARCADE PREVIEW */}
+      <section className="lp-section lp-arcade-section" id="discover">
+        <div className="lp-section-head lp-section-head-row">
+          <div>
+            <div className="lp-eyebrow">COMMUNITY ARCADE · PLAY IN BROWSER</div>
+            <h2 className="lp-h2">Made by creators on Yulya Studio.</h2>
+            <p className="lp-lead">Jump straight into playable community games running on isolated <code>play.yulya.me</code>, or publish your own build to the shelf.</p>
+          </div>
+          <div className="lp-arcade-head-actions">
+            <button
+              type="button"
+              className="lp-btn lp-btn-ghost lp-btn-sm"
+              onClick={() => api<{projects: Array<Record<string, unknown>>}>('/api/gallery').then(data => { setGames(data.projects.map(projectToGame)); notify('Arcade refreshed') }).catch(() => notify('Could not refresh games'))}
+            >
+              Refresh
+            </button>
+            <button type="button" className="lp-btn lp-btn-amber lp-btn-sm" onClick={() => setPage('arcade')}>
+              Full Arcade <ArrowRight size={14} />
+            </button>
           </div>
         </div>
+
         {games.length > 0 && (
-          <div className="arcade-filters">
+          <div className="lp-genre-row">
             {['ALL', ...Array.from(new Set(games.map(g => g.genre.toUpperCase())))].map(g => (
-              <button key={g} type="button" className={`genre-pill ${selectedGenre === g ? 'active' : ''}`} onClick={() => setSelectedGenre(g)}>
+              <button
+                key={g}
+                type="button"
+                className={`lp-genre-pill ${selectedGenre === g ? 'active' : ''}`}
+                onClick={() => setSelectedGenre(g)}
+              >
                 {g}
               </button>
             ))}
           </div>
         )}
+
         {filteredGames.length ? (
-          <div className="editorial-game-grid">
-            {filteredGames.slice(0, 6).map((game, index) => <GameCard key={game.projectId ?? game.id} game={game} index={index} onClick={() => { setCurrentGame(game); setModal('game') }} />)}
+          <div className="lp-arcade-grid">
+            {filteredGames.slice(0, 6).map((game, index) => (
+              <article
+                key={game.projectId ?? game.id}
+                className="lp-game-card"
+                onClick={() => { setCurrentGame(game); setModal('game') }}
+                tabIndex={0}
+                onKeyDown={(e) => e.key === 'Enter' && (setCurrentGame(game), setModal('game'))}
+              >
+                <div className="lp-game-thumb">
+                  {game.thumbnail ? (
+                    <img src={game.thumbnail} alt={game.title} className="lp-game-img" />
+                  ) : (
+                    <div className="lp-game-fallback">
+                      <span className="lp-game-monogram">{(game.title || 'YS').slice(0, 2).toUpperCase()}</span>
+                      <span className="lp-game-slug">/{game.id}</span>
+                    </div>
+                  )}
+                  <span className="lp-game-genre-chip">{game.genre}</span>
+                  <span className="lp-game-index">0{index + 1}</span>
+                  <div className="lp-game-play-hover">
+                    <span className="lp-game-play-badge"><Play size={13} fill="currentColor" /> Play</span>
+                  </div>
+                </div>
+                <div className="lp-game-body">
+                  <h3>{game.title}</h3>
+                  <p>{game.description}</p>
+                  <div className="lp-game-meta">
+                    <span className="lp-game-creator">@{game.creator}</span>
+                    <span className="lp-game-plays"><Play size={11} fill="currentColor" /> {game.plays}</span>
+                  </div>
+                </div>
+              </article>
+            ))}
           </div>
         ) : (
-          <div className="gallery-empty">{games.length === 0 ? 'No public projects published yet. Create one in Studio to be first on the shelf.' : 'No projects in this category yet.'}</div>
+          <div className="lp-arcade-empty">
+            {games.length === 0
+              ? 'No public projects published yet. Start a project in Studio to claim the first spotlight.'
+              : 'No games found in this genre yet.'}
+          </div>
         )}
-        <div className="gallery-footer">
-          <span className="tabular-count">{games.length} public {games.length === 1 ? 'project' : 'projects'}</span>
-          <button className="quiet-button" onClick={() => setPage('arcade')}>View all in Arcade <ArrowRight size={14}/></button>
+
+        <div className="lp-arcade-foot">
+          <span className="tabular-count">{games.length} live community {games.length === 1 ? 'game' : 'games'}</span>
+          <button type="button" className="lp-text-link" onClick={() => setPage('arcade')}>
+            Explore all games in Arcade <ArrowRight size={14} />
+          </button>
         </div>
       </section>
 
-      <section className="how-section editorial-workflow" id="how">
-        <div className="workflow-grid">
-          <div className="workflow-intro">
-            <h2 className="editorial-section-title">From blank file to playable URL in minutes.</h2>
-            <p className="editorial-section-sub">No build pipelines, local SDK installs, or deployment friction. Everything compiles and previews live inside your browser.</p>
+      {/* 3-STEP LAUNCH PATH */}
+      <section className="lp-section lp-steps-section" id="how">
+        <div className="lp-section-head">
+          <div className="lp-eyebrow">HOW IT WORKS</div>
+          <h2 className="lp-h2">From blank tab to playable link in three steps.</h2>
+        </div>
+
+        <div className="lp-steps-grid">
+          <div className="lp-step-card">
+            <span className="lp-step-num">01</span>
+            <h3>Start from a game engine or prompt</h3>
+            <p>Launch Canvas 2D, Three.js, Phaser 3, GLSL, or React + TypeScript—or describe your game idea to Gemini with reference art.</p>
           </div>
-          <div className="workflow-steps-list">
-            <div className="workflow-row">
-              <span className="workflow-num">1</span>
-              <div>
-                <h3>Pick a template or prompt an idea</h3>
-                <p>Start from blank HTML/JS, Canvas 2D, Phaser, Three.js, GLSL shaders, or React + TypeScript—or describe mechanics to Gemini with pasted sketches.</p>
-              </div>
-            </div>
-            <div className="workflow-row">
-              <span className="workflow-num">2</span>
-              <div>
-                <h3>Iterate side-by-side with headless playtesting</h3>
-                <p>Edit code in Monaco while the isolated preview updates live. Stream the game headlessly to Gemini so it can click menus, test controls, and inspect frames.</p>
-              </div>
-            </div>
-            <div className="workflow-row">
-              <span className="workflow-num">3</span>
-              <div>
-                <h3>Publish or share a live preview link</h3>
-                <p>Publish to the Community Arcade with leaderboards and comments, share a 24h isolated preview link for private WIPs, or export a complete ZIP anytime.</p>
-              </div>
-            </div>
+          <div className="lp-step-card">
+            <span className="lp-step-num">02</span>
+            <h3>Edit code &amp; playtest side-by-side</h3>
+            <p>Tweak mechanics in Monaco with live hot reload, generate sprites &amp; voice lines inline, and let headless playtest verify controls.</p>
+          </div>
+          <div className="lp-step-card">
+            <span className="lp-step-num">03</span>
+            <h3>Publish to Arcade or share one URL</h3>
+            <p>Go live on isolated <code>play.yulya.me</code> with leaderboards and comments, share private 24h WIP links, or export a full ZIP anytime.</p>
           </div>
         </div>
       </section>
 
-      <section className="editorial-cta-band" id="community">
-        <div className="editorial-cta-inner">
-          <div>
-            <h2>Ready to build your next browser game or interactive tool?</h2>
-            <p>Start free with your own Google AI Studio key—zero vendor lock-in, full source export.</p>
+      {/* FINAL CREATOR CTA BAND */}
+      <section className="lp-cta-section" id="community">
+        <div className="lp-cta-card">
+          <div className="lp-cta-copy">
+            <div className="lp-eyebrow">FREE TO START · ZERO VENDOR LOCK-IN</div>
+            <h2>Ready to build your first playable world?</h2>
+            <p>Open the browser IDE in seconds, bring your own Google AI Studio key, and export your full source code whenever you want.</p>
           </div>
-          <div className="editorial-cta-actions">
-            <button className="button button-alabaster" onClick={() => setPage(user ? 'profile' : 'login')}>
-              {user ? 'Open Your Studio' : 'Create Free Account'}
+          <div className="lp-cta-actions">
+            <button className="lp-btn lp-btn-amber lp-btn-lg" onClick={() => setPage(user ? 'profile' : 'login')}>
+              {user ? 'Open Your Studio' : 'Create Free Account'} <ArrowRight size={16} />
             </button>
-            <button className="button button-outline" onClick={() => setPage('templates')}>
+            <button className="lp-btn lp-btn-ghost lp-btn-lg" onClick={() => setPage('templates')}>
               Browse Templates
             </button>
           </div>
@@ -1330,47 +1525,51 @@ export default function App() {
       </section>
     </main>
 
-    <footer className="footer editorial-footer">
-      <div className="editorial-footer-grid">
-        <div className="footer-brand-col">
-          <a className="brand" href="#home" onClick={(e) => { e.preventDefault(); window.scrollTo({ top: 0, behavior: 'smooth' }) }}>
-            <span className="brand-mark">✳</span>
-            <span>yulya<span className="brand-light">studio</span></span>
-          </a>
-          <p className="footer-tagline">Browser-native coding IDE, multimodal Gemini workspace, and isolated game arcade.</p>
-          <div className="footer-contact-row">
-            <a href="mailto:support@yulya.me" className="footer-contact-pill">
-              <Mail size={13} /> support@yulya.me
+    <footer className="lp-footer">
+      <div className="lp-footer-inner">
+        <div className="lp-footer-grid">
+          <div className="lp-footer-brand">
+            <a className="lp-brand" href="#home" onClick={(e) => { e.preventDefault(); window.scrollTo({ top: 0, behavior: 'smooth' }) }}>
+              <span className="lp-brand-mark">✳</span>
+              <span>yulya<span className="lp-brand-light">studio</span></span>
             </a>
-            <a href="https://moheith.tech" target="_blank" rel="noreferrer" className="footer-contact-pill">
-              Creator Portfolio · moheith.tech <ArrowUpRight size={12} />
-            </a>
+            <p className="lp-footer-tagline">
+              Browser-native game IDE, multimodal Gemini copilot, and isolated online arcade.
+            </p>
+            <div className="lp-footer-pills">
+              <a href="mailto:support@yulya.me" className="lp-footer-pill">
+                <Mail size={13} /> support@yulya.me
+              </a>
+              <a href="https://moheith.tech" target="_blank" rel="noreferrer" className="lp-footer-pill">
+                Creator Portfolio · moheith.tech <ArrowUpRight size={12} />
+              </a>
+            </div>
+          </div>
+
+          <div className="lp-footer-col">
+            <h4>Platform</h4>
+            <a href="/arcade" onClick={(e) => { e.preventDefault(); setPage('arcade') }}>Community Arcade</a>
+            <a href="/templates" onClick={(e) => { e.preventDefault(); setPage('templates') }}>Starter Templates</a>
+            <a href="/docs" onClick={(e) => { e.preventDefault(); setPage('docs') }}>Documentation</a>
+          </div>
+
+          <div className="lp-footer-col">
+            <h4>Legal &amp; Support</h4>
+            <a href="/terms" onClick={(e) => { e.preventDefault(); setPage('terms') }}>Terms of Service</a>
+            <a href="/privacy" onClick={(e) => { e.preventDefault(); setPage('privacy') }}>Privacy Policy</a>
+            <a href="mailto:support@yulya.me">support@yulya.me</a>
           </div>
         </div>
 
-        <div className="footer-col">
-          <h4>Platform</h4>
-          <a href="/arcade" onClick={(e) => { e.preventDefault(); setPage('arcade') }}>Community Arcade</a>
-          <a href="/templates" onClick={(e) => { e.preventDefault(); setPage('templates') }}>Starter Templates</a>
-          <a href="/docs" onClick={(e) => { e.preventDefault(); setPage('docs') }}>Documentation</a>
+        <div className="lp-footer-bottom">
+          <span>&copy; {new Date().getFullYear()} Yulya Studio. All rights reserved.</span>
+          <span>
+            Crafted by{' '}
+            <a href="https://moheith.tech" target="_blank" rel="noreferrer" className="lp-portfolio-link">
+              moheith.tech
+            </a>
+          </span>
         </div>
-
-        <div className="footer-col">
-          <h4>Legal &amp; Support</h4>
-          <a href="/terms" onClick={(e) => { e.preventDefault(); setPage('terms') }}>Terms of Service</a>
-          <a href="/privacy" onClick={(e) => { e.preventDefault(); setPage('privacy') }}>Privacy Policy</a>
-          <a href="mailto:support@yulya.me">support@yulya.me</a>
-        </div>
-      </div>
-
-      <div className="editorial-footer-bottom">
-        <span>&copy; {new Date().getFullYear()} Yulya Studio. All rights reserved.</span>
-        <span>
-          Crafted by{' '}
-          <a href="https://moheith.tech" target="_blank" rel="noreferrer" className="footer-portfolio-link">
-            moheith.tech
-          </a>
-        </span>
       </div>
     </footer>
     {modal === 'game' && currentGame && (
@@ -1389,37 +1588,6 @@ export default function App() {
     {modal === 'api-key' && <KeyModal value={apiKey} setValue={setApiKey} close={() => setModal(null)} save={saveKey} remove={removeKey} hasKey={hasKey}/>}
     {toast && <div className="toast"><Check size={15}/>{toast}</div>}
   </div>
-}
-
-function GameCard({ game, index, onClick }: { game: Game; index: number; onClick: () => void }) {
-  return (
-    <article className={`game-card card-${index}`} onClick={onClick} tabIndex={0} onKeyDown={(e) => e.key === 'Enter' && onClick()}>
-      <div className="game-art" style={{ '--game-color': game.color } as React.CSSProperties}>
-        {game.thumbnail ? (
-          <img src={game.thumbnail} alt={game.title} className="game-art-cover-img" />
-        ) : (
-          <>
-            <div className="game-art-stars">✦　·　✧</div>
-            <div className="game-art-object">{game.art}</div>
-          </>
-        )}
-        <span className="art-play"><Play size={14} fill="currentColor"/></span>
-        <span className="art-index">0{index + 1}</span>
-      </div>
-      <div className="game-card-info">
-        <div>
-          <div className="game-genre">{game.genre}</div>
-          <h3>{game.title}</h3>
-          <p>{game.description}</p>
-        </div>
-        <div className="card-meta">
-          <span className="creator-avatar" style={{ background: game.color }}>{game.creator[0]}</span>
-          <span>by <b>{game.creator}</b></span>
-          <span className="play-count"><Play size={11} fill="currentColor"/> {game.plays}</span>
-        </div>
-      </div>
-    </article>
-  )
 }
 
 function NewProjectModal({ name, setName, visibility, setVisibility, templateId, setTemplateId, close, create }: { name: string; setName: (s: string) => void; visibility: 'private' | 'public'; setVisibility: (v: 'private' | 'public') => void; templateId: string; setTemplateId: (t: string) => void; close: () => void; create: () => void }) {
