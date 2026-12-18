@@ -191,6 +191,7 @@ export default function App() {
   const [selectedGenre, setSelectedGenre] = useState('ALL')
   const [previewUrl, setPreviewUrl] = useState('')
   const [isAiGenerating, setIsAiGenerating] = useState(false)
+  const [aiStatusText, setAiStatusText] = useState('')
   const aiAbortController = useRef<AbortController | null>(null)
   const saveTimersRef = useRef<Map<string, number>>(new Map())
   const codeRef = useRef(code)
@@ -445,28 +446,70 @@ export default function App() {
     const controller = new AbortController()
     aiAbortController.current = controller
     setIsAiGenerating(true)
+    setAiStatusText('')
 
-    // Cooldown / inactivity timeout: automatically aborts if no output arrives within 3000s
+    // Inactivity timeout (300s / 5m) — resets on every chunk including server 15s keepalives
     let activityTimer: number | undefined
     const resetActivityTimer = () => {
       if (activityTimer) window.clearTimeout(activityTimer)
       activityTimer = window.setTimeout(() => {
         controller.abort()
-        setChatMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, text: 'Studio AI: Request timed out after 3000 seconds with no response from the model.' } : m))
+        setChatMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, text: 'Studio AI: Request timed out after 5 minutes with no response from the model.' } : m))
         notify('AI request timed out')
-      }, 3000 * 1000)
+      }, 300 * 1000)
     }
     resetActivityTimer()
 
     try {
       let answer = ''
-      const toolsUsed: string[] = []
+      const toolsUsed: Array<{ name: string; path: string }> = []
+      const syncChangedFiles = async (paths: string[], deleted: string[]) => {
+        if (!currentProjectId) return
+        if (deleted.length > 0) {
+          const delSet = new Set(deleted)
+          setCode(prev => {
+            const copy = { ...prev }
+            for (const dp of delSet) delete copy[dp]
+            return copy
+          })
+          setTree(prev => prev.filter(f => !delSet.has(f.name)))
+          setOpenFiles(prev => {
+            const next = prev.filter(t => !delSet.has(t))
+            return next.length > 0 ? next : ['index.html']
+          })
+          setActiveFile(curr => delSet.has(curr) ? 'index.html' : curr)
+        }
+        if (paths.length > 0) {
+          const fetchedUpdates: Record<string, string> = {}
+          for (const pth of paths) {
+            if (TEXT_FILE_EXT_RE.test(pth)) {
+              try {
+                fetchedUpdates[pth] = (await getFile(currentProjectId, pth)).content
+              } catch {}
+            }
+          }
+          if (Object.keys(fetchedUpdates).length > 0) {
+            setCode(prev => ({ ...prev, ...fetchedUpdates }))
+          }
+          setTree(prev => {
+            const existing = new Set(prev.map(f => f.name))
+            const added = paths
+              .filter(pth => !existing.has(pth))
+              .map(pth => ({ name: pth, kind: 'file' as const, language: inferMonacoLanguage(pth) }))
+            return added.length ? [...prev, ...added] : prev
+          })
+        }
+      }
       for await (const event of streamSse(
         `/api/projects/${currentProjectId}/ai/stream`,
         { prompt, model: selectedModel, antigravity: isAntigravityMode, waterfall: useWaterfall, mode: aiMode, images: cleanImgs },
         controller.signal,
+        resetActivityTimer,
       )) {
         resetActivityTimer()
+        if (event.type === 'status' && event.data?.message) {
+          setAiStatusText(String(event.data.message))
+        }
         if (event.type === 'thought') {
           const chunk = event.data.text || ''
           setChatMessages(prev => prev.map(m => m.id === aiMsgId ? {
@@ -475,6 +518,7 @@ export default function App() {
           } : m))
         }
         if (event.type === 'token') {
+          setAiStatusText('')
           answer += event.data.text
           setChatMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, text: answer, tools: [...toolsUsed] } : m))
         }
@@ -485,29 +529,39 @@ export default function App() {
             media: [...(m.media || []), mediaItem]
           } : m))
         }
+        if (event.type === 'files_changed') {
+          const changedPaths: string[] = Array.isArray(event.data?.paths) ? event.data.paths : []
+          const deletedPaths: string[] = Array.isArray(event.data?.deleted) ? event.data.deleted : []
+          await syncChangedFiles(changedPaths, deletedPaths)
+        }
         if (event.type === 'tool') {
           const actionName = event.data.name || 'write_file'
+          const actionPath = String(event.data.path || '')
           const label = actionName === 'create_folder'
-            ? `Created folder ${event.data.path}`
+            ? `Created folder ${actionPath}`
             : actionName === 'create_file'
-            ? `Created ${event.data.path}`
+            ? `Created ${actionPath}`
+            : actionName === 'delete_file'
+            ? `Deleted ${actionPath}`
             : actionName === 'rename_file'
-            ? `Renamed ${event.data.old_path || ''} → ${event.data.path}`
+            ? `Renamed ${event.data.old_path || ''} → ${actionPath}`
             : actionName === 'generate_image_asset'
-            ? `Generated image ${event.data.path}`
+            ? `Generated image ${actionPath}`
             : actionName === 'generate_audio_asset'
-            ? `Generated voice audio ${event.data.path}`
+            ? `Generated voice audio ${actionPath}`
             : actionName === 'capture_cover_snapshot'
             ? `Updated Arcade cover snapshot`
             : actionName === 'update_project_metadata'
             ? `Updated project details`
+            : actionName === 'delegate_agent_task'
+            ? `Consulted ${actionPath}`
             : actionName === 'url_fetch'
-            ? `Fetched ${event.data.path}`
+            ? `Fetched ${actionPath}`
             : actionName === 'search_grounding'
-            ? `Grounded with Google Search: "${event.data.query || event.data.path || ''}"`
-            : `Updated ${event.data.path}`
+            ? `Grounded with Google Search: "${event.data.query || actionPath}"`
+            : `Updated ${actionPath}`
           if (actionName !== 'search_grounding' && actionName !== 'url_fetch') {
-            toolsUsed.push(event.data.path)
+            toolsUsed.push({ name: actionName, path: actionPath })
             setChatMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, tools: [...toolsUsed] } : m))
           }
           notify(label)
@@ -617,6 +671,7 @@ export default function App() {
     } finally {
       if (activityTimer) window.clearTimeout(activityTimer)
       setIsAiGenerating(false)
+      setAiStatusText('')
       aiAbortController.current = null
     }
   }
@@ -996,6 +1051,7 @@ export default function App() {
                 telemetry: conv.telemetry,
                 grounding: conv.grounding,
                 media: conv.media || [],
+                tools: Array.isArray(conv.tools) ? conv.tools : [],
                 waterfallTransitions: conv.telemetry?.waterfallTransitions || []
               })
             }
@@ -1277,7 +1333,7 @@ export default function App() {
     },
     setPage, setModal, setActiveFile, setSidebarOpen, setTerminalOpen, setChat, handleEditor, submitPrompt, shareLink,
     notify, setPreviewKey, setMobileNav, mobileNav, setTree, setNewFileName, addFile, deleteProjectFile, renameProjectFile, toggleVisibility, setSelectedModel: selectModelPersisted, onRefreshModels: () => refreshModels(false), uploadProjectAsset,
-    isAiGenerating, stopAiGeneration, onClearChat: clearChatHistory, onReloadFiles: reloadProjectFiles, updateWaterfall,
+    isAiGenerating, aiStatusText, stopAiGeneration, onClearChat: clearChatHistory, onReloadFiles: reloadProjectFiles, updateWaterfall,
     onUpdateThumbnail: handleUpdateThumbnail,
     onDownloadZip: () => { if (currentGame) void handleDownloadZip(currentGame) },
     onUpdateProjectDetails: handleUpdateProjectDetails,

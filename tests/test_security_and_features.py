@@ -65,6 +65,18 @@ class CapturingMockClient:
 
     async def post(self, url, **kwargs):
         CapturingMockClient.last_requests.append({"url": url, "json": copy.deepcopy(kwargs.get("json"))})
+        if CapturingMockClient.mode == "tts_fallback_gc":
+            if url.endswith("/interactions"):
+                return httpx.Response(400, json={"error": {"message": "Interactions TTS schema unsupported on key"}})
+            if url.endswith(":generateContent") and "tts" in url:
+                wav_b64 = base64.b64encode(b"RIFF\x24\x00\x00\x00WAVEfmt_gc").decode()
+                return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "audio/wav", "data": wav_b64}}]}}]})
+        if CapturingMockClient.mode == "nano_banana_fallback" and url.endswith("/interactions"):
+            model = (kwargs.get("json") or {}).get("model", "")
+            if model == "gemini-nano-banana-3":
+                return httpx.Response(404, json={"error": {"message": "gemini-nano-banana-3 not enabled on key"}})
+            png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfallback-2.1").decode()
+            return httpx.Response(200, json={"steps": [{"type": "model_output", "content": [{"type": "image", "data": png_b64, "mime_type": "image/png"}]}]})
         if url.endswith("/interactions"):
             model = (kwargs.get("json") or {}).get("model", "")
             if "tts" in model:
@@ -132,6 +144,30 @@ class _MockStream:
                             {"functionCall": {"name": "list_available_agents", "args": {}}},
                             {"functionCall": {"name": "delegate_agent_task", "args": {"agent_id": "shader_graphics", "task": "Design a 60fps starfield shader"}}},
                             {"functionCall": {"name": "delegate_agent_task", "args": {"agent_id": "architect", "task": "Audit architecture", "target_model": "anthropic:claude-sonnet-4-5"}}},
+                        ]
+                    }
+                }]
+            }
+            yield "data: " + json.dumps(payload)
+        elif self.mode == "max_tokens_cascade":
+            if self.idx == 0:
+                payload = {
+                    "candidates": [{
+                        "finishReason": "MAX_TOKENS",
+                        "content": {"parts": [{"text": "Part 1 of the game code..."}]},
+                    }]
+                }
+                yield "data: " + json.dumps(payload)
+            else:
+                yield 'data: {"candidates":[{"content":{"parts":[{"text":"Part 2 finished cleanly!"}]}}]}'
+        elif self.mode == "create_then_delete_and_transparent_sprite" and self.idx == 0:
+            payload = {
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            {"functionCall": {"name": "create_file", "args": {"path": "temp_helper.js", "content": "console.log(1);"}}},
+                            {"functionCall": {"name": "delete_file", "args": {"path": "temp_helper.js"}}},
+                            {"functionCall": {"name": "generate_image_asset", "args": {"path": "assets/hero.png", "prompt": "pixel knight", "transparent": True, "aspect_ratio": "1:1"}}},
                         ]
                     }
                 }]
@@ -788,3 +824,65 @@ async def test_multi_provider_registry_canonical_tools_agent_delegation_and_outl
     followup = json.dumps(CapturingMockClient.last_requests[-1]["json"])
     assert "get_project_outline" in followup and "list_available_agents" in followup
     assert "shader_graphics" in followup and "Provider 'anthropic' is not connected yet" in followup
+
+
+@pytest.mark.asyncio
+async def test_nano_banana_3_transparent_tts_fallback_max_tokens_and_files_changed(clients):
+    app_client, _, _ = clients
+    auth = await _signup_user(app_client, "m4_dev@test.dev", username="m4_dev", connect_key=True)
+    proj = (await app_client.post("/api/projects", headers=auth["headers"], json={"title": "Sprite Studio", "visibility": "private"})).json()["project"]
+    pid = proj["id"]
+
+    # 1. Transparent Nano Banana 3 sprite + mid-turn create_file -> delete_file + files_changed SSE + persisted tools
+    CapturingMockClient.mode = "create_then_delete_and_transparent_sprite"
+    CapturingMockClient.call_index = 0
+    CapturingMockClient.last_requests = []
+    res = await app_client.post(
+        f"/api/projects/{pid}/ai/stream",
+        headers=auth["headers"],
+        json={"prompt": "Create helper, remove it, and make transparent hero sprite", "model": "gemini-3.8-flash", "antigravity": True},
+    )
+    assert res.status_code == 200
+    assert "event: files_changed" in res.text
+    img_reqs = [r for r in CapturingMockClient.last_requests if r["url"].endswith("/interactions")]
+    assert len(img_reqs) == 1
+    assert img_reqs[0]["json"]["model"] == "gemini-nano-banana-3"
+    assert img_reqs[0]["json"]["response_format"]["background"] == "transparent"
+    assert img_reqs[0]["json"]["response_format"]["mime_type"] == "image/png"
+    assert (await app_client.get(f"/api/projects/{pid}/files/temp_helper.js")).status_code == 404
+    assert (await app_client.get(f"/api/projects/{pid}/files/assets/hero.png")).status_code == 200
+    # Tools are persisted into /ai/history!
+    hist = (await app_client.get(f"/api/projects/{pid}/ai/history")).json()["conversations"]
+    assert any(any(t.get("name") == "generate_image_asset" for t in (c.get("tools") or [])) for c in hist)
+
+    # 2. Nano Banana 3 -> 2.1 automatic fallback when key lacks NB3 (404)
+    CapturingMockClient.mode = "nano_banana_fallback"
+    CapturingMockClient.last_requests = []
+    raw_fb, mime_fb = await service.generate_image_nano_banana("AIzaKey", service.GEMINI_API_BASE, "coin icon", transparent=True)
+    assert raw_fb.startswith(b"\x89PNG") and b"fallback-2.1" in raw_fb and mime_fb == "image/png"
+    assert [r["json"]["model"] for r in CapturingMockClient.last_requests] == ["gemini-nano-banana-3", "gemini-nano-banana-2.1"]
+
+    # 3. Gemini TTS dual-path fallback (Interactions 400 -> :generateContent AUDIO succeeds!)
+    CapturingMockClient.mode = "tts_fallback_gc"
+    CapturingMockClient.last_requests = []
+    raw_wav, mime_wav = await service.generate_tts_gemini("AIzaKey", service.GEMINI_API_BASE, "Level up!", "Kore", "excited")
+    assert raw_wav.startswith(b"RIFF") and b"WAVEfmt_gc" in raw_wav and mime_wav == "audio/wav"
+    assert any(":generateContent" in r["url"] for r in CapturingMockClient.last_requests)
+
+    # 4. MAX_TOKENS cascade MUST append model_parts BEFORE continuation user message (zero consecutive user roles!)
+    CapturingMockClient.mode = "max_tokens_cascade"
+    CapturingMockClient.call_index = 0
+    CapturingMockClient.last_requests = []
+    wf_res = await app_client.post(
+        f"/api/projects/{pid}/ai/stream",
+        headers=auth["headers"],
+        json={"prompt": "Write huge game", "model": "gemini-3.8-flash", "waterfall": True},
+    )
+    assert wf_res.status_code == 200
+    assert "event: waterfall_transition" in wf_res.text
+    assert len(CapturingMockClient.last_requests) >= 2
+    second_contents = CapturingMockClient.last_requests[1]["json"]["contents"]
+    roles = [c["role"] for c in second_contents]
+    # Must end with [..., 'model', 'user'] — never ['user', 'user']!
+    assert roles[-2:] == ["model", "user"]
+    assert "Part 1 of the game code..." in json.dumps(second_contents[-2])

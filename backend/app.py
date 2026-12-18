@@ -2376,6 +2376,7 @@ async def record_conversation_turn_complete(
     telemetry: dict[str, Any] | None = None,
     grounding: dict[str, Any] | None = None,
     media: list[dict[str, Any]] | None = None,
+    tools: list[dict[str, str]] | None = None,
     error: str | None = None,
 ) -> None:
     update_data: dict[str, Any] = {
@@ -2390,6 +2391,8 @@ async def record_conversation_turn_complete(
         update_data["grounding"] = grounding
     if media:
         update_data["media"] = media[:20]
+    if tools:
+        update_data["tools"] = tools[:40]
     if error:
         update_data["error"] = error
     await store.collection("conversation_turns").update_one(
@@ -2759,13 +2762,14 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
         },
         {
             "name": "generate_image_asset",
-            "description": "Nano Banana 2.1 image tool: generate or edit custom PNG/WebP game sprites, tilesets, icons, UI illustrations, textures, or backgrounds directly into the project AND display the generated image inline in chat. Optionally pass existing project image paths in 'reference_paths' for image editing or character consistency.",
+            "description": "Nano Banana 3 / 2.1 image tool: generate or edit custom PNG/WebP game sprites (set transparent=true for native alpha-transparent PNG sprites!), tilesets, icons, UI illustrations, textures, or backgrounds directly into the project AND display the generated image inline in chat. Optionally pass existing project image paths in 'reference_paths' for image editing or character consistency.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
-                    "path": {"type": "STRING", "description": "Destination image path ending in .png, .jpg, or .webp (e.g. 'assets/hero.png')."},
+                    "path": {"type": "STRING", "description": "Destination image path ending in .png, .jpg, or .webp (use .png when transparent=true, e.g. 'assets/hero.png')."},
                     "prompt": {"type": "STRING", "description": "Detailed visual art prompt describing style, palette, lighting, and framing."},
                     "aspect_ratio": {"type": "STRING", "description": "Optional aspect ratio: '1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3', or '21:9'."},
+                    "transparent": {"type": "BOOLEAN", "description": "Set true for game sprites/icons/items needing a native transparent alpha PNG background (Nano Banana 3)."},
                     "reference_paths": {
                         "type": "ARRAY",
                         "items": {"type": "STRING"},
@@ -2889,8 +2893,8 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
         mode_banner = (
             "MODE: ANTIGRAVITY AUTONOMOUS BUILD ENGINE.\n"
             "Follow a rigorous 4-step engineering loop on every request:\n"
-            "1. ARCHITECT: Inspect project files (`read_file_lines`, `regex_search`, `list_assets`). Use `search_grounding` or `url_fetch` when current Web API, shader, or library docs matter.\n"
-            "2. BUILD CLEANLY: Prefer `batch_edit_files` or surgical `edit_file(path, search, replace)` for existing files. Use `generate_image_asset` (Nano Banana 2.1, supports multi-image reference editing!) and `generate_audio_asset` (Gemini 3.8 TTS) whenever custom sprites, backgrounds, icons, or voice lines will elevate the project—any generated image or audio automatically appears right inside the chat. Never write placeholder TODOs or truncated code.\n"
+            "1. ARCHITECT: Inspect project structure quickly with `get_project_outline`, `read_file_lines`, `regex_search`, and `list_assets`. Use `search_grounding` or `url_fetch` when current Web API, shader, or library docs matter, or consult `list_available_agents` + `delegate_agent_task` for hard shader math, physics, or architecture reviews.\n"
+            "2. BUILD CLEANLY: Prefer `batch_edit_files` or surgical `edit_file(path, search, replace)` for existing files. Use `generate_image_asset` (Nano Banana 3/2.1 — supports `transparent: true` native alpha PNG sprites and multi-image reference editing!) and `generate_audio_asset` (Gemini 3.8 TTS) whenever custom sprites, backgrounds, icons, or voice lines will elevate the project—any generated image or audio automatically appears right inside the chat. Never write placeholder TODOs or truncated code.\n"
             "3. HEADLESS GAME SCREENSHARE & FULL AUTONOMOUS VERIFICATION: Run `check_project_diagnostics()`, call `request_reload()`, then use `inspect_game_screen()`, `get_preview_state()`, `evaluate_in_preview()` (supports async/await), and `send_game_input()` (click, double_click, right_click, move, drag, type, scroll, keyboard press/hold, touch tap/swipe, wait — with `capture_after=true` returning the updated live screenshot + errors + DOM). Actively click Start, playtest controls, inspect rendered pixels & console logs, fix any blank/black canvas, clipped UI, or broken button immediately, and re-verify before answering.\n"
             "4. POLISH: Ensure responsive desktop + mobile controls (`click` + `pointerdown` + touch + keyboard), crisp `devicePixelRatio` Canvas scaling, smooth delta-time `requestAnimationFrame` physics, juicy feedback, and `window.YulyaSDK?.submitScore(score)` for score-based games."
         )
@@ -2954,15 +2958,55 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
     )
 
     user_doc = await store.collection("users").find_one({"id": user["id"]})
+    has_custom_waterfall = bool((user_doc or {}).get("waterfall"))
     user_waterfall = normalize_waterfall((user_doc or {}).get("waterfall"))
     use_waterfall = bool(body.waterfall)
     model_chain = [model]
     if use_waterfall:
-        for wf_m in user_waterfall:
-            if wf_m not in model_chain:
-                model_chain.append(wf_m)
+        # When no custom waterfall is configured and we have live models on the key, prefer live fallbacks before static defaults
+        if not has_custom_waterfall and live_models_cache:
+            for lm in live_models_cache:
+                lm_id = str(lm.get("id") or "")
+                if lm_id and lm_id.startswith("gemini-") and lm_id not in model_chain:
+                    model_chain.append(lm_id)
+                if len(model_chain) >= 4:
+                    break
+        else:
+            for wf_m in user_waterfall:
+                if wf_m not in model_chain:
+                    model_chain.append(wf_m)
 
     chain_info = [{"model": m, "alias": f"M{i+1}" if use_waterfall else "Primary"} for i, m in enumerate(model_chain)]
+
+    def _prune_old_inline_images(turn_contents: list[dict[str, Any]], keep_recent: int = 2) -> list[dict[str, Any]]:
+        """Keep at most `keep_recent` tool-generated inline screenshots in long loops to prevent token/payload bloat."""
+        # Count inlineData occurrences in tool-response turns (turns after initial user prompt)
+        inline_positions: list[tuple[int, int]] = []
+        for ci, msg in enumerate(turn_contents):
+            if ci == 0:
+                continue
+            parts = msg.get("parts") or []
+            has_fn_resp = any(isinstance(p, dict) and "functionResponse" in p for p in parts)
+            if not has_fn_resp:
+                continue
+            for pi, part in enumerate(parts):
+                if isinstance(part, dict) and "inlineData" in part:
+                    inline_positions.append((ci, pi))
+        if len(inline_positions) <= keep_recent:
+            return turn_contents
+        to_prune = set(inline_positions[:-keep_recent])
+        pruned: list[dict[str, Any]] = []
+        for ci, msg in enumerate(turn_contents):
+            parts = msg.get("parts") or []
+            if any((ci, pi) in to_prune for pi in range(len(parts))):
+                new_parts = [
+                    {"text": "[Earlier preview screenshot omitted to preserve context window]"} if (ci, pi) in to_prune else p
+                    for pi, p in enumerate(parts)
+                ]
+                pruned.append({**msg, "parts": new_parts})
+            else:
+                pruned.append(msg)
+        return pruned
 
     async def stream():
         nonlocal contents, live_models_cache
@@ -2970,6 +3014,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
         thought_text: list[str] = []
         turn_grounding: dict[str, list[Any]] = {"queries": [], "sources": []}
         turn_media: list[dict[str, Any]] = []
+        turn_tools: list[dict[str, str]] = []
         waterfall_transitions: list[dict[str, Any]] = []
         turn_start_time = time.time()
         calls = 0
@@ -3011,7 +3056,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                     # Adaptive thinkingConfig (high reasoning in Antigravity on Gemini 3.x+/2.5; NEVER sets temperature!)
                     request_body: dict[str, Any] = {
                         "systemInstruction": {"parts": [{"text": system}]},
-                        "contents": contents,
+                        "contents": _prune_old_inline_images(contents, keep_recent=2),
                         "tools": tool_declarations,
                     }
                     thinking_cfg = None if active_model in disable_thinking_models else build_thinking_config(active_model, is_antigravity, is_plan_mode)
@@ -3157,6 +3202,8 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                             thought_text.append(trans_thought)
                             yield "event: thought\ndata: " + json.dumps({"text": trans_thought}) + "\n\n"
                             if turn_interrupted_by_tokens:
+                                if model_parts:
+                                    contents.append({"role": "model", "parts": model_parts})
                                 contents.append({"role": "user", "parts": [{"text": "Continue from where you left off without repeating earlier code."}]})
                             continue
                         current_stat["status"] = "failed"
@@ -3322,6 +3369,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                         current_stat["output_tokens"] += int(sub_usage.get("output_tokens") or 0)
                                         current_stat["total_tokens"] += int(sub_usage.get("total_tokens") or 0)
                                     result = delegated
+                                    turn_tools.append({"name": "delegate_agent_task", "path": f"{delegated.get('agent_id', sub_agent_id)} ({delegated.get('model', active_model)})"})
                                     yield "event: tool\ndata: " + json.dumps({"name": "delegate_agent_task", "path": f"{delegated.get('agent_id', sub_agent_id)} ({delegated.get('model', active_model)})"}) + "\n\n"
                             elif name == "get_preview_state":
                                 call_id, fut = vision_broker.register(user["id"], pid)
@@ -3381,13 +3429,16 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 etag = await persist_project_file(project, rel, encoded, baseline_etags.get(rel), enforce_etag=bool(baseline_etags.get(rel)))
                                 baseline_etags[rel] = etag
                                 result = {"patched": rel, "bytes": len(encoded)}
+                                turn_tools.append({"name": "edit_file", "path": rel})
                                 yield "event: tool\ndata: " + json.dumps({"name": "edit_file", "path": rel}) + "\n\n"
+                                yield "event: files_changed\ndata: " + json.dumps({"paths": [rel]}) + "\n\n"
                             elif name == "batch_edit_files":
                                 edits_list = args.get("edits") or []
                                 if not isinstance(edits_list, list) or not edits_list:
                                     raise HTTPException(400, "batch_edit_files requires a non-empty 'edits' array")
                                 applied: list[dict[str, Any]] = []
                                 errors_list: list[dict[str, Any]] = []
+                                changed_batch_paths: list[str] = []
                                 for idx_e, edit_item in enumerate(edits_list[:20]):
                                     if not isinstance(edit_item, dict):
                                         continue
@@ -3399,9 +3450,13 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                         etag = await persist_project_file(project, rel, encoded, baseline_etags.get(rel), enforce_etag=bool(baseline_etags.get(rel)))
                                         baseline_etags[rel] = etag
                                         applied.append({"index": idx_e, "path": rel, "bytes": len(encoded)})
+                                        changed_batch_paths.append(rel)
+                                        turn_tools.append({"name": "edit_file", "path": rel})
                                         yield "event: tool\ndata: " + json.dumps({"name": "edit_file", "path": rel}) + "\n\n"
                                     except HTTPException as edit_exc:
                                         errors_list.append({"index": idx_e, "path": edit_item.get("path"), "error": str(edit_exc.detail)})
+                                if changed_batch_paths:
+                                    yield "event: files_changed\ndata: " + json.dumps({"paths": list(dict.fromkeys(changed_batch_paths))}) + "\n\n"
                                 result = {"applied": applied, "errors": errors_list}
                             elif name == "rename_file":
                                 old_rel = files_store._relative(str(args.get("old_path") or ""))
@@ -3414,11 +3469,16 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 baseline_etags.pop(old_rel, None)
                                 baseline_etags[new_rel] = new_etag
                                 result = {"renamed": old_rel, "to": new_rel}
+                                turn_tools.append({"name": "rename_file", "path": f"{old_rel} → {new_rel}"})
                                 yield "event: tool\ndata: " + json.dumps({"name": "rename_file", "path": new_rel, "old_path": old_rel}) + "\n\n"
+                                yield "event: files_changed\ndata: " + json.dumps({"paths": [new_rel], "deleted": [old_rel]}) + "\n\n"
                             elif name == "generate_image_asset":
                                 rel = files_store._relative(str(args.get("path") or "assets/generated.png"))
                                 if Path(rel).suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
                                     raise HTTPException(400, "Image asset path must end in .png, .jpg, or .webp")
+                                want_transparent = bool(args.get("transparent", False))
+                                if want_transparent and Path(rel).suffix.lower() != ".png":
+                                    rel = str(Path(rel).with_suffix(".png")).replace("\\", "/")
                                 ref_imgs: list[tuple[str, bytes]] = []
                                 for ref_p in (args.get("reference_paths") or [])[:4]:
                                     try:
@@ -3429,9 +3489,14 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                         continue
                                 prompt_val = str(args.get("prompt") or "")
                                 aspect_val = str(args.get("aspect_ratio") or "").strip() or None
-                                yield "event: status\ndata: " + json.dumps({"message": f"Generating '{rel}' with Nano Banana 2.1…"}) + "\n\n"
+                                yield "event: status\ndata: " + json.dumps({"message": f"Generating '{rel}' with Nano Banana {'3 (Transparent PNG)' if want_transparent else '3'}…"}) + "\n\n"
                                 raw_img, img_mime = await generate_image_nano_banana(
-                                    api_key, GEMINI_API_BASE, prompt_val, aspect_ratio=aspect_val, reference_images=ref_imgs or None
+                                    api_key,
+                                    GEMINI_API_BASE,
+                                    prompt_val,
+                                    aspect_ratio=aspect_val,
+                                    reference_images=ref_imgs or None,
+                                    transparent=want_transparent,
                                 )
                                 etag = await persist_project_file(project, rel, raw_img, None, enforce_etag=False)
                                 baseline_etags[rel] = etag
@@ -3447,9 +3512,11 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 turn_media.append(media_item)
                                 # Attach generated image back to model too so Gemini can visually inspect its own generated art!
                                 extra_multimodal_parts.append({"inlineData": {"mimeType": img_mime, "data": base64.b64encode(raw_img).decode("ascii")}})
-                                result = {"generated_image": rel, "url": media_url, "size": len(raw_img), "mime_type": img_mime}
+                                result = {"generated_image": rel, "url": media_url, "size": len(raw_img), "mime_type": img_mime, "transparent": want_transparent}
+                                turn_tools.append({"name": "generate_image_asset", "path": rel})
                                 yield "event: media\ndata: " + json.dumps(media_item) + "\n\n"
                                 yield "event: tool\ndata: " + json.dumps({"name": "generate_image_asset", "path": rel}) + "\n\n"
+                                yield "event: files_changed\ndata: " + json.dumps({"paths": [rel]}) + "\n\n"
                             elif name == "generate_audio_asset":
                                 rel = files_store._relative(str(args.get("path") or "assets/audio/voice.wav"))
                                 if Path(rel).suffix.lower() != ".wav":
@@ -3472,8 +3539,10 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 }
                                 turn_media.append(media_item)
                                 result = {"generated_audio": rel, "url": media_url, "voice": tts_voice, "size": len(raw_wav), "mime_type": wav_mime}
+                                turn_tools.append({"name": "generate_audio_asset", "path": rel})
                                 yield "event: media\ndata: " + json.dumps(media_item) + "\n\n"
                                 yield "event: tool\ndata: " + json.dumps({"name": "generate_audio_asset", "path": rel}) + "\n\n"
+                                yield "event: files_changed\ndata: " + json.dumps({"paths": [rel]}) + "\n\n"
                             elif name == "capture_cover_snapshot":
                                 call_id, fut = vision_broker.register(user["id"], pid)
                                 yield "event: inspect_game_screen\ndata: " + json.dumps({"call_id": call_id, "device_mode": "desktop", "for_cover": True}) + "\n\n"
@@ -3496,6 +3565,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                     thumb_ep = f"/api/projects/{pid}/thumbnail?v={now_ts}"
                                     media_item = {"kind": "image", "path": "Arcade Cover", "url": thumb_ep, "caption": "Saved as official Arcade Cover", "mime_type": "image/jpeg"}
                                     turn_media.append(media_item)
+                                    turn_tools.append({"name": "capture_cover_snapshot", "path": "Arcade Cover"})
                                     yield "event: media\ndata: " + json.dumps(media_item) + "\n\n"
                                     yield "event: tool\ndata: " + json.dumps({"name": "capture_cover_snapshot", "path": "Arcade Cover"}) + "\n\n"
                                     result = {"saved": True, "thumbnail_url": thumb_ep}
@@ -3515,6 +3585,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 await store.collection("projects").update_one({"id": pid}, {"$set": upd})
                                 project.update(upd)
                                 result = {"updated": upd}
+                                turn_tools.append({"name": "update_project_metadata", "path": upd.get("title") or "metadata"})
                                 yield "event: tool\ndata: " + json.dumps({"name": "update_project_metadata", "path": upd.get("title") or "metadata"}) + "\n\n"
                             elif name == "url_fetch":
                                 if not is_antigravity:
@@ -3530,29 +3601,37 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 etag = await persist_project_file(project, rel, content_bytes, None, enforce_etag=False)
                                 baseline_etags[rel] = etag
                                 result = {"created": rel, "size": len(content_bytes)}
+                                turn_tools.append({"name": "create_file", "path": rel})
                                 yield "event: tool\ndata: " + json.dumps({"name": "create_file", "path": rel}) + "\n\n"
+                                yield "event: files_changed\ndata: " + json.dumps({"paths": [rel]}) + "\n\n"
                             elif name == "create_folder":
                                 clean_folder = str(args.get("folder_path") or "").replace("\\", "/").strip("/")
                                 marker_path = files_store._relative(f"{clean_folder}/.keep.json")
                                 etag = await persist_project_file(project, marker_path, b'{"folder": true}', None, enforce_etag=False)
                                 baseline_etags[marker_path] = etag
                                 result = {"created_folder": clean_folder}
+                                turn_tools.append({"name": "create_folder", "path": clean_folder})
                                 yield "event: tool\ndata: " + json.dumps({"name": "create_folder", "path": clean_folder}) + "\n\n"
+                                yield "event: files_changed\ndata: " + json.dumps({"paths": [marker_path]}) + "\n\n"
                             elif name == "write_file":
                                 rel = files_store._relative(str(args.get("path") or ""))
                                 content_bytes = str(args.get("content") or "").encode("utf-8")
                                 etag = await persist_project_file(project, rel, content_bytes, baseline_etags.get(rel), enforce_etag=bool(baseline_etags.get(rel)))
                                 baseline_etags[rel] = etag
                                 result = {"saved": rel, "size": len(content_bytes)}
+                                turn_tools.append({"name": "write_file", "path": rel})
                                 yield "event: tool\ndata: " + json.dumps({"name": "write_file", "path": rel}) + "\n\n"
+                                yield "event: files_changed\ndata: " + json.dumps({"paths": [rel]}) + "\n\n"
                             elif name == "delete_file":
                                 rel = files_store._relative(str(args.get("path") or ""))
                                 if rel == "index.html":
                                     raise HTTPException(400, "Cannot delete index.html")
-                                await remove_project_file(project, rel, baseline_etags.get(rel), enforce_etag=True)
+                                await remove_project_file(project, rel, baseline_etags.get(rel), enforce_etag=bool(baseline_etags.get(rel)))
                                 baseline_etags.pop(rel, None)
                                 result = {"deleted": rel}
+                                turn_tools.append({"name": "delete_file", "path": rel})
                                 yield "event: tool\ndata: " + json.dumps({"name": "delete_file", "path": rel}) + "\n\n"
+                                yield "event: files_changed\ndata: " + json.dumps({"deleted": [rel]}) + "\n\n"
                             elif name == "search_files":
                                 query = str(args.get("query", "")).strip().lower()
                                 if not query or len(query) > 200:
@@ -3710,6 +3789,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                 thought_text="".join(thought_text), status="complete", telemetry=telemetry_payload,
                 grounding=turn_grounding if (turn_grounding["queries"] or turn_grounding["sources"]) else None,
                 media=turn_media or None,
+                tools=turn_tools or None,
             )
             await record_user_token_usage(user["id"], total_turn_tokens, turn_input_tokens, turn_output_tokens)
             yield "event: telemetry\ndata: " + json.dumps(telemetry_payload) + "\n\n"

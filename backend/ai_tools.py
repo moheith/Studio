@@ -549,16 +549,44 @@ def parse_data_url_image(data_url: str, max_bytes: int = 2_500_000) -> tuple[str
     return mime_type, b64
 
 
+def _extract_interaction_media(data: dict[str, Any], media_kind: str, default_mime: str) -> tuple[bytes, str] | None:
+    """Extract base64 image/audio bytes from either Interactions API steps or generateContent candidates."""
+    for step in reversed(data.get("steps", []) or []):
+        if step.get("type") != "model_output":
+            continue
+        for block in reversed(step.get("content", []) or []):
+            if block.get("type") == media_kind and block.get("data"):
+                raw = base64.b64decode(block["data"])
+                mime = block.get("mime_type") or default_mime
+                return raw, mime
+    for cand in data.get("candidates", []) or []:
+        for part in (cand.get("content") or {}).get("parts", []) or []:
+            inline = part.get("inlineData") or part.get("inline_data")
+            if inline and inline.get("data"):
+                mime = inline.get("mimeType") or inline.get("mime_type") or default_mime
+                if media_kind == "image" and mime.startswith("image/"):
+                    return base64.b64decode(inline["data"]), mime
+                if media_kind == "audio" and mime.startswith("audio/"):
+                    return base64.b64decode(inline["data"]), mime
+    return None
+
+
 async def generate_image_nano_banana(
     api_key: str,
     gemini_api_base: str,
     prompt: str,
-    model: str = "gemini-nano-banana-2.1",
+    model: str = "gemini-nano-banana-3",
     aspect_ratio: str | None = None,
     reference_images: list[tuple[str, bytes]] | None = None,
+    transparent: bool = False,
 ) -> tuple[bytes, str]:
-    """Generate or edit a PNG/JPEG/WebP sprite, texture, or cover using Nano Banana 2.1 Interactions REST API."""
-    clean_model = normalize_model_id(model) or "gemini-nano-banana-2.1"
+    """Generate or edit PNG/JPEG/WebP sprites (with native Nano Banana 3 transparent alpha support & fallback)."""
+    clean_model = normalize_model_id(model) or "gemini-nano-banana-3"
+    candidates = list(
+        dict.fromkeys(
+            (["gemini-nano-banana-3", clean_model, "gemini-nano-banana-2.1"] if transparent else [clean_model, "gemini-nano-banana-3", "gemini-nano-banana-2.1"])
+        )
+    )
     input_blocks: list[dict[str, Any]] = []
     if reference_images:
         for ref_mime, ref_bytes in reference_images[:4]:
@@ -570,47 +598,61 @@ async def generate_image_nano_banana(
                 }
             )
     prompt_text = prompt.strip()
-    if aspect_ratio and aspect_ratio.strip() in ALLOWED_IMAGE_ASPECT_RATIOS:
-        prompt_text = f"{prompt_text} (Aspect ratio: {aspect_ratio.strip()})"
+    valid_ratio = aspect_ratio.strip() if (aspect_ratio and aspect_ratio.strip() in ALLOWED_IMAGE_ASPECT_RATIOS) else None
+    if valid_ratio:
+        prompt_text = f"{prompt_text} (Aspect ratio: {valid_ratio})"
+    if transparent:
+        prompt_text = f"{prompt_text} (Isolated game sprite on a clean transparent alpha background)"
     input_blocks.append({"type": "text", "text": prompt_text})
 
-    body: dict[str, Any] = {
-        "model": clean_model,
-        "input": input_blocks,
-    }
-    if aspect_ratio and aspect_ratio.strip() in ALLOWED_IMAGE_ASPECT_RATIOS:
-        body["generation_config"] = {"image_config": {"aspect_ratio": aspect_ratio.strip()}}
-
+    last_err = "Try again later"
+    last_status = 502
     async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=20.0)) as client:
-        resp = await client.post(
-            f"{gemini_api_base}/interactions",
-            headers={
-                "x-goog-api-key": api_key,
-                "Content-Type": "application/json",
-                "Api-Revision": API_REVISION_HEADER,
-            },
-            json=body,
-        )
-    if resp.status_code == 429:
-        raise HTTPException(429, "Gemini API rate limit reached while generating image")
-    if resp.status_code >= 400:
-        err_msg = ""
-        try:
-            err_msg = resp.json().get("error", {}).get("message", "")
-        except Exception:
-            pass
-        raise HTTPException(502, f"Image generation failed ({resp.status_code}): {err_msg or 'Try again later'}")
+        for idx, cand_model in enumerate(candidates):
+            body: dict[str, Any] = {
+                "model": cand_model,
+                "input": input_blocks,
+            }
+            if cand_model == "gemini-nano-banana-3" and (transparent or valid_ratio):
+                rf: dict[str, Any] = {"type": "image", "mime_type": "image/png"}
+                if transparent:
+                    rf["background"] = "transparent"
+                if valid_ratio:
+                    rf["aspect_ratio"] = valid_ratio
+                body["response_format"] = rf
+            elif valid_ratio:
+                body["generation_config"] = {"image_config": {"aspect_ratio": valid_ratio}}
 
-    data = resp.json()
-    for step in reversed(data.get("steps", [])):
-        if step.get("type") != "model_output":
-            continue
-        for block in reversed(step.get("content", [])):
-            if block.get("type") == "image" and block.get("data"):
-                raw = base64.b64decode(block["data"])
-                mime = block.get("mime_type") or "image/png"
-                return raw, mime
-    raise HTTPException(502, "Nano Banana did not return an image for this prompt")
+            resp = await client.post(
+                f"{gemini_api_base}/interactions",
+                headers={
+                    "x-goog-api-key": api_key,
+                    "Content-Type": "application/json",
+                    "Api-Revision": API_REVISION_HEADER,
+                },
+                json=body,
+            )
+            if resp.status_code == 429:
+                raise HTTPException(429, "Gemini API rate limit reached while generating image")
+            if resp.status_code < 400:
+                extracted = _extract_interaction_media(resp.json(), "image", "image/png")
+                if extracted:
+                    return extracted
+                last_err = f"{cand_model} returned no image payload"
+                continue
+
+            last_status = resp.status_code
+            try:
+                last_err = resp.json().get("error", {}).get("message", "") or f"HTTP {resp.status_code}"
+            except Exception:
+                last_err = f"HTTP {resp.status_code}"
+            # Cascade on model-not-found / unsupported schema / server error
+            if resp.status_code in {400, 404, 422, 500, 503} and idx + 1 < len(candidates):
+                logger.info("Nano Banana fallback from %s (%s) -> %s", cand_model, resp.status_code, candidates[idx + 1])
+                continue
+            break
+
+    raise HTTPException(502, f"Image generation failed ({last_status}): {last_err}")
 
 
 async def generate_tts_gemini(
@@ -621,10 +663,13 @@ async def generate_tts_gemini(
     style: str = "clear and expressive",
     model: str = "gemini-3.8-flash-tts",
 ) -> tuple[bytes, str]:
-    """Generate WAV voice audio using Gemini 3.8 Flash TTS Interactions REST API."""
+    """Generate WAV voice audio via Gemini TTS Interactions REST API with automatic :generateContent fallback."""
     clean_model = normalize_model_id(model) or "gemini-3.8-flash-tts"
     safe_voice = re.sub(r"[^A-Za-z0-9_-]", "", voice or "Kore") or "Kore"
-    body = {
+    clean_style = (style or "clear and expressive").strip()[:120]
+    clean_text = text.strip()
+
+    interactions_body = {
         "model": clean_model,
         "input": [
             {
@@ -632,11 +677,11 @@ async def generate_tts_gemini(
                 "content": [
                     {
                         "type": "text",
-                        "text": text.strip(),
+                        "text": clean_text,
                         "annotations": [
                             {
                                 "type": "speech_metadata",
-                                "style": (style or "clear and expressive").strip()[:120],
+                                "style": clean_style,
                             }
                         ],
                     }
@@ -648,7 +693,11 @@ async def generate_tts_gemini(
             "speech_config": [{"voice": safe_voice}],
         },
     }
+
+    last_status = 502
+    last_err = "Try again later"
     async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=20.0)) as client:
+        # Path A: Interactions REST API
         resp = await client.post(
             f"{gemini_api_base}/interactions",
             headers={
@@ -656,25 +705,60 @@ async def generate_tts_gemini(
                 "Content-Type": "application/json",
                 "Api-Revision": API_REVISION_HEADER,
             },
-            json=body,
+            json=interactions_body,
         )
-    if resp.status_code == 429:
-        raise HTTPException(429, "Gemini API rate limit reached while generating speech")
-    if resp.status_code >= 400:
-        err_msg = ""
-        try:
-            err_msg = resp.json().get("error", {}).get("message", "")
-        except Exception:
-            pass
-        raise HTTPException(502, f"Speech generation failed ({resp.status_code}): {err_msg or 'Try again later'}")
+        if resp.status_code == 429:
+            raise HTTPException(429, "Gemini API rate limit reached while generating speech")
+        if resp.status_code < 400:
+            extracted = _extract_interaction_media(resp.json(), "audio", "audio/wav")
+            if extracted:
+                return extracted
+        else:
+            last_status = resp.status_code
+            try:
+                last_err = resp.json().get("error", {}).get("message", "") or f"HTTP {resp.status_code}"
+            except Exception:
+                last_err = f"HTTP {resp.status_code}"
 
-    data = resp.json()
-    for step in reversed(data.get("steps", [])):
-        if step.get("type") != "model_output":
-            continue
-        for block in reversed(step.get("content", [])):
-            if block.get("type") == "audio" and block.get("data"):
-                raw = base64.b64decode(block["data"])
-                mime = block.get("mime_type") or "audio/wav"
-                return raw, mime
-    raise HTTPException(502, "Gemini TTS did not return audio for this prompt")
+        # Path B: Standard :generateContent AUDIO fallback across TTS models (eliminates schema/model mismatch failures)
+        tts_fallback_models = list(dict.fromkeys([clean_model, "gemini-3.8-flash-tts", "gemini-2.5-flash-preview-tts"]))
+        for tts_mod in tts_fallback_models:
+            gc_body = {
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "text": f"Speak in a {clean_style} tone: {clean_text}" if "2.5" in tts_mod else clean_text,
+                            }
+                        ],
+                    }
+                ],
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {
+                        "voiceConfig": {
+                            "prebuiltVoiceConfig": {"voiceName": safe_voice},
+                        }
+                    },
+                },
+            }
+            fb_resp = await client.post(
+                f"{gemini_api_base}/models/{tts_mod}:generateContent",
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                json=gc_body,
+            )
+            if fb_resp.status_code == 429:
+                raise HTTPException(429, "Gemini API rate limit reached while generating speech")
+            if fb_resp.status_code < 400:
+                extracted = _extract_interaction_media(fb_resp.json(), "audio", "audio/wav")
+                if extracted:
+                    return extracted
+            else:
+                last_status = fb_resp.status_code
+                try:
+                    last_err = fb_resp.json().get("error", {}).get("message", "") or f"HTTP {fb_resp.status_code}"
+                except Exception:
+                    last_err = f"HTTP {fb_resp.status_code}"
+
+    raise HTTPException(502, f"Speech generation failed ({last_status}): {last_err}")

@@ -62,13 +62,15 @@ export type ChatMediaItem = {
   size?: number
 }
 
+export type ChatToolAction = string | { name: string; path: string }
+
 export type ChatMessage = {
   id: string
   role: 'user' | 'ai'
   text: string
   thought?: string
   time?: number
-  tools?: string[]
+  tools?: ChatToolAction[]
   images?: string[]
   media?: ChatMediaItem[]
   model?: string

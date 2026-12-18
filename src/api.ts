@@ -103,7 +103,22 @@ export async function uploadAsset(projectId: string, file: File) {
   return payload as { path: string; etag: string; size: number }
 }
 
-export async function* streamSse(path: string, body: unknown, signal?: AbortSignal) {
+function parseSseBlock(block: string): { type: string; data: any } | null {
+  const lines = block.split('\n').filter((l) => l.trim() && !l.startsWith(':'))
+  if (lines.length === 0) return null
+  const type = lines.find((x) => x.startsWith('event:'))?.slice(6).trim() ?? 'message'
+  const dataLines = lines.filter((x) => x.startsWith('data:')).map((x) => x.slice(5).trimStart())
+  if (dataLines.length === 0) return null
+  const data = dataLines.join('\n').trim()
+  if (!data || data === '[DONE]') return null
+  try {
+    return { type, data: JSON.parse(data) }
+  } catch {
+    return { type, data: { text: data, message: data } }
+  }
+}
+
+export async function* streamSse(path: string, body: unknown, signal?: AbortSignal, onActivity?: () => void) {
   const response = await fetch(`${API_ORIGIN}${path}`, {
     method: 'POST',
     credentials: 'include',
@@ -124,23 +139,21 @@ export async function* streamSse(path: string, body: unknown, signal?: AbortSign
   let buffer = ''
   while (true) {
     const { done, value } = await reader.read()
-    buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done })
+    if (value && value.byteLength > 0) onActivity?.()
+    buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done }).replace(/\r\n/g, '\n')
     const events = buffer.split('\n\n')
     buffer = events.pop() ?? ''
-    for (const event of events) {
-      const lines = event.split('\n').filter((l) => l.trim() && !l.startsWith(':'))
-      if (lines.length === 0) continue
-      const type = lines.find((x) => x.startsWith('event:'))?.slice(6).trim() ?? 'message'
-      const dataLine = lines.find((x) => x.startsWith('data:'))
-      if (!dataLine) continue
-      const data = dataLine.slice(5).trim()
-      try {
-        yield { type, data: JSON.parse(data) }
-      } catch {
-        yield { type, data: { text: data, message: data } }
-      }
+    for (const rawBlock of events) {
+      const parsed = parseSseBlock(rawBlock)
+      if (parsed) yield parsed
     }
-    if (done) break
+    if (done) {
+      if (buffer.trim()) {
+        const trailing = parseSseBlock(buffer)
+        if (trailing) yield trailing
+      }
+      break
+    }
   }
 }
 

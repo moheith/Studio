@@ -64,6 +64,7 @@ type StudioProps = {
   onClearChat: () => void
   onReloadFiles: () => void
   isAiGenerating?: boolean
+  aiStatusText?: string
   stopAiGeneration?: () => void
   isAntigravityMode?: boolean
   setIsAntigravityMode?: (v: boolean) => void
@@ -447,14 +448,25 @@ export default function StudioPage(p: StudioProps) {
   const [sharedGameFrame, setSharedGameFrame] = useState<{ dataUrl: string; width: number; height: number; time: string } | null>(null)
   const [mobileTab, setMobileTab] = useState<'files' | 'code' | 'preview' | 'chat'>('code')
   const chatImageInputRef = useRef<HTMLInputElement | null>(null)
-  const pendingVisionCallIdRef = useRef<string | null>(null)
-  const pendingStateCallIdRef = useRef<string | null>(null)
-  const pendingChatPreviewAttachRef = useRef(false)
-  const headlessStreamReqRef = useRef(false)
+  const pendingVisionCallsRef = useRef<Map<string, { forCover?: boolean }>>(new Map())
+  const pendingStateCallsRef = useRef<Set<string>>(new Set())
+  const pendingChatAttachIdsRef = useRef<Set<string>>(new Set())
+  const pendingHeadlessIdsRef = useRef<Set<string>>(new Set())
+  const pendingCoverSnapIdsRef = useRef<Set<string>>(new Set())
   const remoteRetryRef = useRef(false)
   const pendingAiEvalIdsRef = useRef<Set<string>>(new Set())
   const propsRef = useRef(p)
   propsRef.current = p
+  const previewOpenRef = useRef(previewOpen)
+  previewOpenRef.current = previewOpen
+  const previewBridgeReadyRef = useRef(previewBridgeReady)
+  previewBridgeReadyRef.current = previewBridgeReady
+  const isAiControllingRef = useRef(isAiControlling)
+  isAiControllingRef.current = isAiControlling
+  const deviceRef = useRef(device)
+  deviceRef.current = device
+  const previewWidthRef = useRef(previewWidth)
+  previewWidthRef.current = previewWidth
 
   // Base URL of the isolated play sandbox directory so relative assets (images, Nano Banana sprites, TTS WAVs) load inside srcDoc too
   const previewAssetBaseUrl = useMemo(() => {
@@ -477,6 +489,57 @@ export default function StudioPage(p: StudioProps) {
   }, [compiledSrcDoc, useLocalFallbackPreview, p.previewUrl, p.code, previewAssetBaseUrl])
 
   const effectiveSrcDoc = compiledSrcDoc || localFallbackSrcDoc
+  const effectiveSrcDocRef = useRef<string | null>(effectiveSrcDoc)
+  effectiveSrcDocRef.current = effectiveSrcDoc
+
+  // Compress any screenshot data URL to a crisp 16:9 cover image <= 320 KiB so Arcade & OG covers always succeed cleanly
+  const compressCoverDataUrl = (rawUrl: string, targetW = 960, targetH = 540): Promise<string> =>
+    new Promise((resolve) => {
+      if (!rawUrl || !rawUrl.startsWith('data:image/')) { resolve(rawUrl); return }
+      const img = new Image()
+      img.onload = () => {
+        try {
+          const canvas = document.createElement('canvas')
+          canvas.width = targetW
+          canvas.height = targetH
+          const ctx = canvas.getContext('2d')
+          if (!ctx) { resolve(rawUrl); return }
+          ctx.fillStyle = '#0f172a'
+          ctx.fillRect(0, 0, targetW, targetH)
+          const sw = img.width || targetW
+          const sh = img.height || targetH
+          const scale = Math.max(targetW / sw, targetH / sh)
+          const dw = sw * scale
+          const dh = sh * scale
+          ctx.drawImage(img, (targetW - dw) / 2, (targetH - dh) / 2, dw, dh)
+          for (const q of [0.86, 0.76, 0.64]) {
+            let out = canvas.toDataURL('image/jpeg', q)
+            try {
+              const wp = canvas.toDataURL('image/webp', q)
+              if (wp && wp.startsWith('data:image/webp') && wp.length < out.length) out = wp
+            } catch {}
+            if (out.length <= 420_000) { resolve(out); return }
+          }
+          resolve(canvas.toDataURL('image/jpeg', 0.56))
+        } catch {
+          resolve(rawUrl)
+        }
+      }
+      img.onerror = () => resolve(rawUrl)
+      img.src = rawUrl
+    })
+
+  // Wait until preview iframe reports bridge-ready (or timeout) so AI tools right after request_reload never capture black frames
+  const waitForPreviewReady = async (maxMs = 3500): Promise<void> => {
+    const start = Date.now()
+    while (Date.now() - start < maxMs) {
+      if (previewBridgeReadyRef.current && previewIframeRef.current?.contentWindow) {
+        await new Promise((r) => window.setTimeout(r, 120))
+        return
+      }
+      await new Promise((r) => window.setTimeout(r, 60))
+    }
+  }
 
   const compressImageToDataUrl = (file: Blob): Promise<string | null> =>
     new Promise((resolve) => {
@@ -520,14 +583,19 @@ export default function StudioPage(p: StudioProps) {
   }
 
   const stopScreenShare = () => {
-    headlessStreamReqRef.current = false
+    pendingHeadlessIdsRef.current.clear()
     setScreenShareActive(false)
     setSharedGameFrame(null)
   }
 
   const requestHeadlessGameFrame = () => {
-    headlessStreamReqRef.current = true
-    postToPreview({ type: 'yulya:capture-screen', reqId: `headless-${Date.now()}` })
+    const reqId = `headless-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    pendingHeadlessIdsRef.current.add(reqId)
+    if (pendingHeadlessIdsRef.current.size > 12) {
+      const first = pendingHeadlessIdsRef.current.values().next().value
+      if (first) pendingHeadlessIdsRef.current.delete(first)
+    }
+    postToPreview({ type: 'yulya:capture-screen', reqId })
   }
 
   const startScreenShare = () => {
@@ -553,6 +621,7 @@ export default function StudioPage(p: StudioProps) {
   useEffect(() => {
     setPreviewLoaded(false)
     setPreviewBridgeReady(false)
+    previewBridgeReadyRef.current = false
     setPreviewCrashError(null)
     if (p.previewUrl) {
       setUseLocalFallbackPreview(false)
@@ -576,17 +645,20 @@ export default function StudioPage(p: StudioProps) {
   }, [previewOpen, effectiveSrcDoc, previewBridgeReady, previewLoaded, p.previewUrl, p.previewKey])
 
   const attachPreviewFrameToChat = () => {
-    if (!previewOpen) setPreviewOpen(true)
-    pendingChatPreviewAttachRef.current = true
+    const wasClosed = !previewOpenRef.current
+    if (wasClosed) setPreviewOpen(true)
+    const reqId = `chat-snap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    pendingChatAttachIdsRef.current.add(reqId)
+    void (async () => {
+      if (wasClosed) await waitForPreviewReady(2000)
+      postToPreview({ type: 'yulya:capture-screen', reqId })
+    })()
     window.setTimeout(() => {
-      postToPreview({ type: 'yulya:capture-screen', reqId: `chat-snap-${Date.now()}` })
-    }, previewOpen ? 30 : 250)
-    window.setTimeout(() => {
-      if (pendingChatPreviewAttachRef.current) {
-        pendingChatPreviewAttachRef.current = false
+      if (pendingChatAttachIdsRef.current.has(reqId)) {
+        pendingChatAttachIdsRef.current.delete(reqId)
         p.notify('Could not capture live preview frame')
       }
-    }, 3500)
+    }, 3800)
   }
 
   const handleSendChat = () => {
@@ -606,12 +678,14 @@ export default function StudioPage(p: StudioProps) {
     } catch {}
     return (p.playOrigin || window.location.origin).replace(/\/$/, '')
   }, [p.previewUrl, p.playOrigin])
+  const targetPreviewOriginRef = useRef(targetPreviewOrigin)
+  targetPreviewOriginRef.current = targetPreviewOrigin
 
   const postToPreview = (payload: Record<string, unknown>) => {
     const win = previewIframeRef.current?.contentWindow
     if (!win) return
-    // When using isolated PLAY_ORIGIN iframe, strictly bind targetOrigin; srcDoc uses opaque origin
-    const dest = effectiveSrcDoc ? '*' : targetPreviewOrigin
+    // Always read live refs so async/event handlers never send with a stale targetOrigin
+    const dest = effectiveSrcDocRef.current ? '*' : targetPreviewOriginRef.current
     try { win.postMessage(payload, dest) } catch {}
   }
 
@@ -829,20 +903,23 @@ export default function StudioPage(p: StudioProps) {
         if (curProps.previewUrl) expectedOrigin = new URL(curProps.previewUrl, window.location.origin).origin
       } catch {}
       // Allow opaque 'null' origin ONLY when rendering local srcDoc (esbuild or fallback preview)
-      if (event.origin !== expectedOrigin && !(event.origin === 'null' && effectiveSrcDoc)) return
+      if (event.origin !== expectedOrigin && !(event.origin === 'null' && effectiveSrcDocRef.current)) return
       if (!event.data || typeof event.data !== 'object') return
 
       if (event.data.type === 'yulya:bridge-ready') {
         setPreviewLoaded(true)
         setPreviewBridgeReady(true)
+        previewBridgeReadyRef.current = true
         setPreviewCrashError(null)
         return
       }
       if (event.data.type === 'yulya:state-snapshot') {
         const targetId = curProps.currentProjectId || curProps.currentGame?.projectId || curProps.currentGame?.id
-        const cid = pendingStateCallIdRef.current || String(event.data.reqId || '')
+        const reqId = String(event.data.reqId || '')
+        const matched = reqId && pendingStateCallsRef.current.has(reqId)
+        const cid = matched ? reqId : (pendingStateCallsRef.current.size > 0 ? String(pendingStateCallsRef.current.values().next().value) : '')
         if (cid && targetId) {
-          pendingStateCallIdRef.current = null
+          pendingStateCallsRef.current.delete(cid)
           void submitAiToolResult(targetId, cid, {
             title: String(event.data.title || ''),
             width: Number(event.data.width) || 1280,
@@ -909,20 +986,23 @@ export default function StudioPage(p: StudioProps) {
         setPerfStats({ fps: Number(event.data.fps) || 0, memMb: event.data.memMb ?? null, domNodes: Number(event.data.domNodes) || 0 })
       } else if (event.data.type === 'yulya:screen-captured') {
         const targetId = curProps.currentProjectId || curProps.currentGame?.projectId || curProps.currentGame?.id
+        const reqId = String(event.data.reqId || '')
         const rawUrl = String(event.data.dataUrl || '')
         const capW = Number(event.data.width) || 1280
         const capH = Number(event.data.height) || 720
-        // Update headless game stream PIP silently if triggered by headless background tick
-        if (headlessStreamReqRef.current && String(event.data.reqId || '').startsWith('headless-')) {
-          headlessStreamReqRef.current = false
+
+        // 1. Background headless screenshare tick (strict reqId routing — never collides with AI vision!)
+        if (reqId && pendingHeadlessIdsRef.current.has(reqId)) {
+          pendingHeadlessIdsRef.current.delete(reqId)
           if (rawUrl.length > 500) {
             setSharedGameFrame({ dataUrl: rawUrl, width: capW, height: capH, time: new Date().toLocaleTimeString() })
           }
           return
         }
-        // If user clicked "Attach Live Preview" to chat composer
-        if (pendingChatPreviewAttachRef.current) {
-          pendingChatPreviewAttachRef.current = false
+
+        // 2. Manual "Attach Live Preview" to chat composer (strict reqId routing)
+        if (reqId && pendingChatAttachIdsRef.current.has(reqId)) {
+          pendingChatAttachIdsRef.current.delete(reqId)
           if (rawUrl.length > 500) {
             setPendingChatImages(prev => [...prev, rawUrl].slice(0, 4))
             setAiChatOpen(true)
@@ -932,42 +1012,58 @@ export default function StudioPage(p: StudioProps) {
           }
           return
         }
-        // Keep headless live thumbnail synced whenever any capture arrives
+
+        // Keep headless live thumbnail synced whenever a foreground capture arrives
         if (rawUrl.length > 500) {
           setSharedGameFrame({ dataUrl: rawUrl, width: capW, height: capH, time: new Date().toLocaleTimeString() })
         }
-        // If Gemini requested inspect_game_screen, send_game_input(capture_after), or capture_cover_snapshot, return frame + errors + DOM!
-        if (pendingVisionCallIdRef.current && targetId) {
-          const cid = pendingVisionCallIdRef.current
-          pendingVisionCallIdRef.current = null
-          void submitAiToolResult(targetId, cid, {
-            dataUrl: rawUrl,
-            width: capW,
-            height: capH,
-            consoleErrors: Array.isArray(event.data.consoleErrors) ? event.data.consoleErrors : [],
-            domElements: Array.isArray(event.data.domElements) ? event.data.domElements : [],
-          }).catch(() => {})
-        }
-        if (pendingSnapshotRef.current) {
+
+        // 3. Manual Cover Camera button capture (strict reqId routing)
+        if (reqId && pendingCoverSnapIdsRef.current.has(reqId)) {
+          pendingCoverSnapIdsRef.current.delete(reqId)
           pendingSnapshotRef.current = false
           setIsSnapping(false)
           const updateThumbnailFn = curProps.onUpdateThumbnail
           if (rawUrl && rawUrl.length > 500 && targetId && updateThumbnailFn) {
-            void updateThumbnailFn(targetId, rawUrl)
-            setLastSnapshot(rawUrl)
-            curProps.notify('📸 Game preview cover updated!')
+            void compressCoverDataUrl(rawUrl, 960, 540).then((sizedUrl) => {
+              void updateThumbnailFn(targetId, sizedUrl)
+              setLastSnapshot(sizedUrl)
+              curProps.notify('📸 Game preview cover updated!')
+            })
           }
-        } else {
-          setInspectionPill({
-            visible: true,
-            open: true,
-            dataUrl: rawUrl,
-            width: event.data.width || 1280,
-            height: event.data.height || 720,
-            errorCount: gameErrorCountRef.current,
-            time: new Date().toLocaleTimeString()
-          })
+          return
         }
+
+        // 4. AI Vision broker callback (inspect_game_screen, send_game_input(capture_after), capture_cover_snapshot)
+        const visionMeta = reqId ? pendingVisionCallsRef.current.get(reqId) : undefined
+        if (visionMeta && targetId) {
+          pendingVisionCallsRef.current.delete(reqId)
+          void (async () => {
+            const payloadUrl = visionMeta.forCover && rawUrl.length > 500
+              ? await compressCoverDataUrl(rawUrl, 960, 540)
+              : rawUrl
+            if (visionMeta.forCover && payloadUrl.length > 500) {
+              setLastSnapshot(payloadUrl)
+            }
+            await submitAiToolResult(targetId, reqId, {
+              dataUrl: payloadUrl,
+              width: capW,
+              height: capH,
+              consoleErrors: Array.isArray(event.data.consoleErrors) ? event.data.consoleErrors : [],
+              domElements: Array.isArray(event.data.domElements) ? event.data.domElements : [],
+            }).catch(() => {})
+          })()
+        }
+
+        setInspectionPill({
+          visible: true,
+          open: true,
+          dataUrl: rawUrl,
+          width: capW,
+          height: capH,
+          errorCount: gameErrorCountRef.current,
+          time: new Date().toLocaleTimeString()
+        })
       } else if (event.data.type === 'yulya:input-held-released') {
         if (event.data.key) {
           const k = String(event.data.key).toUpperCase()
@@ -1107,12 +1203,15 @@ export default function StudioPage(p: StudioProps) {
         return
       }
 
-      // Cross-origin isolated iframe capture via origin-verified postMessage bridge
+      // Cross-origin isolated iframe capture via origin-verified postMessage bridge (reqId-matched)
+      const coverReqId = `cover-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
       pendingSnapshotRef.current = true
-      postToPreview({ type: 'yulya:capture-screen', reqId: Date.now().toString() })
+      pendingCoverSnapIdsRef.current.add(coverReqId)
+      postToPreview({ type: 'yulya:capture-screen', reqId: coverReqId })
 
-      await new Promise(resolve => setTimeout(resolve, 2500))
-      if (pendingSnapshotRef.current) {
+      await new Promise(resolve => setTimeout(resolve, 2800))
+      if (pendingCoverSnapIdsRef.current.has(coverReqId)) {
+        pendingCoverSnapIdsRef.current.delete(coverReqId)
         pendingSnapshotRef.current = false
         p.notify('Preview frame did not respond in time')
       }
@@ -1124,7 +1223,7 @@ export default function StudioPage(p: StudioProps) {
   }
 
 
-  // Handle agent SSE game actions relayed via window events
+  // Handle agent SSE game actions relayed via window events (uses live refs — zero stale closures!)
   useEffect(() => {
     const handleAiGameAction = (e: Event) => {
       const customEvt = e as CustomEvent
@@ -1132,12 +1231,12 @@ export default function StudioPage(p: StudioProps) {
       if (!detail) return
 
       if (detail.type === 'inspect_game_screen') {
-        const wasClosed = !previewOpen
+        const wasClosed = !previewOpenRef.current
         if (wasClosed) setPreviewOpen(true)
-        if (!isAiControlling) {
-          prevViewSettingsRef.current = { device, previewWidth }
+        if (!isAiControllingRef.current) {
+          prevViewSettingsRef.current = { device: deviceRef.current, previewWidth: previewWidthRef.current }
           setIsAiControlling(true)
-          if (previewWidth < 46) setPreviewWidth(50)
+          if (previewWidthRef.current < 46) setPreviewWidth(50)
         }
         if (detail.data?.device_mode) {
           const m = detail.data.device_mode
@@ -1145,40 +1244,42 @@ export default function StudioPage(p: StudioProps) {
             setDevice(m)
           }
         }
-        if (detail.data?.call_id) {
-          pendingVisionCallIdRef.current = String(detail.data.call_id)
-        }
-        window.setTimeout(() => {
-          postToPreview({ type: 'yulya:capture-screen', reqId: String(detail.data?.call_id || Date.now()) })
-        }, wasClosed ? 650 : 180)
+        const callId = String(detail.data?.call_id || `vis-${Date.now()}`)
+        pendingVisionCallsRef.current.set(callId, { forCover: Boolean(detail.data?.for_cover) })
+        void (async () => {
+          await waitForPreviewReady(wasClosed ? 3800 : 2800)
+          postToPreview({ type: 'yulya:capture-screen', reqId: callId })
+        })()
       } else if (detail.type === 'get_preview_state') {
-        const wasClosed = !previewOpen
+        const wasClosed = !previewOpenRef.current
         if (wasClosed) setPreviewOpen(true)
         const cid = String(detail.data?.call_id || '')
         if (cid) {
-          pendingStateCallIdRef.current = cid
-          window.setTimeout(() => {
+          pendingStateCallsRef.current.add(cid)
+          void (async () => {
+            await waitForPreviewReady(wasClosed ? 3500 : 2400)
             postToPreview({ type: 'yulya:get-state', reqId: cid })
-          }, wasClosed ? 600 : 60)
+          })()
         }
       } else if (detail.type === 'evaluate_in_preview') {
-        const wasClosed = !previewOpen
+        const wasClosed = !previewOpenRef.current
         if (wasClosed) setPreviewOpen(true)
         const cid = String(detail.data?.call_id || '')
         const codeStr = String(detail.data?.code || '')
         if (cid && codeStr) {
           pendingAiEvalIdsRef.current.add(cid)
-          window.setTimeout(() => {
+          void (async () => {
+            await waitForPreviewReady(wasClosed ? 3500 : 2400)
             postToPreview({ type: 'yulya:eval-code', evalId: cid, code: codeStr })
-          }, wasClosed ? 600 : 80)
+          })()
         }
       } else if (detail.type === 'send_game_input') {
-        const wasClosed = !previewOpen
+        const wasClosed = !previewOpenRef.current
         if (wasClosed) setPreviewOpen(true)
-        if (!isAiControlling) {
-          prevViewSettingsRef.current = { device, previewWidth }
+        if (!isAiControllingRef.current) {
+          prevViewSettingsRef.current = { device: deviceRef.current, previewWidth: previewWidthRef.current }
           setIsAiControlling(true)
-          if (previewWidth < 46) setPreviewWidth(50)
+          if (previewWidthRef.current < 46) setPreviewWidth(50)
         }
         const actions = detail.data?.actions || []
         const callId = detail.data?.call_id ? String(detail.data.call_id) : ''
@@ -1186,7 +1287,7 @@ export default function StudioPage(p: StudioProps) {
         const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 
         const runPacedInputQueue = async () => {
-          if (wasClosed) await sleep(500)
+          await waitForPreviewReady(wasClosed ? 3800 : 2400)
           for (const action of actions) {
             const actType = String(action.type || '').toLowerCase()
             const actKind = String(action.action || '').toLowerCase()
@@ -1271,7 +1372,7 @@ export default function StudioPage(p: StudioProps) {
           // Automatically capture post-action headless frame back to Gemini via broker!
           if (callId && captureAfter) {
             await sleep(220)
-            pendingVisionCallIdRef.current = callId
+            pendingVisionCallsRef.current.set(callId, { forCover: false })
             postToPreview({ type: 'yulya:capture-screen', reqId: callId })
           }
           await sleep(1200)
@@ -1290,7 +1391,7 @@ export default function StudioPage(p: StudioProps) {
 
     window.addEventListener('yulya:ai-game-action', handleAiGameAction)
     return () => window.removeEventListener('yulya:ai-game-action', handleAiGameAction)
-  }, [isAiControlling, device, previewWidth])
+  }, [])
 
   // List of all folder paths in the project (for Move to Folder dialog)
   const existingFolderPaths = useMemo(() => {
@@ -3679,9 +3780,27 @@ export default function StudioPage(p: StudioProps) {
 
                     {msg.tools && msg.tools.length > 0 && (
                       <div className="bubble-tool-pills">
-                        {msg.tools.map((toolPath, idx) => (
-                          <span key={idx} className="tool-pill"><Check size={10} /> Edited {toolPath}</span>
-                        ))}
+                        {msg.tools.map((toolEntry, tIdx) => {
+                          const isObj = typeof toolEntry === 'object' && toolEntry !== null
+                          const actName = isObj ? toolEntry.name : 'edit_file'
+                          const actPath = isObj ? toolEntry.path : String(toolEntry)
+                          const verb =
+                            actName === 'create_file' ? 'Created' :
+                            actName === 'create_folder' ? 'Folder' :
+                            actName === 'delete_file' ? 'Deleted' :
+                            actName === 'rename_file' ? 'Renamed' :
+                            actName === 'generate_image_asset' ? 'Sprite' :
+                            actName === 'generate_audio_asset' ? 'Voice' :
+                            actName === 'capture_cover_snapshot' ? 'Cover' :
+                            actName === 'update_project_metadata' ? 'Metadata' :
+                            actName === 'delegate_agent_task' ? 'Agent' :
+                            'Edited'
+                          return (
+                            <span key={tIdx} className="tool-pill">
+                              <Check size={10} /> {verb} {actPath}
+                            </span>
+                          )
+                        })}
                       </div>
                     )}
 
@@ -3792,7 +3911,7 @@ export default function StudioPage(p: StudioProps) {
               {p.isAiGenerating && (
                 <div className="copilot-generating-bar">
                   <Loader2 size={12} className="animate-spin" />
-                  <span>Copilot is writing code…</span>
+                  <span>{p.aiStatusText || 'Copilot is writing code…'}</span>
                   <span className="copilot-live-timer">⏱️ {elapsedSeconds.toFixed(1)}s</span>
                   {p.stopAiGeneration && (
                     <button className="stop-link" onClick={p.stopAiGeneration}>Stop</button>
