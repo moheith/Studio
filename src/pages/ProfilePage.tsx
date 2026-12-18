@@ -1,9 +1,10 @@
 import { useState, useMemo, useEffect } from 'react'
 import type * as React from 'react'
 import {
-  AlertTriangle, ArrowUpRight, Check, Code2, Copy, Download, Edit3,
-  Gamepad2, Globe, Grid, KeyRound, Layers, List, Lock, LogOut, Mail,
-  MoreVertical, Pencil, Play, Plus, Search, Settings, Share2, Trash2, X
+  AlertTriangle, ArrowUpRight, Award, Calendar, Check, Code2, Copy, Download, Edit3,
+  ExternalLink, Gamepad2, GitFork, Globe, Grid, Heart, Home, KeyRound, Layers, List,
+  Lock, LogOut, Mail, Menu, MoreVertical, Pencil, Play, Plus, Search, Settings,
+  Share2, ShieldCheck, Sparkles, Trash2, X,
 } from 'lucide-react'
 import type { Game, User } from '../types'
 import { api } from '../api'
@@ -49,6 +50,21 @@ function formatJoinDate(timestamp?: number): string {
   }
 }
 
+function genreArtClass(genre: string): string {
+  const g = (genre || 'ARCADE').toUpperCase()
+  if (g.includes('3D') || g.includes('WEBGL') || g.includes('SHADER')) return 'ar-art-ocean'
+  if (g.includes('ADVENTURE') || g.includes('PLATFORM') || g.includes('RPG')) return 'ar-art-emerald'
+  if (g.includes('PUZZLE') || g.includes('TOOL') || g.includes('SIM')) return 'ar-art-slate'
+  return 'ar-art-sunset'
+}
+
+function coverVariant(seed: string): string {
+  let hash = 0
+  for (let i = 0; i < seed.length; i++) hash = (hash * 31 + seed.charCodeAt(i)) | 0
+  const variants = ['pf-cover-sunset', 'pf-cover-ocean', 'pf-cover-emerald']
+  return variants[Math.abs(hash) % variants.length]
+}
+
 export default function ProfilePage({
   user,
   hasKey,
@@ -68,7 +84,7 @@ export default function ProfilePage({
   onUpdateProjectDetails,
   onDownloadZip,
   onTrackPlay,
-  notify
+  notify,
 }: ProfilePageProps) {
   const [usernameInput, setUsernameInput] = useState('')
   const [usernameError, setUsernameError] = useState('')
@@ -90,6 +106,8 @@ export default function ProfilePage({
   const [sortBy, setSortBy] = useState<'recent' | 'plays' | 'title'>('recent')
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid')
   const [searchQuery, setSearchQuery] = useState('')
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const [copiedPortfolio, setCopiedPortfolio] = useState(false)
 
   const [openMenuId, setOpenMenuId] = useState<string | null>(null)
   const [projectToDelete, setProjectToDelete] = useState<Game | null>(null)
@@ -103,13 +121,28 @@ export default function ProfilePage({
     return () => window.removeEventListener('click', handleClose)
   }, [openMenuId])
 
+  useEffect(() => {
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false)
+    }
+    window.addEventListener('keydown', onEsc)
+    return () => window.removeEventListener('keydown', onEsc)
+  }, [])
+
   const displayName = user?.display_name || user?.username || (user?.email ? user.email.split('@')[0] : 'Creator')
   const bio = user?.bio || 'Building interactive browser games and tools in Yulya Studio.'
 
-  const publicCount = useMemo(() => projects.filter((p) => p.visibility === 'public').length, [projects])
+  const publicProjects = useMemo(() => projects.filter((p) => p.visibility === 'public'), [projects])
+  const publicCount = publicProjects.length
   const privateCount = projects.length - publicCount
   const totalPlays = useMemo(() => projects.reduce((acc, p) => acc + (Number(p.plays) || 0), 0), [projects])
   const totalLikes = useMemo(() => projects.reduce((acc, p) => acc + (Number(p.likes_count) || 0), 0), [projects])
+  const hasRemixable = useMemo(() => publicProjects.some((p) => p.allow_remix), [publicProjects])
+
+  const topPublicGame = useMemo(() => {
+    if (publicProjects.length === 0) return null
+    return [...publicProjects].sort((a, b) => (Number(b.plays) || 0) - (Number(a.plays) || 0))[0]
+  }, [publicProjects])
 
   const filteredProjects = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
@@ -148,6 +181,8 @@ export default function ProfilePage({
     }
     const url = `${window.location.origin}/@${user.username}`
     navigator.clipboard?.writeText(url).catch(() => {})
+    setCopiedPortfolio(true)
+    window.setTimeout(() => setCopiedPortfolio(false), 1800)
     notify(`Copied ${url}`)
   }
 
@@ -164,7 +199,7 @@ export default function ProfilePage({
     try {
       const res = await api<{ user: User }>('/api/profile', {
         method: 'PUT',
-        body: JSON.stringify({ display_name: editDisplayName.trim(), bio: editBio.trim() })
+        body: JSON.stringify({ display_name: editDisplayName.trim(), bio: editBio.trim() }),
       })
       if (onUpdateUser) onUpdateUser(res.user)
       setIsEditing(false)
@@ -204,66 +239,150 @@ export default function ProfilePage({
   }
 
   return (
-    <div className="dash-shell">
-      {/* Unified Studio Dashboard Header */}
-      <header className="dash-topbar">
-        <button className="brand" onClick={onHome} aria-label="Yulya Studio home">
-          <span className="brand-mark">✳</span>
-          <span>yulya<span className="brand-light">studio</span></span>
-        </button>
+    <div className="pf-shell">
+      {/* Unified Sticky Frosted Header */}
+      <header className="pf-topbar">
+        <div className="pf-topbar-inner">
+          <div className="pf-topbar-left">
+            <button type="button" className="lp-brand ar-brand-btn" onClick={onHome} aria-label="Yulya Studio home">
+              <span className="lp-brand-mark">✳</span>
+              <span>yulya<span className="lp-brand-light">studio</span></span>
+            </button>
 
-        <nav className="dash-nav" aria-label="Account navigation">
-          <button className="dash-nav-btn" onClick={onArcade}>
-            <Gamepad2 size={14} /> <span>Arcade</span>
-          </button>
-          {onTemplates && (
-            <button className="dash-nav-btn" onClick={onTemplates}>
-              <Layers size={14} /> <span>Templates</span>
+            <nav className="pf-nav" aria-label="Studio navigation">
+              <button type="button" className="ar-nav-link" onClick={onHome}>
+                <Home size={14} /><span>Home</span>
+              </button>
+              <button type="button" className="ar-nav-link" onClick={onArcade}>
+                <Gamepad2 size={14} /><span>Arcade</span>
+              </button>
+              {onTemplates && (
+                <button type="button" className="ar-nav-link" onClick={onTemplates}>
+                  <Layers size={14} /><span>Templates</span>
+                </button>
+              )}
+              {onSettings && (
+                <button type="button" className="ar-nav-link" onClick={onSettings}>
+                  <Settings size={14} /><span>Security</span>
+                </button>
+              )}
+            </nav>
+          </div>
+
+          <div className="pf-topbar-right">
+            <button
+              type="button"
+              className="lp-btn lp-btn-amber lp-btn-sm pf-new-btn"
+              onClick={onCreate}
+              disabled={!user?.username}
+              title={!user?.username ? 'Claim a handle first' : 'Create a new project'}
+            >
+              <Plus size={14} />
+              <span>New Game</span>
             </button>
-          )}
-          {onSettings && (
-            <button className="dash-nav-btn" onClick={onSettings}>
-              <Settings size={14} /> <span>Security</span>
+            <button type="button" className="pf-signout-btn" onClick={onLogout} title="Sign out">
+              <LogOut size={14} />
+              <span>Sign out</span>
             </button>
-          )}
-          <button className="dash-nav-btn danger" onClick={onLogout}>
-            <LogOut size={14} /> <span>Sign out</span>
-          </button>
-        </nav>
+            <button
+              type="button"
+              className="ar-mobile-toggle"
+              aria-label={mobileMenuOpen ? 'Close menu' : 'Open menu'}
+              aria-expanded={mobileMenuOpen}
+              onClick={() => setMobileMenuOpen((v) => !v)}
+            >
+              {mobileMenuOpen ? <X size={19} /> : <Menu size={19} />}
+            </button>
+          </div>
+        </div>
+
+        {mobileMenuOpen && (
+          <div className="lp-mobile-drawer" role="dialog" aria-label="Profile mobile navigation">
+            <a href="/" onClick={(e) => { e.preventDefault(); setMobileMenuOpen(false); onHome() }}>Studio Home</a>
+            <a href="/arcade" onClick={(e) => { e.preventDefault(); setMobileMenuOpen(false); onArcade() }}>Community Arcade</a>
+            {onTemplates && (
+              <a href="/templates" onClick={(e) => { e.preventDefault(); setMobileMenuOpen(false); onTemplates() }}>Starter Templates</a>
+            )}
+            {onSettings && (
+              <a href="/settings" onClick={(e) => { e.preventDefault(); setMobileMenuOpen(false); onSettings() }}>Account Security</a>
+            )}
+            <a href="#signout" onClick={(e) => { e.preventDefault(); setMobileMenuOpen(false); onLogout() }}>Sign Out</a>
+            <div className="lp-mobile-drawer-cta">
+              <button
+                type="button"
+                className="lp-btn lp-btn-amber lp-btn-full"
+                onClick={() => { setMobileMenuOpen(false); onCreate() }}
+                disabled={!user?.username}
+              >
+                <Plus size={15} /> Create New Game
+              </button>
+            </div>
+          </div>
+        )}
       </header>
 
-      <main className="dash-main">
-        {/* Creator Identity Header Block */}
-        <section className="dash-profile-card" aria-label="Creator Identity">
-          <div className="dash-profile-top">
-            <div className="dash-identity-left">
-              <div className="dash-avatar">
+      <main className="pf-main">
+        {/* Authentic Creator Profile Hero Card with Cover Banner + Overlapping Avatar */}
+        <section className="pf-hero-card" aria-label="Creator Identity">
+          <div className={`pf-cover-banner ${coverVariant(user?.username || displayName)}`}>
+            <div className="pf-cover-dots" aria-hidden="true" />
+            <div className="pf-cover-actions">
+              {user?.username && (
+                <button type="button" className="pf-cover-pill" onClick={copyProfileLink} title="Copy your public portfolio URL">
+                  {copiedPortfolio ? <Check size={12} /> : <Share2 size={12} />}
+                  <span>{copiedPortfolio ? 'Copied link' : `/@${user.username}`}</span>
+                </button>
+              )}
+              {user?.username && (
+                <a
+                  className="pf-cover-pill"
+                  href={`/@${encodeURIComponent(user.username)}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  title="Preview your public profile page"
+                >
+                  <ExternalLink size={12} />
+                  <span>Public View</span>
+                </a>
+              )}
+            </div>
+          </div>
+
+          <div className="pf-identity-bar">
+            <div className="pf-avatar-wrap">
+              <div className="pf-avatar">
                 {user?.avatar ? (
                   <img src={user.avatar} alt={displayName} referrerPolicy="no-referrer" />
                 ) : (
                   <span>{(displayName[0] || 'C').toUpperCase()}</span>
                 )}
               </div>
-              <div className="dash-identity-text">
-                <div className="dash-name-row">
-                  <h1>{displayName}</h1>
-                  <span className="dash-handle">@{user?.username || 'unset'}</span>
-                </div>
-                <p className="dash-bio">{bio}</p>
-                <div className="dash-meta-sub">
-                  <span>{user?.email}</span>
-                  <span>·</span>
-                  <span>{formatJoinDate(user?.created_at)}</span>
-                </div>
+              <span className={`pf-status-dot ${hasKey ? 'is-active' : ''}`} title={hasKey ? 'Gemini Copilot Connected' : 'Offline AI Key'} />
+            </div>
+
+            <div className="pf-identity-main">
+              <div className="pf-title-line">
+                <h1>{displayName}</h1>
+                <span className="pf-handle-chip">@{user?.username || 'claim-handle'}</span>
+                {hasKey && (
+                  <span className="pf-ai-chip">
+                    <Sparkles size={11} /> Gemini Ready
+                  </span>
+                )}
+              </div>
+              <p className="pf-bio">{bio}</p>
+              <div className="pf-meta-row">
+                <span><Calendar size={12} /> {formatJoinDate(user?.created_at)}</span>
+                {user?.email && <span><Mail size={12} /> {user.email}</span>}
+                <span className="tabular-count"><Play size={11} fill="currentColor" /> {totalPlays.toLocaleString()} plays</span>
+                <span className="tabular-count"><Heart size={11} /> {totalLikes.toLocaleString()} likes</span>
               </div>
             </div>
 
-            <div className="dash-profile-actions">
-              <button className="button button-outline button-small" onClick={copyProfileLink} title="Copy public portfolio URL">
-                <Share2 size={13} /> <span>Portfolio Link</span>
-              </button>
+            <div className="pf-header-btns">
               <button
-                className="button button-outline button-small"
+                type="button"
+                className="lp-btn lp-btn-ghost lp-btn-sm"
                 onClick={() => {
                   setEditDisplayName(user?.display_name || user?.username || '')
                   setEditBio(user?.bio || '')
@@ -273,19 +392,12 @@ export default function ProfilePage({
                 <Edit3 size={13} /> <span>Edit Profile</span>
               </button>
               <button
-                className={`button button-outline button-small dash-key-btn ${hasKey ? 'is-connected' : ''}`}
+                type="button"
+                className={`lp-btn lp-btn-ghost lp-btn-sm pf-key-action ${hasKey ? 'is-connected' : ''}`}
                 onClick={onKey}
               >
                 <KeyRound size={13} />
-                <span>{hasKey ? 'Gemini Key Active' : 'Connect Gemini Key'}</span>
-              </button>
-              <button
-                className="button button-alabaster button-small"
-                onClick={onCreate}
-                disabled={!user?.username}
-                title={!user?.username ? 'Claim a handle first' : 'Create a new project'}
-              >
-                <Plus size={14} /> <span>New Project</span>
+                <span>{hasKey ? 'Gemini Key' : 'Connect AI Key'}</span>
               </button>
             </div>
           </div>
@@ -293,7 +405,8 @@ export default function ProfilePage({
           {/* Handle Setup Banner if missing */}
           {!user?.username && (
             <form
-              className="dash-handle-alert"
+              id="username-setup"
+              className="pf-handle-banner"
               onSubmit={async (e) => {
                 e.preventDefault()
                 const value = usernameInput.trim().toLowerCase()
@@ -313,93 +426,242 @@ export default function ProfilePage({
               }}
             >
               <div>
-                <strong>Claim your creator handle</strong>
-                <span>Required to create projects and activate your public `/@handle` portfolio.</span>
+                <strong>Claim your unique creator handle</strong>
+                <span>Unlock project creation and activate your public <code>/@handle</code> portfolio URL.</span>
               </div>
-              <div className="dash-handle-input-row">
-                <span className="dash-at">@</span>
+              <div className="pf-handle-form-row">
+                <span className="pf-at">@</span>
                 <input
+                  id="profile-claim-handle"
+                  name="username"
                   value={usernameInput}
                   maxLength={24}
-                  placeholder="username"
+                  placeholder="yourname"
                   autoComplete="username"
                   onChange={(e) => {
                     setUsernameInput(e.target.value.toLowerCase().replace(/\s/g, ''))
                     setUsernameError('')
                   }}
                 />
-                <button className="button button-alabaster button-small" disabled={savingUsername || !/^[a-z0-9_]{3,24}$/.test(usernameInput)}>
-                  {savingUsername ? 'Saving…' : 'Claim'}
+                <button
+                  type="submit"
+                  className="lp-btn lp-btn-amber lp-btn-sm"
+                  disabled={savingUsername || !/^[a-z0-9_]{3,24}$/.test(usernameInput)}
+                >
+                  {savingUsername ? 'Saving…' : 'Claim Handle'}
                 </button>
               </div>
-              {usernameError && <p className="dash-handle-error" role="alert">{usernameError}</p>}
+              {usernameError && <p className="pf-handle-error" role="alert">{usernameError}</p>}
             </form>
           )}
-
-          {/* Crisp 4-Column Tabular Metrics Strip */}
-          <div className="dash-metrics-strip">
-            <div className="dash-metric-cell">
-              <span className="dash-metric-label">Projects</span>
-              <strong className="dash-metric-value tabular-count">{projects.length}</strong>
-              <span className="dash-metric-sub">{publicCount} published · {privateCount} private</span>
-            </div>
-            <div className="dash-metric-cell">
-              <span className="dash-metric-label">Total Plays</span>
-              <strong className="dash-metric-value tabular-count">{totalPlays.toLocaleString()}</strong>
-              <span className="dash-metric-sub">Across public Arcade releases</span>
-            </div>
-            <div className="dash-metric-cell">
-              <span className="dash-metric-label">Community Likes</span>
-              <strong className="dash-metric-value tabular-count">{totalLikes.toLocaleString()}</strong>
-              <span className="dash-metric-sub">Hearts on your games</span>
-            </div>
-            <div className="dash-metric-cell" title={totalFormatted.full}>
-              <span className="dash-metric-label">Gemini Compute</span>
-              <strong className="dash-metric-value tabular-count">{totalFormatted.compact}</strong>
-              <span className="dash-metric-sub">{turnsCount.toLocaleString()} chat turns · Peak {peakFormatted.compact}</span>
-            </div>
-          </div>
         </section>
 
-        {/* Workspace Projects Manager */}
-        <section className="dash-workspace" aria-labelledby="workspace-title">
-          <div className="dash-workspace-header">
-            <div className="dash-workspace-title-block">
-              <h2 id="workspace-title">Workspace Projects</h2>
-              <span className="dash-count-pill tabular-count">{filteredProjects.length}</span>
+        {/* Authentic 2-Column Creator Profile Body */}
+        <div className="pf-layout">
+          {/* Left Sticky Profile Sidebar */}
+          <aside className="pf-sidebar" aria-label="Creator Stats & Achievements">
+            {/* 2x2 Stats Grid */}
+            <div className="pf-side-card">
+              <div className="pf-side-heading">Creator Overview</div>
+              <div className="pf-stats-grid tabular-count">
+                <div className="pf-stat-tile">
+                  <strong>{publicCount}</strong>
+                  <span>Published</span>
+                </div>
+                <div className="pf-stat-tile">
+                  <strong>{privateCount}</strong>
+                  <span>Drafts</span>
+                </div>
+                <div className="pf-stat-tile">
+                  <strong>{totalPlays.toLocaleString()}</strong>
+                  <span>Total Plays</span>
+                </div>
+                <div className="pf-stat-tile">
+                  <strong>{totalLikes.toLocaleString()}</strong>
+                  <span>Likes</span>
+                </div>
+              </div>
             </div>
 
-            <div className="dash-toolbar">
-              <div className="dash-filter-group" role="tablist">
-                <button className={`dash-tab ${projectFilter === 'all' ? 'active' : ''}`} onClick={() => setProjectFilter('all')}>
-                  All <span className="tabular-count">{projects.length}</span>
+            {/* Real Computed Creator Milestones */}
+            <div className="pf-side-card">
+              <div className="pf-side-heading">
+                <Award size={13} /> <span>Creator Badges</span>
+              </div>
+              <div className="pf-badges-list">
+                <div className="pf-badge-item is-earned">
+                  <span className="pf-badge-icon"><Sparkles size={13} /></span>
+                  <div>
+                    <strong>Studio Creator</strong>
+                    <small>{formatJoinDate(user?.created_at)}</small>
+                  </div>
+                </div>
+                <div className={`pf-badge-item ${publicCount > 0 ? 'is-earned' : ''}`}>
+                  <span className="pf-badge-icon"><Globe size={13} /></span>
+                  <div>
+                    <strong>Arcade Publisher</strong>
+                    <small>{publicCount > 0 ? `${publicCount} live on Arcade` : 'Publish your first game'}</small>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className={`pf-badge-item pf-badge-clickable ${hasKey ? 'is-earned' : ''}`}
+                  onClick={onKey}
+                >
+                  <span className="pf-badge-icon"><KeyRound size={13} /></span>
+                  <div>
+                    <strong>Gemini AI Copilot</strong>
+                    <small>{hasKey ? 'AES-256-GCM key active' : 'Click to connect BYOK key'}</small>
+                  </div>
                 </button>
-                <button className={`dash-tab ${projectFilter === 'public' ? 'active' : ''}`} onClick={() => setProjectFilter('public')}>
-                  Public <span className="tabular-count">{publicCount}</span>
+                <div className={`pf-badge-item ${hasRemixable ? 'is-earned' : ''}`}>
+                  <span className="pf-badge-icon"><GitFork size={13} /></span>
+                  <div>
+                    <strong>Open Remixer</strong>
+                    <small>{hasRemixable ? 'Sharing remixable games' : 'Enable remix on a public game'}</small>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Gemini AI Compute Card */}
+            <div className="pf-side-card">
+              <div className="pf-side-heading-row">
+                <span className="pf-side-heading"><ShieldCheck size={13} /> <span>Gemini BYOK</span></span>
+                <span className={`pf-key-pill ${hasKey ? 'is-on' : ''}`}>{hasKey ? 'Active' : 'Unset'}</span>
+              </div>
+              {totalTokens > 0 ? (
+                <div className="pf-token-summary">
+                  <div className="pf-token-big tabular-count" title={totalFormatted.full}>
+                    <strong>{totalFormatted.compact}</strong>
+                    <span>tokens · {turnsCount.toLocaleString()} turns</span>
+                  </div>
+                  <div className="pf-token-track" role="progressbar" aria-label="Input vs output token ratio">
+                    <div className="pf-token-in" style={{ width: `${inputPct}%` }} />
+                    <div className="pf-token-out" style={{ width: `${outputPct}%` }} />
+                  </div>
+                  <div className="pf-token-legend tabular-count">
+                    <span>In {inputFormatted.compact} ({inputPct}%)</span>
+                    <span>Out {outputFormatted.compact} · Peak {peakFormatted.compact}</span>
+                  </div>
+                </div>
+              ) : (
+                <p className="pf-side-muted">
+                  {hasKey
+                    ? 'Your encrypted Gemini key is ready for coding, Nano Banana art, TTS audio, and headless playtesting.'
+                    : 'Connect your free Google AI Studio key to unlock Gemini multimodal tools in Studio.'}
+                </p>
+              )}
+              <button type="button" className="lp-btn lp-btn-ghost lp-btn-sm pf-side-full-btn" onClick={onKey}>
+                <KeyRound size={13} /> {hasKey ? 'Manage API Key' : 'Connect Gemini Key'}
+              </button>
+            </div>
+          </aside>
+
+          {/* Right Main Projects & Showcase Column */}
+          <section className="pf-content" aria-labelledby="workspace-title">
+            {/* Pinned / Top Published Showcase Highlight */}
+            {topPublicGame && projectFilter !== 'private' && !searchQuery && (
+              <div className="pf-spotlight-strip">
+                <div className="pf-spotlight-thumb" onClick={() => onOpen(topPublicGame)}>
+                  {topPublicGame.thumbnail ? (
+                    <img src={topPublicGame.thumbnail} alt={topPublicGame.title} />
+                  ) : (
+                    <div className={`ar-art-fallback ${genreArtClass(topPublicGame.genre)}`}>
+                      <div className="ar-art-grid-pattern" aria-hidden="true" />
+                      <span className="ar-art-monogram">{topPublicGame.title.slice(0, 2).toUpperCase()}</span>
+                    </div>
+                  )}
+                  <span className="pf-pin-badge"><Sparkles size={11} /> Top Release</span>
+                </div>
+                <div className="pf-spotlight-info">
+                  <div className="pf-spotlight-meta">
+                    <span className="ar-genre-badge">{topPublicGame.genre}</span>
+                    <span className="ar-meta-chip tabular-count"><Play size={11} fill="currentColor" /> {topPublicGame.plays} plays</span>
+                    {typeof topPublicGame.likes_count === 'number' && topPublicGame.likes_count > 0 && (
+                      <span className="ar-meta-chip tabular-count"><Heart size={11} /> {topPublicGame.likes_count}</span>
+                    )}
+                  </div>
+                  <h3>{topPublicGame.title}</h3>
+                  <p>{topPublicGame.description || 'Your top published experience on Yulya Arcade.'}</p>
+                  <div className="pf-spotlight-actions">
+                    <button type="button" className="lp-btn lp-btn-amber lp-btn-sm" onClick={() => onOpen(topPublicGame)}>
+                      <Code2 size={13} /> Open Studio
+                    </button>
+                    <a
+                      className="lp-btn lp-btn-ghost lp-btn-sm"
+                      href={`/${encodeURIComponent(user?.username || topPublicGame.creator)}/${encodeURIComponent(topPublicGame.id)}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      onClick={() => onTrackPlay?.(user?.username || topPublicGame.creator, topPublicGame.id)}
+                    >
+                      Play Live <ArrowUpRight size={13} />
+                    </a>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Profile Tabs + Filter & View Bar */}
+            <div className="pf-tabs-header">
+              <div className="pf-tabs" role="tablist" aria-label="Project visibility tabs">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={projectFilter === 'all'}
+                  className={`pf-tab ${projectFilter === 'all' ? 'active' : ''}`}
+                  onClick={() => setProjectFilter('all')}
+                >
+                  <span id="workspace-title">All Projects</span>
+                  <span className="pf-tab-count tabular-count">{projects.length}</span>
                 </button>
-                <button className={`dash-tab ${projectFilter === 'private' ? 'active' : ''}`} onClick={() => setProjectFilter('private')}>
-                  Private <span className="tabular-count">{privateCount}</span>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={projectFilter === 'public'}
+                  className={`pf-tab ${projectFilter === 'public' ? 'active' : ''}`}
+                  onClick={() => setProjectFilter('public')}
+                >
+                  <span>Published</span>
+                  <span className="pf-tab-count tabular-count">{publicCount}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={projectFilter === 'private'}
+                  className={`pf-tab ${projectFilter === 'private' ? 'active' : ''}`}
+                  onClick={() => setProjectFilter('private')}
+                >
+                  <span>Private Drafts</span>
+                  <span className="pf-tab-count tabular-count">{privateCount}</span>
                 </button>
               </div>
 
-              <div className="dash-search-controls">
-                <div className="dash-search-box">
+              <div className="pf-controls-right">
+                <div className="pf-search-box">
                   <Search size={13} />
                   <input
+                    id="profile-project-search"
+                    name="project-search"
                     type="text"
                     placeholder="Filter projects…"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
+                    aria-label="Filter your projects"
                   />
                   {searchQuery && (
-                    <button type="button" onClick={() => setSearchQuery('')} aria-label="Clear filter"><X size={12} /></button>
+                    <button type="button" onClick={() => setSearchQuery('')} aria-label="Clear filter">
+                      <X size={12} />
+                    </button>
                   )}
                 </div>
 
                 <select
-                  className="dash-sort-select"
+                  id="profile-project-sort"
+                  name="project-sort"
+                  className="pf-sort-select"
                   value={sortBy}
-                  onChange={(e) => setSortBy(e.target.value as any)}
+                  onChange={(e) => setSortBy(e.target.value as 'recent' | 'plays' | 'title')}
                   aria-label="Sort projects"
                 >
                   <option value="recent">Recent</option>
@@ -407,194 +669,219 @@ export default function ProfilePage({
                   <option value="title">Title (A–Z)</option>
                 </select>
 
-                <div className="dash-view-toggle" role="group" aria-label="Layout view">
-                  <button type="button" className={viewMode === 'grid' ? 'active' : ''} onClick={() => setViewMode('grid')} aria-label="Grid view" title="Grid view">
+                <div className="pf-view-toggle" role="group" aria-label="Layout view">
+                  <button type="button" className={viewMode === 'grid' ? 'active' : ''} onClick={() => setViewMode('grid')} aria-label="Grid view">
                     <Grid size={14} />
                   </button>
-                  <button type="button" className={viewMode === 'list' ? 'active' : ''} onClick={() => setViewMode('list')} aria-label="List view" title="List view">
+                  <button type="button" className={viewMode === 'list' ? 'active' : ''} onClick={() => setViewMode('list')} aria-label="List view">
                     <List size={14} />
                   </button>
                 </div>
               </div>
             </div>
-          </div>
 
-          {filteredProjects.length > 0 ? (
-            <div className={viewMode === 'grid' ? 'dash-project-grid' : 'dash-project-list'}>
-              {filteredProjects.map((project) => {
-                const projectId = project.projectId || project.id || ''
-                const isPublic = project.visibility === 'public'
-                const plays = Number(project.plays) || 0
-                const isToggling = togglingId === projectId
-                const isMenuOpen = openMenuId === projectId
+            {/* Projects Grid / List */}
+            {filteredProjects.length > 0 ? (
+              <div className={viewMode === 'grid' ? 'pf-project-grid' : 'pf-project-list'}>
+                {filteredProjects.map((project) => {
+                  const projectId = project.projectId || project.id || ''
+                  const isPublic = project.visibility === 'public'
+                  const plays = Number(project.plays) || 0
+                  const isToggling = togglingId === projectId
+                  const isMenuOpen = openMenuId === projectId
 
-                return (
-                  <article className={`dash-card ${viewMode === 'list' ? 'is-list' : ''} ${isMenuOpen ? 'menu-active' : ''}`} key={projectId}>
-                    <div className="dash-card-thumb" onClick={() => onOpen(project)}>
-                      {project.thumbnail ? (
-                        <img src={project.thumbnail} alt={project.title} className="dash-card-img" loading="lazy" />
-                      ) : (
-                        <div className="dash-card-placeholder">
-                          <span>{project.title.slice(0, 2).toUpperCase()}</span>
-                          <small>{project.genre || 'STUDIO'}</small>
-                        </div>
-                      )}
-                      <span className={`dash-vis-pill ${isPublic ? 'is-public' : 'is-private'}`}>
-                        {isPublic ? <Globe size={10} /> : <Lock size={10} />}
-                        {isPublic ? 'Public' : 'Private'}
-                      </span>
-                      {isPublic && (
-                        <span className="dash-plays-chip tabular-count">
-                          <Play size={9} fill="currentColor" /> {plays}
+                  return (
+                    <article className={`pf-card ${viewMode === 'list' ? 'is-list' : ''} ${isMenuOpen ? 'menu-active' : ''}`} key={projectId}>
+                      <div className="pf-card-media" onClick={() => onOpen(project)}>
+                        {project.thumbnail ? (
+                          <img src={project.thumbnail} alt={project.title} className="pf-card-img" loading="lazy" />
+                        ) : (
+                          <div className={`ar-art-fallback ${genreArtClass(project.genre)}`}>
+                            <div className="ar-art-grid-pattern" aria-hidden="true" />
+                            <span className="ar-art-monogram">{(project.title || 'YS').slice(0, 2).toUpperCase()}</span>
+                            <span className="ar-art-slug">{project.genre || 'STUDIO'}</span>
+                          </div>
+                        )}
+                        <span className={`pf-vis-badge ${isPublic ? 'is-public' : 'is-private'}`}>
+                          {isPublic ? <Globe size={10} /> : <Lock size={10} />}
+                          {isPublic ? 'Public' : 'Private'}
                         </span>
-                      )}
-                    </div>
+                        {isPublic && (
+                          <span className="pf-plays-badge tabular-count">
+                            <Play size={9} fill="currentColor" /> {plays}
+                          </span>
+                        )}
+                        <div className="pf-card-hover">
+                          <span className="ar-play-pill"><Code2 size={13} /> Open Studio</span>
+                        </div>
+                      </div>
 
-                    <div className="dash-card-body">
-                      <div className="dash-card-top-row">
-                        <div className="dash-card-titles">
-                          <h3 onClick={() => onOpen(project)}>{project.title}</h3>
-                          <span className="dash-card-slug">/{user?.username || project.creator}/{project.id}</span>
+                      <div className="pf-card-body">
+                        <div className="pf-card-head">
+                          <div className="pf-card-titles">
+                            <h3 onClick={() => onOpen(project)}>{project.title}</h3>
+                            <span className="pf-card-slug">/{user?.username || project.creator}/{project.id}</span>
+                          </div>
+
+                          <div className="pro-card-menu-anchor" onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              className={`pf-more-btn ${isMenuOpen ? 'active' : ''}`}
+                              onClick={() => setOpenMenuId(isMenuOpen ? null : projectId)}
+                              aria-label="Project options"
+                            >
+                              <MoreVertical size={15} />
+                            </button>
+
+                            {isMenuOpen && (
+                              <div className="pro-card-dropdown animate-menu-scale">
+                                <button type="button" className="pro-dropdown-item" onClick={() => { setOpenMenuId(null); openDetailsEditor(project) }}>
+                                  <Pencil size={13} /> <span>Edit Details</span>
+                                </button>
+                                <button type="button" className="pro-dropdown-item" onClick={() => { setOpenMenuId(null); onOpen(project) }}>
+                                  <Code2 size={13} /> <span>Open in Studio</span>
+                                </button>
+                                {isPublic && (
+                                  <>
+                                    <a
+                                      className="pro-dropdown-item"
+                                      href={`/${encodeURIComponent(user?.username || project.creator)}/${encodeURIComponent(project.id)}`}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      onClick={() => { onTrackPlay?.(user?.username || project.creator, project.id); setOpenMenuId(null) }}
+                                    >
+                                      <Play size={13} /> <span>Play Live</span>
+                                    </a>
+                                    <button type="button" className="pro-dropdown-item" onClick={() => { setOpenMenuId(null); copyGameLink(project) }}>
+                                      <Copy size={13} /> <span>Copy Link</span>
+                                    </button>
+                                  </>
+                                )}
+                                <button type="button" className="pro-dropdown-item" onClick={() => { setOpenMenuId(null); void handleToggle(project) }}>
+                                  {isPublic ? <Lock size={13} /> : <Globe size={13} />}
+                                  <span>{isPublic ? 'Set Private' : 'Publish to Arcade'}</span>
+                                </button>
+                                {onDownloadZip && (
+                                  <button type="button" className="pro-dropdown-item" onClick={() => { setOpenMenuId(null); void onDownloadZip(project) }}>
+                                    <Download size={13} /> <span>Export ZIP</span>
+                                  </button>
+                                )}
+                                <div className="pro-dropdown-divider" />
+                                <button type="button" className="pro-dropdown-item pro-dropdown-danger" onClick={() => { setOpenMenuId(null); setProjectToDelete(project) }}>
+                                  <Trash2 size={13} /> <span>Delete Project</span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
                         </div>
 
-                        <div className="pro-card-menu-anchor" onClick={(e) => e.stopPropagation()}>
+                        <p className="pf-card-desc" onClick={() => onOpen(project)}>
+                          {project.description || 'Interactive browser project in Yulya Studio.'}
+                        </p>
+
+                        <div className="pf-card-actions">
+                          <button type="button" className="lp-btn lp-btn-amber lp-btn-sm pf-open-btn" onClick={() => onOpen(project)}>
+                            <Code2 size={13} /> Open Studio
+                          </button>
+                          {isPublic && (
+                            <>
+                              <a
+                                className="lp-btn lp-btn-ghost lp-btn-sm"
+                                href={`/${encodeURIComponent(user?.username || project.creator)}/${encodeURIComponent(project.id)}`}
+                                target="_blank"
+                                rel="noreferrer"
+                                onClick={() => onTrackPlay?.(user?.username || project.creator, project.id)}
+                              >
+                                Play <ArrowUpRight size={12} />
+                              </a>
+                              <button type="button" className="pf-icon-btn" onClick={() => copyGameLink(project)} title="Copy public link" aria-label="Copy public link">
+                                <Copy size={13} />
+                              </button>
+                            </>
+                          )}
                           <button
                             type="button"
-                            className={`dash-more-btn ${isMenuOpen ? 'active' : ''}`}
-                            onClick={() => setOpenMenuId(isMenuOpen ? null : projectId)}
-                            aria-label="Project options"
+                            className="pf-vis-btn"
+                            onClick={() => void handleToggle(project)}
+                            disabled={isToggling}
                           >
-                            <MoreVertical size={15} />
+                            {isToggling ? '…' : isPublic ? 'Make Private' : 'Publish'}
                           </button>
-
-                          {isMenuOpen && (
-                            <div className="pro-card-dropdown animate-menu-scale">
-                              <button type="button" className="pro-dropdown-item" onClick={() => { setOpenMenuId(null); openDetailsEditor(project) }}>
-                                <Pencil size={13} /> <span>Edit Details</span>
-                              </button>
-                              <button type="button" className="pro-dropdown-item" onClick={() => { setOpenMenuId(null); onOpen(project) }}>
-                                <Code2 size={13} /> <span>Open in Studio</span>
-                              </button>
-                              {isPublic && (
-                                <>
-                                  <a
-                                    className="pro-dropdown-item"
-                                    href={`/${encodeURIComponent(user?.username || project.creator)}/${encodeURIComponent(project.id)}`}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    onClick={() => { onTrackPlay?.(user?.username || project.creator, project.id); setOpenMenuId(null) }}
-                                  >
-                                    <Play size={13} /> <span>Play Live</span>
-                                  </a>
-                                  <button type="button" className="pro-dropdown-item" onClick={() => { setOpenMenuId(null); copyGameLink(project) }}>
-                                    <Copy size={13} /> <span>Copy Link</span>
-                                  </button>
-                                </>
-                              )}
-                              <button type="button" className="pro-dropdown-item" onClick={() => { setOpenMenuId(null); void handleToggle(project) }}>
-                                {isPublic ? <Lock size={13} /> : <Globe size={13} />}
-                                <span>{isPublic ? 'Set Private' : 'Publish to Arcade'}</span>
-                              </button>
-                              {onDownloadZip && (
-                                <button type="button" className="pro-dropdown-item" onClick={() => { setOpenMenuId(null); void onDownloadZip(project) }}>
-                                  <Download size={13} /> <span>Export ZIP</span>
-                                </button>
-                              )}
-                              <div className="pro-dropdown-divider" />
-                              <button type="button" className="pro-dropdown-item pro-dropdown-danger" onClick={() => { setOpenMenuId(null); setProjectToDelete(project) }}>
-                                <Trash2 size={13} /> <span>Delete Project</span>
-                              </button>
-                            </div>
-                          )}
                         </div>
                       </div>
-
-                      <p className="dash-card-desc" onClick={() => onOpen(project)}>
-                        {project.description || 'Interactive web project in Yulya Studio.'}
-                      </p>
-
-                      <div className="dash-card-actions">
-                        <button type="button" className="button button-alabaster button-small" onClick={() => onOpen(project)}>
-                          <Code2 size={13} /> Open Studio
-                        </button>
-                        {isPublic && (
-                          <>
-                            <a
-                              className="button button-outline button-small"
-                              href={`/${encodeURIComponent(user?.username || project.creator)}/${encodeURIComponent(project.id)}`}
-                              target="_blank"
-                              rel="noreferrer"
-                              onClick={() => onTrackPlay?.(user?.username || project.creator, project.id)}
-                            >
-                              Play <ArrowUpRight size={12} />
-                            </a>
-                            <button type="button" className="dash-icon-action" onClick={() => copyGameLink(project)} title="Copy public link">
-                              <Copy size={13} />
-                            </button>
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          className="dash-vis-toggle-btn"
-                          onClick={() => void handleToggle(project)}
-                          disabled={isToggling}
-                        >
-                          {isToggling ? '…' : isPublic ? 'Make Private' : 'Publish'}
-                        </button>
-                      </div>
-                    </div>
-                  </article>
-                )
-              })}
-            </div>
-          ) : (
-            <div className="dash-empty">
-              <Gamepad2 size={28} />
-              <h3>{searchQuery || projectFilter !== 'all' ? 'No matching projects' : 'Your workspace is empty'}</h3>
-              <p>
-                {searchQuery || projectFilter !== 'all'
-                  ? 'Clear your filter or search query to view all projects.'
-                  : 'Create a project from HTML5, Canvas 2D, Three.js, Phaser, or React + TypeScript.'}
-              </p>
-              {!(searchQuery || projectFilter !== 'all') && (
-                <button className="button button-alabaster" onClick={onCreate} disabled={!user?.username}>
-                  <Plus size={14} /> Create First Project
-                </button>
-              )}
-            </div>
-          )}
-        </section>
-
-        {/* Compact AI Compute Telemetry Bar */}
-        {totalTokens > 0 && (
-          <section className="dash-telemetry" aria-label="AI Token Telemetry">
-            <div className="dash-telemetry-head">
-              <div>
-                <h3>Gemini API Compute Summary</h3>
-                <p>Cumulative usage tracked across your BYOK studio sessions.</p>
+                    </article>
+                  )
+                })}
               </div>
-              <span className="dash-telemetry-badge tabular-count">{turnsCount.toLocaleString()} turns</span>
-            </div>
-            <div className="dash-telemetry-bar-wrap">
-              <div className="dash-telemetry-labels tabular-count">
-                <span>Input Context · <strong>{inputPct}%</strong> ({inputFormatted.compact})</span>
-                <span>Output Generated · <strong>{outputPct}%</strong> ({outputFormatted.compact})</span>
+            ) : (
+              <div className="ar-empty">
+                <div className="ar-empty-icon"><Gamepad2 size={28} /></div>
+                <h3>{searchQuery || projectFilter !== 'all' ? 'No matching projects' : 'Start building your game portfolio'}</h3>
+                <p>
+                  {searchQuery || projectFilter !== 'all'
+                    ? 'Clear your search or switch tabs to see all your studio builds.'
+                    : 'Create your first game from Canvas 2D, Three.js, Phaser 3, GLSL Shaders, or React + TypeScript.'}
+                </p>
+                {!(searchQuery || projectFilter !== 'all') ? (
+                  <button type="button" className="lp-btn lp-btn-amber lp-btn-lg" onClick={onCreate} disabled={!user?.username}>
+                    <Plus size={15} /> Create First Game
+                  </button>
+                ) : (
+                  <button type="button" className="lp-btn lp-btn-ghost lp-btn-sm" onClick={() => { setSearchQuery(''); setProjectFilter('all') }}>
+                    Show All Projects
+                  </button>
+                )}
               </div>
-              <div className="dash-telemetry-track" role="progressbar" aria-label="Input vs output token split">
-                <div className="dash-telemetry-in" style={{ width: `${inputPct}%` }} />
-                <div className="dash-telemetry-out" style={{ width: `${outputPct}%` }} />
-              </div>
-            </div>
+            )}
           </section>
-        )}
+        </div>
       </main>
 
-      <footer className="dash-footer">
-        <div className="dash-footer-inner">
-          <span>&copy; {new Date().getFullYear()} Yulya Studio</span>
-          <div className="dash-footer-links">
-            <a href="mailto:support@yulya.me"><Mail size={12} /> support@yulya.me</a>
-            <a href="https://moheith.tech" target="_blank" rel="noreferrer">moheith.tech <ArrowUpRight size={11} /></a>
+      {/* Unified 3-Column Footer */}
+      <footer className="lp-footer">
+        <div className="lp-footer-inner">
+          <div className="lp-footer-grid">
+            <div className="lp-footer-brand">
+              <a className="lp-brand" href="/" onClick={(e) => { e.preventDefault(); onHome() }}>
+                <span className="lp-brand-mark">✳</span>
+                <span>yulya<span className="lp-brand-light">studio</span></span>
+              </a>
+              <p className="lp-footer-tagline">
+                Browser-native game IDE, multimodal Gemini copilot, and isolated online arcade.
+              </p>
+              <div className="lp-footer-pills">
+                <a href="mailto:support@yulya.me" className="lp-footer-pill">
+                  <Mail size={13} /> support@yulya.me
+                </a>
+                <a href="https://moheith.tech" target="_blank" rel="noreferrer" className="lp-footer-pill">
+                  Creator Portfolio · moheith.tech <ArrowUpRight size={12} />
+                </a>
+              </div>
+            </div>
+
+            <div className="lp-footer-col">
+              <h4>Platform</h4>
+              <a href="/" onClick={(e) => { e.preventDefault(); onHome() }}>Studio Home</a>
+              <a href="/arcade" onClick={(e) => { e.preventDefault(); onArcade() }}>Community Arcade</a>
+              {onTemplates && <a href="/templates" onClick={(e) => { e.preventDefault(); onTemplates() }}>Starter Templates</a>}
+            </div>
+
+            <div className="lp-footer-col">
+              <h4>Account &amp; Support</h4>
+              {onSettings && <a href="/settings" onClick={(e) => { e.preventDefault(); onSettings() }}>Security Settings</a>}
+              <a href="mailto:support@yulya.me">support@yulya.me</a>
+              <a href="https://moheith.tech" target="_blank" rel="noreferrer">moheith.tech</a>
+            </div>
+          </div>
+
+          <div className="lp-footer-bottom">
+            <span>&copy; {new Date().getFullYear()} Yulya Studio. All rights reserved.</span>
+            <span>
+              Crafted by{' '}
+              <a href="https://moheith.tech" target="_blank" rel="noreferrer" className="lp-portfolio-link">
+                moheith.tech
+              </a>
+            </span>
           </div>
         </div>
       </footer>
@@ -619,7 +906,7 @@ export default function ProfilePage({
                 <textarea className="pro-bio-textarea" maxLength={200} rows={3} value={editBio} onChange={(e) => setEditBio(e.target.value)} placeholder="What do you build in Yulya Studio?" />
                 <small className="setup-field-hint">{editBio.length}/200</small>
               </label>
-              <button className="button button-alabaster modal-submit" disabled={savingProfile || !editDisplayName.trim()}>
+              <button className="lp-btn lp-btn-amber lp-btn-full modal-submit" disabled={savingProfile || !editDisplayName.trim()}>
                 {savingProfile ? 'Saving…' : 'Save Profile'} <Check size={15} />
               </button>
             </form>
@@ -733,7 +1020,7 @@ export default function ProfilePage({
               </label>
               <div className="pro-delete-modal-actions">
                 <button type="button" className="button button-outline" disabled={savingDetails} onClick={() => setEditingProject(null)}>Cancel</button>
-                <button type="submit" className="button button-alabaster" disabled={savingDetails || !editTitle.trim()}>
+                <button type="submit" className="lp-btn lp-btn-amber lp-btn-sm" disabled={savingDetails || !editTitle.trim()}>
                   <Check size={14} /> <span>{savingDetails ? 'Saving…' : 'Save Details'}</span>
                 </button>
               </div>

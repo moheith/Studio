@@ -1044,7 +1044,7 @@ export default function App() {
     const isOwnProfile = window.location.pathname === '/profile' || Boolean(user?.username && routeUsername.toLowerCase() === user.username.toLowerCase())
     if (!isOwnProfile && routeUsername) {
       if (!sessionReady) return <main className="public-profile-shell"><div className="public-profile-loading">Loading creator profile…</div></main>
-      return <PublicProfilePage username={routeUsername} onHome={() => setPage('home')}/>
+      return <PublicProfilePage username={routeUsername} onHome={() => setPage('home')} onArcade={() => setPage('arcade')}/>
     }
     return <>
     <ProfilePage
