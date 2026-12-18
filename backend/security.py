@@ -159,6 +159,9 @@ def app_security_headers(app_origin: str, play_origin: str, is_https: bool) -> d
     ]
     if play_origin and play_origin not in connect_sources:
         connect_sources.append(play_origin)
+    base_sources = ["'self'"]
+    if play_origin and play_origin not in base_sources:
+        base_sources.append(play_origin)
     csp = (
         "default-src 'self'; "
         "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://accounts.google.com https://cdn.jsdelivr.net https://unpkg.com https://esm.sh https://cdn.tailwindcss.com https://cdnjs.cloudflare.com; "
@@ -170,7 +173,7 @@ def app_security_headers(app_origin: str, play_origin: str, is_https: bool) -> d
         "worker-src 'self' blob: https://cdn.jsdelivr.net; "
         f"frame-src {' '.join(frame_sources)}; "
         "object-src 'none'; "
-        "base-uri 'self'; "
+        f"base-uri {' '.join(base_sources)}; "
         "form-action 'self'; "
         "frame-ancestors 'none';"
     )
@@ -719,8 +722,9 @@ def build_sandbox_bridge_html(
         entry_js = json.dumps(ts_entry)
         ts_boot_script = (
             '<script type="module" data-yulya-ts-runtime="1">\n'
-            "import * as esbuild from 'https://esm.sh/esbuild-wasm@0.28.2';\n"
+            "import * as _esbuildMod from 'https://cdn.jsdelivr.net/npm/esbuild-wasm@0.28.2/esm/browser.min.js';\n"
             "(async function() {\n"
+            "  const esbuild = (typeof _esbuildMod.initialize === 'function') ? _esbuildMod : _esbuildMod.default;\n"
             f"  const KNOWN = new Set({known_list_js});\n"
             f"  const ENTRY = {entry_js};\n"
             "  const cache = new Map();\n"

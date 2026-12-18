@@ -239,6 +239,7 @@ async def test_origin_isolation_blocks_account_takeover(clients):
     assert me_resp.headers["x-frame-options"] == "DENY"
     assert me_resp.headers["x-content-type-options"] == "nosniff"
     assert "frame-ancestors 'none'" in me_resp.headers["content-security-policy"]
+    assert "base-uri 'self' http://play.testserver" in me_resp.headers["content-security-policy"]
     bad_host = await app_client.get("/api/health", headers={"Host": "evil-phish.example"})
     assert bad_host.status_code == 400
 
@@ -714,7 +715,7 @@ async def test_published_tsx_runtime_es_module_isolation_and_single_dispatch_bri
     assert ts_resp.status_code == 200
     assert 'data-yulya-ts-runtime="1"' in ts_resp.text
     assert 'src="main.tsx"' not in ts_resp.text
-    assert "esbuild-wasm@0.28.2" in ts_resp.text
+    assert "esbuild-wasm@0.28.2/esm/browser.min.js" in ts_resp.text
     assert ", '*')" not in ts_resp.text
 
     # 2. Modular ES6 JS game MUST NOT have root helper modules blindly auto-injected as classic scripts

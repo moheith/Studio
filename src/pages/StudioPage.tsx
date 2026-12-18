@@ -2967,7 +2967,7 @@ export default function StudioPage(p: StudioProps) {
                 <button
                   type="button"
                   className="vsc-tool-btn"
-                  style={{ fontSize: 11, padding: '1px 7px', marginRight: 6 }}
+                  style={{ width: 'auto', height: 20, padding: '0 8px', marginRight: 8, fontSize: 11, whiteSpace: 'nowrap', flexShrink: 0, border: '1px solid rgba(148,163,184,0.25)', borderRadius: 5 }}
                   onClick={() => setSvgCodeMode((v) => !v)}
                   title={svgCodeMode ? 'Switch to Visual SVG Preview' : 'Edit SVG XML Code'}
                 >
