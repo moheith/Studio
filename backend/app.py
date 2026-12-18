@@ -42,6 +42,7 @@ from backend.ai_tools import (
     analyze_project_diagnostics,
     apply_search_replace,
     build_thinking_config,
+    extract_project_outline,
     fetch_all_chat_models,
     generate_image_nano_banana,
     generate_tts_gemini,
@@ -51,6 +52,14 @@ from backend.ai_tools import (
     pick_best_chat_model,
     safe_url_fetch,
     vision_broker,
+)
+from backend.ai_providers import (
+    build_available_agents_catalog,
+    execute_delegated_agent_task,
+    format_tools_for_provider,
+    gemini_declarations_to_canonical,
+    list_providers_summary,
+    parse_provider_model,
 )
 from backend.security import (
     ALLOWED_EXTENSIONS,
@@ -1543,20 +1552,48 @@ async def models(response: Response, user: dict[str, Any] = Depends(current_user
     key = await gemini_key(user)
     async with httpx.AsyncClient(timeout=15.0) as client:
         rows = await fetch_all_chat_models(key, GEMINI_API_BASE, client=client)
+    for row in rows:
+        row.setdefault("provider", "gemini")
     best_live = pick_best_chat_model(rows)
     best_row = next((r for r in rows if r["id"] == best_live), None)
     best_label = (best_row or {}).get("display_name") or best_live or "Best Available"
     auto_option = {
         "id": "antigravity-auto",
+        "provider": "gemini",
         "display_name": f"✦ Antigravity Auto ({best_label})",
-        "description": "Automatically selects the newest flagship chat model available on your Gemini API key with full Antigravity tools and deep reasoning.",
+        "description": "Automatically selects the newest flagship chat model available on your connected API key(s) with full Antigravity tools and deep reasoning.",
         "input_token_limit": (best_row or {}).get("input_token_limit") or 1048576,
         "output_token_limit": (best_row or {}).get("output_token_limit"),
         "thinking": True,
         "dynamic": True,
         "resolved_model": best_live,
     }
-    return {"models": [auto_option] + rows, "connected": True, "total_chat_models": len(rows)}
+    return {
+        "models": [auto_option] + rows,
+        "connected": True,
+        "total_chat_models": len(rows),
+        "providers": list_providers_summary(user),
+    }
+
+
+@app.get("/api/ai/providers")
+async def ai_providers(user: dict[str, Any] = Depends(current_user)):
+    """List supported AI providers (Gemini active; Anthropic Claude & OpenAI GPT extensible BYOK slots)."""
+    return {"providers": list_providers_summary(user)}
+
+
+@app.get("/api/ai/agents")
+async def ai_agents(user: dict[str, Any] = Depends(current_user)):
+    """List available specialist sub-agents, connected providers, and live chat models for agent orchestration."""
+    live_rows: list[dict[str, Any]] = []
+    if user.get("api_key_ciphertext"):
+        try:
+            key = await gemini_key(user)
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                live_rows = await fetch_all_chat_models(key, GEMINI_API_BASE, client=client)
+        except Exception as exc:
+            logger.warning("Could not fetch live models for /api/ai/agents: %s", exc)
+    return build_available_agents_catalog(user, live_rows)
 
 
 # --------------------------------------------------------------------------- Templates & Projects
@@ -2538,13 +2575,14 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
     if raw_model.startswith("antigravity:"):
         raw_model = raw_model.split(":", 1)[1].strip()
     is_antigravity = bool(body.antigravity) or "antigravity" in raw_model.lower()
+    live_models_cache: list[dict[str, Any]] = []
     if raw_model.lower() in {"antigravity-auto", "antigravity", "antigravity-preview-09-2026", "antigravity-preview-latest"} or raw_model.lower().startswith("antigravity-preview"):
         # Dynamically pick the strongest live chat model on this user's API key
         resolved_auto: str | None = None
         try:
             async with httpx.AsyncClient(timeout=10.0) as list_client:
-                live_models = await fetch_all_chat_models(api_key, GEMINI_API_BASE, client=list_client)
-            resolved_auto = pick_best_chat_model(live_models)
+                live_models_cache = await fetch_all_chat_models(api_key, GEMINI_API_BASE, client=list_client)
+            resolved_auto = pick_best_chat_model(live_models_cache)
         except Exception as exc:
             logger.warning("Antigravity auto model discovery fallback: %s", exc)
         user_wf = normalize_waterfall((await store.collection("users").find_one({"id": user["id"]}) or {}).get("waterfall"))
@@ -2552,7 +2590,10 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
         saved_model_name = f"Antigravity ({model})"
     else:
         # Preserve the exact model the user selected (supports paid/legacy/custom/newly released models verbatim!)
-        model = normalize_model_id(raw_model)
+        req_provider, parsed_model = parse_provider_model(raw_model)
+        if req_provider != "gemini":
+            raise HTTPException(400, f"Provider '{req_provider}' is not active yet. Connect a Gemini model or stay tuned for multi-provider BYOK.")
+        model = parsed_model
         saved_model_name = f"Antigravity ({model})" if is_antigravity else model
     if not re.fullmatch(r"[a-zA-Z0-9._-]{3,100}", model):
         raise HTTPException(400, "Invalid model identifier")
@@ -2618,7 +2659,17 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
         },
         {
             "name": "check_project_diagnostics",
-            "description": "Run instant static diagnostics across all project files: checks missing index.html, invalid JSON, broken local asset/script/link paths, ES module import mismatches, and unclosed <script> tags.",
+            "description": "Run instant static diagnostics across all project files: checks missing index.html, invalid JSON, broken local asset/script/link/import paths, ES module import mismatches, and unclosed <script> tags.",
+            "parameters": {"type": "OBJECT", "properties": {}},
+        },
+        {
+            "name": "get_project_outline",
+            "description": "Get a compact symbol outline of every code file (functions, classes, React components, DOM element IDs, CSS selectors, and line numbers) without reading full files.",
+            "parameters": {"type": "OBJECT", "properties": {}},
+        },
+        {
+            "name": "list_available_agents",
+            "description": "Discover all connected AI providers, live models (with thinking/vision capabilities), and specialist sub-agents (architect, gameplay_engineer, shader_graphics, ui_ux_designer, qa_debugger) available for delegation.",
             "parameters": {"type": "OBJECT", "properties": {}},
         },
         {
@@ -2810,10 +2861,25 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                     "description": "Safely fetch and read text/JSON from a public https:// documentation page, API spec, or CDN library page.",
                     "parameters": {"type": "OBJECT", "properties": {"url": {"type": "STRING", "description": "Public http(s) URL to read."}}, "required": ["url"]},
                 },
+                {
+                    "name": "delegate_agent_task",
+                    "description": "Consult another available specialist agent or stronger connected model/provider (e.g. 'architect', 'gameplay_engineer', 'shader_graphics', 'ui_ux_designer', 'qa_debugger', or a specific model ID from list_available_agents) for focused design, math, shader, or root-cause review.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "agent_id": {"type": "STRING", "description": "Specialist role: 'architect', 'gameplay_engineer', 'shader_graphics', 'ui_ux_designer', or 'qa_debugger'."},
+                            "task": {"type": "STRING", "description": "Clear, focused problem or specification for the specialist sub-agent."},
+                            "target_model": {"type": "STRING", "description": "Optional specific model or provider:model ID from list_available_agents (omit to auto-pick best model for the specialist)."},
+                            "context_snippets": {"type": "STRING", "description": "Optional relevant code excerpts or console errors to inspect."},
+                        },
+                        "required": ["agent_id", "task"],
+                    },
+                },
             ]
         )
 
-    tool_declarations = [{"functionDeclarations": func_tools}]
+    canonical_tools = gemini_declarations_to_canonical(func_tools)
+    tool_declarations = format_tools_for_provider(canonical_tools, "gemini")
     if is_plan_mode:
         mode_banner = (
             "MODE: PLAN MODE (READ-ONLY). Do NOT claim to have edited files. "
@@ -2899,7 +2965,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
     chain_info = [{"model": m, "alias": f"M{i+1}" if use_waterfall else "Primary"} for i, m in enumerate(model_chain)]
 
     async def stream():
-        nonlocal contents
+        nonlocal contents, live_models_cache
         response_text: list[str] = []
         thought_text: list[str] = []
         turn_grounding: dict[str, list[Any]] = {"queries": [], "sources": []}
@@ -3147,7 +3213,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                             continue
 
                         batch_label = f"{len(args.get('edits') or [])} edits" if name == "batch_edit_files" else ""
-                        tool_target = args.get("path") or args.get("new_path") or args.get("folder_path") or args.get("query") or args.get("url") or args.get("pattern") or args.get("device_mode") or batch_label
+                        tool_target = args.get("path") or args.get("new_path") or args.get("folder_path") or args.get("agent_id") or args.get("query") or args.get("url") or args.get("pattern") or args.get("device_mode") or batch_label
                         tool_desc = f"{name}({tool_target})"
                         action_msg = f"\n→ [Action] {tool_desc}\n"
                         thought_text.append(action_msg)
@@ -3209,6 +3275,54 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                     if r["path"].lower().endswith(TEXT_EXTENSIONS):
                                         text_map[r["path"]] = (await project_file_content(project, r["path"])).decode("utf-8", "replace")[:100000]
                                 result = analyze_project_diagnostics(text_map, paths_now)
+                            elif name == "get_project_outline":
+                                idx_rows = await file_index(pid)
+                                text_map_o: dict[str, str] = {}
+                                for r in idx_rows:
+                                    if r["path"].lower().endswith(TEXT_EXTENSIONS):
+                                        text_map_o[r["path"]] = (await project_file_content(project, r["path"])).decode("utf-8", "replace")[:100000]
+                                result = extract_project_outline(text_map_o)
+                            elif name == "list_available_agents":
+                                if not live_models_cache:
+                                    try:
+                                        live_models_cache = await fetch_all_chat_models(api_key, GEMINI_API_BASE, client=client)
+                                    except Exception:
+                                        live_models_cache = []
+                                result = build_available_agents_catalog(user, live_models_cache, active_model=active_model)
+                            elif name == "delegate_agent_task":
+                                if not is_antigravity:
+                                    result = {"error": "delegate_agent_task is available in Antigravity mode only"}
+                                else:
+                                    if not live_models_cache:
+                                        try:
+                                            live_models_cache = await fetch_all_chat_models(api_key, GEMINI_API_BASE, client=client)
+                                        except Exception:
+                                            live_models_cache = []
+                                    sub_agent_id = str(args.get("agent_id") or "architect")
+                                    sub_task = str(args.get("task") or "")
+                                    sub_model = str(args.get("target_model") or "").strip() or None
+                                    sub_ctx = str(args.get("context_snippets") or "")
+                                    yield "event: status\ndata: " + json.dumps({"message": f"Consulting specialist agent '{sub_agent_id}'…"}) + "\n\n"
+                                    delegated = await execute_delegated_agent_task(
+                                        user=user,
+                                        decrypt_fn=key_cipher.decrypt,
+                                        gemini_api_base=GEMINI_API_BASE,
+                                        agent_id=sub_agent_id,
+                                        task=sub_task,
+                                        context_snippets=sub_ctx,
+                                        target_model=sub_model,
+                                        fallback_model=active_model,
+                                        live_models=live_models_cache,
+                                        depth=0,
+                                        client=client,
+                                    )
+                                    sub_usage = delegated.get("usage") or {}
+                                    if sub_usage.get("total_tokens"):
+                                        current_stat["input_tokens"] += int(sub_usage.get("input_tokens") or 0)
+                                        current_stat["output_tokens"] += int(sub_usage.get("output_tokens") or 0)
+                                        current_stat["total_tokens"] += int(sub_usage.get("total_tokens") or 0)
+                                    result = delegated
+                                    yield "event: tool\ndata: " + json.dumps({"name": "delegate_agent_task", "path": f"{delegated.get('agent_id', sub_agent_id)} ({delegated.get('model', active_model)})"}) + "\n\n"
                             elif name == "get_preview_state":
                                 call_id, fut = vision_broker.register(user["id"], pid)
                                 yield "event: get_preview_state\ndata: " + json.dumps({"call_id": call_id}) + "\n\n"

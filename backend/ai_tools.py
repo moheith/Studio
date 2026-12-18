@@ -293,13 +293,48 @@ def analyze_project_diagnostics(file_texts: dict[str, str], all_paths: list[str]
         if open_scripts != close_scripts:
             issues.append({"severity": "error", "path": p, "message": f"Mismatched <script> tags ({open_scripts} open vs {close_scripts} closed)."})
 
-    # Check common JS/TS pitfalls
+    # Check common JS/TS pitfalls & broken relative ES imports
+    rel_import_re = re.compile(
+        r'''(?:import\s+(?:[\s\S]*?\s+from\s+)?|export\s+[\s\S]*?\s+from\s+|import\s*\(\s*)["'](\.\.?/[^"']+)["']''',
+        re.MULTILINE,
+    )
     for p, txt in file_texts.items():
         if p.lower().endswith((".js", ".mjs", ".ts", ".tsx", ".jsx")):
             if "document.write(" in txt:
                 issues.append({"severity": "warning", "path": p, "message": "Avoid document.write(); update DOM nodes directly instead."})
-            if has_ts and p.endswith((".ts", ".tsx")) and "index.html" in file_texts:
-                pass  # Bundled via esbuild-wasm
+            base_dir = p.rsplit("/", 1)[0] if "/" in p else ""
+            for im in rel_import_re.finditer(txt):
+                spec = im.group(1).split("?", 1)[0].split("#", 1)[0]
+                raw_parts = (f"{base_dir}/{spec}" if base_dir else spec).split("/")
+                resolved_parts: list[str] = []
+                for seg in raw_parts:
+                    if not seg or seg == ".":
+                        continue
+                    if seg == "..":
+                        if resolved_parts:
+                            resolved_parts.pop()
+                    else:
+                        resolved_parts.append(seg)
+                cand_base = "/".join(resolved_parts)
+                candidates = [
+                    cand_base,
+                    f"{cand_base}.ts",
+                    f"{cand_base}.tsx",
+                    f"{cand_base}.jsx",
+                    f"{cand_base}.js",
+                    f"{cand_base}.mjs",
+                    f"{cand_base}/index.ts",
+                    f"{cand_base}/index.tsx",
+                    f"{cand_base}/index.js",
+                ]
+                if not any(c in path_set for c in candidates):
+                    line_no = txt[: im.start()].count("\n") + 1
+                    issues.append({
+                        "severity": "error",
+                        "path": p,
+                        "line": line_no,
+                        "message": f"Broken relative import '{spec}' — target file does not exist in project.",
+                    })
 
     return {
         "ok": not any(i["severity"] == "error" for i in issues),
@@ -309,6 +344,47 @@ def analyze_project_diagnostics(file_texts: dict[str, str], all_paths: list[str]
         "has_typescript_bundle": has_ts,
         "total_files": len(all_paths),
     }
+
+
+def extract_project_outline(file_texts: dict[str, str]) -> dict[str, Any]:
+    """Extract compact structural symbols (functions, classes, components, exports, CSS selectors, HTML IDs) across project files."""
+    js_sym_re = re.compile(
+        r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function\s+([A-Za-z_$][\w$]*)|class\s+([A-Za-z_$][\w$]*)|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)\s*=>|function\b|React\.memo|React\.forwardRef))",
+        re.MULTILINE,
+    )
+    html_id_re = re.compile(r'''<([a-zA-Z][\w-]*)\b[^>]*\bid=["']([^"']+)["']''')
+    css_sel_re = re.compile(r"^\s*([.#@][A-Za-z0-9_.:,\s>+~-]{1,64})\s*\{", re.MULTILINE)
+
+    outline: list[dict[str, Any]] = []
+    for path in sorted(file_texts.keys()):
+        txt = file_texts[path]
+        line_count = txt.count("\n") + 1
+        low = path.lower()
+        symbols: list[dict[str, Any]] = []
+        if low.endswith((".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx")):
+            for m in js_sym_re.finditer(txt):
+                name = m.group(1) or m.group(2) or m.group(3)
+                if not name:
+                    continue
+                kind = "function" if m.group(1) else ("class" if m.group(2) else "const")
+                line_no = txt[: m.start()].count("\n") + 1
+                symbols.append({"name": name, "kind": kind, "line": line_no})
+                if len(symbols) >= 40:
+                    break
+        elif low.endswith((".html", ".htm")):
+            for m in html_id_re.finditer(txt):
+                line_no = txt[: m.start()].count("\n") + 1
+                symbols.append({"name": f"<{m.group(1)}#{m.group(2)}>", "kind": "dom-id", "line": line_no})
+                if len(symbols) >= 35:
+                    break
+        elif low.endswith(".css"):
+            for m in css_sel_re.finditer(txt):
+                line_no = txt[: m.start()].count("\n") + 1
+                symbols.append({"name": m.group(1).strip(), "kind": "selector", "line": line_no})
+                if len(symbols) >= 35:
+                    break
+        outline.append({"path": path, "lines": line_count, "symbols": symbols})
+    return {"files": outline, "total_files": len(outline)}
 
 
 def _is_public_ip(ip_str: str) -> bool:
@@ -348,19 +424,47 @@ async def safe_url_fetch(url: str, max_chars: int = 16000) -> dict[str, Any]:
         if not _is_public_ip(ip_str):
             raise HTTPException(403, "Access to private, loopback, or metadata IP addresses is blocked")
 
+    max_download_bytes = 262_144  # Hard 256 KiB streaming cap prevents OOM on Render Free 512 MB workers
+    buf = bytearray()
+    truncated_stream = False
     async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0), follow_redirects=False) as client:
-        resp = await client.get(
+        async with client.stream(
+            "GET",
             clean_url,
             headers={"User-Agent": "YulyaStudioBot/3.0 (+https://studio.yulya.me)", "Accept": "text/html,application/json,text/plain,*/*;q=0.8"},
-        )
-    if resp.status_code in {301, 302, 303, 307, 308}:
-        loc = resp.headers.get("location", "")
-        return {"url": clean_url, "status": resp.status_code, "redirect_to": loc, "note": "Redirect returned; call url_fetch on the target URL if public."}
-    if resp.status_code >= 400:
-        return {"url": clean_url, "status": resp.status_code, "error": f"Remote server returned HTTP {resp.status_code}"}
+        ) as resp:
+            status_code = resp.status_code
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if status_code in {301, 302, 303, 307, 308}:
+                loc = resp.headers.get("location", "")
+                return {"url": clean_url, "status": status_code, "redirect_to": loc, "note": "Redirect returned; call url_fetch on the target URL if public."}
+            if status_code >= 400:
+                return {"url": clean_url, "status": status_code, "error": f"Remote server returned HTTP {status_code}"}
+            # Defense-in-depth: re-verify connected peer IP when exposed by network_stream (blocks DNS rebinding)
+            try:
+                net_stream = resp.extensions.get("network_stream")
+                if net_stream is not None and hasattr(net_stream, "get_extra_info"):
+                    peer = net_stream.get_extra_info("peername")
+                    if isinstance(peer, tuple) and peer and not _is_public_ip(str(peer[0])):
+                        raise HTTPException(403, "Blocked connection to non-public peer IP")
+            except HTTPException:
+                raise
+            except Exception:
+                pass
+            async for chunk in resp.aiter_bytes(chunk_size=16384):
+                if not chunk:
+                    continue
+                remaining = max_download_bytes - len(buf)
+                if remaining <= 0:
+                    truncated_stream = True
+                    break
+                if len(chunk) > remaining:
+                    buf.extend(chunk[:remaining])
+                    truncated_stream = True
+                    break
+                buf.extend(chunk)
 
-    ctype = (resp.headers.get("content-type") or "").lower()
-    raw_text = resp.text[:120000]
+    raw_text = bytes(buf).decode("utf-8", "replace")[:120000]
     if "html" in ctype:
         cleaned = re.sub(r"(?is)<(?:script|style|noscript|svg)[^>]*>.*?</(?:script|style|noscript|svg)>", " ", raw_text)
         cleaned = re.sub(r"(?s)<[^>]+>", " ", cleaned)
@@ -371,10 +475,10 @@ async def safe_url_fetch(url: str, max_chars: int = 16000) -> dict[str, Any]:
 
     return {
         "url": clean_url,
-        "status": resp.status_code,
+        "status": status_code,
         "content_type": ctype.split(";")[0],
         "content": excerpt,
-        "truncated": len(raw_text) > max_chars,
+        "truncated": truncated_stream or len(raw_text) > max_chars,
     }
 
 

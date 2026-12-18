@@ -19,9 +19,15 @@ from backend.ai_tools import (
     analyze_project_diagnostics,
     apply_search_replace,
     build_thinking_config,
+    extract_project_outline,
     normalize_model_id,
     normalize_waterfall,
     safe_url_fetch,
+)
+from backend.ai_providers import (
+    CanonicalTool,
+    format_tools_for_provider,
+    parse_provider_model,
 )
 from backend.security import KeyCipher, safe_relative_path
 
@@ -112,6 +118,20 @@ class _MockStream:
                             {"functionCall": {"name": "list_assets", "args": {}}},
                             {"functionCall": {"name": "check_project_diagnostics", "args": {}}},
                             {"functionCall": {"name": "update_project_metadata", "args": {"description": "Upgraded by chat tools!", "genre": "ACTION"}}},
+                        ]
+                    }
+                }]
+            }
+            yield "data: " + json.dumps(payload)
+        elif self.mode == "multi_agent_tools" and self.idx == 0:
+            payload = {
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            {"functionCall": {"name": "get_project_outline", "args": {}}},
+                            {"functionCall": {"name": "list_available_agents", "args": {}}},
+                            {"functionCall": {"name": "delegate_agent_task", "args": {"agent_id": "shader_graphics", "task": "Design a 60fps starfield shader"}}},
+                            {"functionCall": {"name": "delegate_agent_task", "args": {"agent_id": "architect", "task": "Audit architecture", "target_model": "anthropic:claude-sonnet-4-5"}}},
                         ]
                     }
                 }]
@@ -696,3 +716,75 @@ async def test_published_tsx_runtime_es_module_isolation_and_single_dispatch_bri
     ).json()["project"]
     app_js = (await app_client.get(f"/api/projects/{arc_proj['id']}/files/app.js")).text
     assert "try { best = Number(localStorage.getItem('yulya_best')" in app_js
+
+
+@pytest.mark.asyncio
+async def test_multi_provider_registry_canonical_tools_agent_delegation_and_outline(clients):
+    app_client, _, _ = clients
+
+    # 1. CanonicalTool converts seamlessly to Gemini, Anthropic Claude, and OpenAI GPT schemas
+    tool = CanonicalTool(
+        name="edit_file",
+        description="Patch a file",
+        parameters={"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+    )
+    gem = format_tools_for_provider([tool], "gemini")
+    assert gem[0]["functionDeclarations"][0]["parameters"]["type"] == "OBJECT"
+    assert gem[0]["functionDeclarations"][0]["parameters"]["properties"]["path"]["type"] == "STRING"
+    anth = format_tools_for_provider([tool], "anthropic")
+    assert anth[0]["input_schema"]["type"] == "object"
+    assert anth[0]["input_schema"]["properties"]["path"]["type"] == "string"
+    oai = format_tools_for_provider([tool], "openai")
+    assert oai[0]["type"] == "function" and oai[0]["parameters"]["type"] == "object"
+
+    assert parse_provider_model("anthropic:claude-sonnet-4-5") == ("anthropic", "claude-sonnet-4-5")
+    assert parse_provider_model("claude-opus-4-1") == ("anthropic", "claude-opus-4-1")
+    assert parse_provider_model("openai:gpt-5") == ("openai", "gpt-5")
+    assert parse_provider_model("gemini-3.8-flash") == ("gemini", "gemini-3.8-flash")
+
+    # 2. Diagnostics catches broken relative JS imports + extract_project_outline maps symbols
+    diag = analyze_project_diagnostics(
+        {"index.html": '<script type="module" src="app.js"></script>', "app.js": "import { Ghost } from './missing.js';\nexport function runGame() {}"},
+        ["index.html", "app.js"],
+    )
+    assert diag["ok"] is False and any("missing.js" in i["message"] for i in diag["issues"])
+    outline = extract_project_outline(
+        {
+            "index.html": '<canvas id="stage"></canvas><button id="play-btn">Play</button>',
+            "style.css": ".hud-bar { display: flex; }\n#stage { width: 100%; }",
+            "app.js": "export class Hero {}\nexport function startLoop() {}\nconst renderHud = () => {};",
+        }
+    )
+    sym_names = [s["name"] for f in outline["files"] for s in f["symbols"]]
+    assert "Hero" in sym_names and "startLoop" in sym_names and "renderHud" in sym_names
+    assert "<canvas#stage>" in sym_names and ".hud-bar" in sym_names
+
+    # 3. /api/ai/providers & /api/ai/agents expose connected Gemini + planned Claude/OpenAI + specialist catalog
+    auth = await _signup_user(app_client, "agent_dev@test.dev", username="agent_dev", connect_key=True)
+    prov_res = await app_client.get("/api/ai/providers")
+    assert prov_res.status_code == 200
+    provs = {p["id"]: p for p in prov_res.json()["providers"]}
+    assert provs["gemini"]["connected"] is True and provs["anthropic"]["connected"] is False and provs["openai"]["connected"] is False
+
+    agents_res = await app_client.get("/api/ai/agents")
+    assert agents_res.status_code == 200
+    spec_ids = {s["agent_id"] for s in agents_res.json()["specialists"]}
+    assert {"architect", "gameplay_engineer", "shader_graphics", "ui_ux_designer", "qa_debugger"}.issubset(spec_ids)
+
+    # 4. Antigravity stream exercises get_project_outline, list_available_agents, and delegate_agent_task
+    proj = (await app_client.post("/api/projects", headers=auth["headers"], json={"title": "Agentic World", "visibility": "private"})).json()["project"]
+    CapturingMockClient.mode = "multi_agent_tools"
+    CapturingMockClient.call_index = 0
+    CapturingMockClient.last_requests = []
+    res = await app_client.post(
+        f"/api/projects/{proj['id']}/ai/stream",
+        headers=auth["headers"],
+        json={"prompt": "Outline project, inspect agents, and consult specialists", "model": "antigravity-auto", "antigravity": True},
+    )
+    assert res.status_code == 200
+    # Delegated call to connected Gemini specialist succeeded (sent to gemini-9.9-ultra:generateContent)
+    assert any("gemini-9.9-ultra:generateContent" in r["url"] for r in CapturingMockClient.last_requests)
+    # Second stream request carries all 4 functionResponses including unconnected Anthropic guard message
+    followup = json.dumps(CapturingMockClient.last_requests[-1]["json"])
+    assert "get_project_outline" in followup and "list_available_agents" in followup
+    assert "shader_graphics" in followup and "Provider 'anthropic' is not connected yet" in followup
