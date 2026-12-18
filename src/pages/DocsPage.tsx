@@ -422,10 +422,13 @@ export default function DocsPage({
         <div className="docs-search-bar">
           <Search size={15} className="docs-search-icon" />
           <input
+            id="docs-search-input"
+            name="docs-search"
             type="text"
             placeholder="Search documentation, guides, APIs, errors... (e.g. Gemini key, snapshots, Three.js)"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
+            aria-label="Search documentation"
           />
           {searchQuery && (
             <button className="docs-search-clear" onClick={() => setSearchQuery('')} aria-label="Clear search">

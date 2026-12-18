@@ -549,11 +549,14 @@ export default function TermsPage({
           <div className="legal-search-box">
             <Search size={14} className="legal-search-icon" />
             <input
+              id="terms-search-input"
+              name="terms-search"
               type="text"
               placeholder="Search legal terms..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className="legal-search-input"
+              aria-label="Search terms of service"
             />
           </div>
 

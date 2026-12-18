@@ -614,11 +614,14 @@ export default function PrivacyPolicyPage({
           <div className="legal-search-box">
             <Search size={14} className="legal-search-icon" />
             <input
+              id="privacy-search-input"
+              name="privacy-search"
               type="text"
               placeholder="Search privacy topics..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className="legal-search-input"
+              aria-label="Search privacy policy"
             />
           </div>
 

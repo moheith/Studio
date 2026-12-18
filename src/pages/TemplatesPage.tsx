@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ArrowLeft, Code2, Layers, Rocket, Sparkles } from 'lucide-react'
+import {
+  ArrowRight, ArrowUpRight, BookOpen, Code2, Gamepad2, Home, Layers,
+  Mail, Menu, Rocket, Search, Sparkles, X,
+} from 'lucide-react'
 import { fetchTemplates } from '../api'
 import type { Page, TemplateItem, User } from '../types'
 
@@ -13,8 +16,10 @@ type TemplatesPageProps = {
 export default function TemplatesPage({ user, setPage, onCreateFromTemplate, notify }: TemplatesPageProps) {
   const [templates, setTemplates] = useState<TemplateItem[]>([])
   const [category, setCategory] = useState('ALL')
+  const [searchQuery, setSearchQuery] = useState('')
   const [creatingId, setCreatingId] = useState<string | null>(null)
   const [customTitles, setCustomTitles] = useState<Record<string, string>>({})
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
 
   useEffect(() => {
     fetchTemplates()
@@ -22,8 +27,36 @@ export default function TemplatesPage({ user, setPage, onCreateFromTemplate, not
       .catch(() => {})
   }, [])
 
-  const categories = useMemo(() => ['ALL', ...Array.from(new Set(templates.map((t) => t.category)))], [templates])
-  const filtered = useMemo(() => (category === 'ALL' ? templates : templates.filter((t) => t.category === category)), [templates, category])
+  useEffect(() => {
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false)
+    }
+    window.addEventListener('keydown', onEsc)
+    return () => window.removeEventListener('keydown', onEsc)
+  }, [])
+
+  const categoryCounts = useMemo(() => {
+    const map = new Map<string, number>()
+    for (const t of templates) {
+      map.set(t.category, (map.get(t.category) ?? 0) + 1)
+    }
+    return map
+  }, [templates])
+
+  const categories = useMemo(() => ['ALL', ...Array.from(categoryCounts.keys())], [categoryCounts])
+
+  const filtered = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    return templates.filter((t) => {
+      const catMatch = category === 'ALL' || t.category === category
+      const qMatch =
+        !q ||
+        t.title.toLowerCase().includes(q) ||
+        t.description.toLowerCase().includes(q) ||
+        t.stack.some((s) => s.toLowerCase().includes(q))
+      return catMatch && qMatch
+    })
+  }, [templates, category, searchQuery])
 
   const launch = async (tpl: TemplateItem) => {
     if (!user) {
@@ -43,100 +76,220 @@ export default function TemplatesPage({ user, setPage, onCreateFromTemplate, not
   }
 
   return (
-    <div style={{ minHeight: '100vh', background: '#070910', color: '#f8fafc' }}>
-      <header style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '16px 28px', borderBottom: '1px solid rgba(148,163,184,0.12)' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-          <button type="button" className="button button-outline button-small" onClick={() => setPage('home')}>
-            <ArrowLeft size={14} /> Home
-          </button>
-          <span style={{ fontWeight: 700, fontSize: 16, display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-            <Layers size={18} color="#a78bfa" /> Starter Templates
-          </span>
-        </div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          <button type="button" className="button button-outline button-small" onClick={() => setPage('arcade')}>Arcade</button>
-          <button type="button" className="button button-primary button-small" onClick={() => setPage(user ? 'profile' : 'login')}>
-            {user ? 'My Studio' : 'Sign In'}
-          </button>
-        </div>
-      </header>
-
-      <main style={{ maxWidth: 1180, margin: '0 auto', padding: '40px 24px 80px' }}>
-        <div style={{ marginBottom: 28 }}>
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600, color: '#c4b5fd', background: 'rgba(139,92,246,0.15)', border: '1px solid rgba(139,92,246,0.3)', padding: '5px 12px', borderRadius: 999, marginBottom: 14 }}>
-            <Sparkles size={13} /> Zero-Config Browser Runtimes
-          </span>
-          <h1 style={{ fontSize: 'clamp(28px, 4vw, 42px)', margin: '0 0 10px' }}>Start Building in One Click</h1>
-          <p style={{ color: '#94a3b8', fontSize: 16, maxWidth: 640, margin: 0 }}>
-            Launch React + TypeScript (compiled live via in-browser <code>esbuild-wasm</code>), 60fps Canvas 2D arcade games, Three.js 3D worlds, WebGL2 shaders, or sleek web tools.
-          </p>
-        </div>
-
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 24 }}>
-          {categories.map((cat) => (
-            <button
-              key={cat}
-              type="button"
-              className={`button button-small ${category === cat ? 'button-primary' : 'button-outline'}`}
-              onClick={() => setCategory(cat)}
-            >
-              {cat}
+    <div className="tp-shell">
+      {/* Unified Sticky Frosted Header */}
+      <header className="pf-topbar">
+        <div className="pf-topbar-inner">
+          <div className="pf-topbar-left">
+            <button type="button" className="lp-brand ar-brand-btn" onClick={() => setPage('home')}>
+              <span className="lp-brand-mark">✳</span>
+              <span>yulya<span className="lp-brand-light">templates</span></span>
             </button>
-          ))}
+
+            <nav className="pf-nav" aria-label="Templates navigation">
+              <button type="button" className="ar-nav-link" onClick={() => setPage('home')}>
+                <Home size={14} /><span>Home</span>
+              </button>
+              <button type="button" className="ar-nav-link" onClick={() => setPage('arcade')}>
+                <Gamepad2 size={14} /><span>Arcade</span>
+              </button>
+              <button type="button" className="ar-nav-link active">
+                <Layers size={14} /><span>Templates</span>
+              </button>
+              <button type="button" className="ar-nav-link" onClick={() => setPage('docs')}>
+                <BookOpen size={14} /><span>Docs</span>
+              </button>
+            </nav>
+          </div>
+
+          <div className="pf-topbar-right">
+            <button type="button" className="lp-btn lp-btn-amber lp-btn-sm" onClick={() => setPage(user ? 'profile' : 'login')}>
+              <span>{user ? 'My Studio' : 'Sign In'}</span>
+              <ArrowRight size={13} />
+            </button>
+            <button
+              type="button"
+              className="ar-mobile-toggle"
+              aria-label={mobileMenuOpen ? 'Close menu' : 'Open menu'}
+              aria-expanded={mobileMenuOpen}
+              onClick={() => setMobileMenuOpen((v) => !v)}
+            >
+              {mobileMenuOpen ? <X size={19} /> : <Menu size={19} />}
+            </button>
+          </div>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(310px, 1fr))', gap: 18 }}>
-          {filtered.map((tpl) => (
-            <article
-              key={tpl.id}
-              style={{
-                background: '#0f121b',
-                border: '1px solid rgba(148,163,184,0.16)',
-                borderRadius: 16,
-                padding: 20,
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 12,
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ width: 34, height: 34, borderRadius: 10, background: `${tpl.accent}22`, border: `1px solid ${tpl.accent}55`, display: 'grid', placeItems: 'center', color: tpl.accent }}>
-                  <Code2 size={17} />
-                </span>
-                <span style={{ fontSize: 11, fontWeight: 600, padding: '4px 10px', borderRadius: 999, background: 'rgba(255,255,255,0.06)', color: '#cbd5e1' }}>
-                  {tpl.badge}
-                </span>
-              </div>
-              <div>
-                <h2 style={{ margin: '0 0 6px', fontSize: 17 }}>{tpl.title}</h2>
-                <p style={{ margin: 0, fontSize: 13.5, color: '#94a3b8', lineHeight: 1.55 }}>{tpl.description}</p>
-              </div>
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                {tpl.stack.map((tech) => (
-                  <span key={tech} style={{ fontSize: 11, color: '#94a3b8', background: 'rgba(148,163,184,0.1)', padding: '3px 8px', borderRadius: 6 }}>
-                    {tech}
-                  </span>
-                ))}
-              </div>
-              <input
-                value={customTitles[tpl.id] || ''}
-                onChange={(e) => setCustomTitles((prev) => ({ ...prev, [tpl.id]: e.target.value }))}
-                placeholder="Optional custom project name…"
-                maxLength={58}
-                style={{ marginTop: 'auto', background: '#080a10', border: '1px solid rgba(148,163,184,0.18)', borderRadius: 9, padding: '8px 12px', color: '#f8fafc', fontSize: 13 }}
-              />
+        {mobileMenuOpen && (
+          <div className="lp-mobile-drawer" role="dialog" aria-label="Templates mobile navigation">
+            <a href="/" onClick={(e) => { e.preventDefault(); setMobileMenuOpen(false); setPage('home') }}>Studio Home</a>
+            <a href="/arcade" onClick={(e) => { e.preventDefault(); setMobileMenuOpen(false); setPage('arcade') }}>Community Arcade</a>
+            <a href="/templates" onClick={(e) => { e.preventDefault(); setMobileMenuOpen(false) }}>Starter Templates</a>
+            <a href="/docs" onClick={(e) => { e.preventDefault(); setMobileMenuOpen(false); setPage('docs') }}>Documentation</a>
+            <div className="lp-mobile-drawer-cta">
               <button
                 type="button"
-                className="button button-primary"
-                disabled={creatingId === tpl.id}
-                onClick={() => launch(tpl)}
+                className="lp-btn lp-btn-amber lp-btn-full"
+                onClick={() => { setMobileMenuOpen(false); setPage(user ? 'profile' : 'login') }}
               >
-                <Rocket size={15} /> <span>{creatingId === tpl.id ? 'Creating Workspace…' : 'Use Template'}</span>
+                {user ? 'Open My Studio' : 'Sign In to Build'} <ArrowRight size={15} />
               </button>
+            </div>
+          </div>
+        )}
+      </header>
+
+      <main className="tp-main">
+        <section className="tp-hero">
+          <div className="lp-hero-pill">
+            <Sparkles size={12} />
+            <span>Zero-Config Browser Runtimes</span>
+          </div>
+          <h1 className="ar-h1">
+            Pick a starter engine.{' '}
+            <span className="lp-hero-accent">Launch in one click.</span>
+          </h1>
+          <p className="ar-sub">
+            Start from React + TypeScript compiled live via <code>esbuild-wasm</code>, 60 FPS Canvas 2D arcade loops,
+            Three.js 3D scenes, Phaser 3 platformers, or WebGL2 GLSL shaders.
+          </p>
+        </section>
+
+        {/* Category Filter Bar + Search */}
+        <section className="ar-controls" aria-label="Filter starter templates">
+          <div className="ar-genre-rail">
+            {categories.map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                className={`ar-genre-pill ${category === cat ? 'active' : ''}`}
+                onClick={() => setCategory(cat)}
+              >
+                <span>{cat}</span>
+                <span className="ar-genre-count tabular-count">
+                  {cat === 'ALL' ? templates.length : (categoryCounts.get(cat) ?? 0)}
+                </span>
+              </button>
+            ))}
+          </div>
+
+          <div className="pf-search-box tp-search-box">
+            <Search size={13} />
+            <input
+              id="templates-search"
+              name="templates-search"
+              type="text"
+              placeholder="Search stacks or engines…"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              aria-label="Search templates"
+            />
+            {searchQuery && (
+              <button type="button" onClick={() => setSearchQuery('')} aria-label="Clear search">
+                <X size={12} />
+              </button>
+            )}
+          </div>
+        </section>
+
+        {/* Template Cards Grid */}
+        <section className="tp-grid" aria-label="Starter Templates">
+          {filtered.map((tpl) => (
+            <article key={tpl.id} className="tp-card">
+              <div className="tp-card-head">
+                <span
+                  className="tp-card-icon"
+                  style={{ '--tpl-accent': tpl.accent || '#f59e42' } as React.CSSProperties}
+                >
+                  <Code2 size={18} />
+                </span>
+                <span className="tp-card-badge">{tpl.badge}</span>
+              </div>
+
+              <div className="tp-card-copy">
+                <h2>{tpl.title}</h2>
+                <p>{tpl.description}</p>
+              </div>
+
+              <div className="tp-stack-row">
+                {tpl.stack.map((tech) => (
+                  <span key={tech} className="tp-stack-chip">{tech}</span>
+                ))}
+              </div>
+
+              <div className="tp-card-footer">
+                <input
+                  id={`tpl-name-${tpl.id}`}
+                  name={`tpl-name-${tpl.id}`}
+                  className="tp-name-input"
+                  value={customTitles[tpl.id] || ''}
+                  onChange={(e) => setCustomTitles((prev) => ({ ...prev, [tpl.id]: e.target.value }))}
+                  placeholder="Optional project name…"
+                  maxLength={58}
+                  aria-label={`Custom project name for ${tpl.title}`}
+                />
+                <button
+                  type="button"
+                  className="lp-btn lp-btn-amber lp-btn-full"
+                  disabled={creatingId === tpl.id}
+                  onClick={() => launch(tpl)}
+                >
+                  <Rocket size={15} />
+                  <span>{creatingId === tpl.id ? 'Creating Workspace…' : 'Use Template'}</span>
+                </button>
+              </div>
             </article>
           ))}
-        </div>
+        </section>
       </main>
+
+      {/* Unified 3-Column Footer */}
+      <footer className="lp-footer">
+        <div className="lp-footer-inner">
+          <div className="lp-footer-grid">
+            <div className="lp-footer-brand">
+              <a className="lp-brand" href="/" onClick={(e) => { e.preventDefault(); setPage('home') }}>
+                <span className="lp-brand-mark">✳</span>
+                <span>yulya<span className="lp-brand-light">studio</span></span>
+              </a>
+              <p className="lp-footer-tagline">
+                Browser-native game IDE, multimodal Gemini copilot, and isolated online arcade.
+              </p>
+              <div className="lp-footer-pills">
+                <a href="mailto:support@yulya.me" className="lp-footer-pill">
+                  <Mail size={13} /> support@yulya.me
+                </a>
+                <a href="https://moheith.tech" target="_blank" rel="noreferrer" className="lp-footer-pill">
+                  Creator Portfolio · moheith.tech <ArrowUpRight size={12} />
+                </a>
+              </div>
+            </div>
+
+            <div className="lp-footer-col">
+              <h4>Platform</h4>
+              <a href="/" onClick={(e) => { e.preventDefault(); setPage('home') }}>Studio Home</a>
+              <a href="/arcade" onClick={(e) => { e.preventDefault(); setPage('arcade') }}>Community Arcade</a>
+              <a href="/docs" onClick={(e) => { e.preventDefault(); setPage('docs') }}>Documentation</a>
+            </div>
+
+            <div className="lp-footer-col">
+              <h4>Legal &amp; Support</h4>
+              <a href="/terms" onClick={(e) => { e.preventDefault(); setPage('terms') }}>Terms of Service</a>
+              <a href="/privacy" onClick={(e) => { e.preventDefault(); setPage('privacy') }}>Privacy Policy</a>
+              <a href="mailto:support@yulya.me">support@yulya.me</a>
+            </div>
+          </div>
+
+          <div className="lp-footer-bottom">
+            <span>&copy; {new Date().getFullYear()} Yulya Studio. All rights reserved.</span>
+            <span>
+              Crafted by{' '}
+              <a href="https://moheith.tech" target="_blank" rel="noreferrer" className="lp-portfolio-link">
+                moheith.tech
+              </a>
+            </span>
+          </div>
+        </div>
+      </footer>
     </div>
   )
 }

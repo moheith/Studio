@@ -92,6 +92,8 @@ export default function RegisterPage({
           <label>
             Email address
             <input
+              id="register-email"
+              name="email"
               required
               type="email"
               autoComplete="email"
@@ -108,6 +110,8 @@ export default function RegisterPage({
             Password
             <div className="auth-password-wrap">
               <input
+                id="register-password"
+                name="password"
                 required
                 type={showPassword ? 'text' : 'password'}
                 autoComplete="new-password"
@@ -131,7 +135,7 @@ export default function RegisterPage({
             </div>
           </label>
 
-          <button className="button button-primary auth-submit" disabled={busy}>
+          <button className="lp-btn lp-btn-amber lp-btn-full auth-submit" disabled={busy}>
             {busy ? 'Creating account…' : 'Create account'} <ArrowRight size={15} />
           </button>
 

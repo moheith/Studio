@@ -1,5 +1,8 @@
 import { useEffect, useState } from 'react'
-import { ArrowLeft, KeyRound, Laptop, Lock, LogOut, ShieldAlert, Trash2, Check } from 'lucide-react'
+import {
+  ArrowLeft, ArrowUpRight, Check, Gamepad2, Home, KeyRound, Laptop, Layers,
+  Lock, LogOut, Mail, Menu, ShieldAlert, ShieldCheck, Trash2, X,
+} from 'lucide-react'
 import { changePassword, deleteAccount, fetchActiveSessions, logoutAllOtherSessions } from '../api'
 import type { ActiveSession, Page, User } from '../types'
 
@@ -21,6 +24,7 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
   const [revoking, setRevoking] = useState(false)
   const [deleteConfirm, setDeleteConfirm] = useState('')
   const [deleting, setDeleting] = useState(false)
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
 
   useEffect(() => {
     if (!user) return
@@ -31,10 +35,14 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
 
   if (!user) {
     return (
-      <main style={{ minHeight: '100vh', background: '#070910', color: '#f8fafc', display: 'grid', placeItems: 'center' }}>
-        <div style={{ textAlign: 'center' }}>
-          <p style={{ color: '#94a3b8' }}>Sign in to manage account security settings.</p>
-          <button type="button" className="button button-primary" onClick={() => setPage('login')}>Sign In</button>
+      <main className="st-shell">
+        <div className="pf-state-center">
+          <div className="ar-empty-icon"><Lock size={26} /></div>
+          <h1>Sign in required</h1>
+          <p>Sign in to manage your Gemini BYOK encryption, active devices, and account security.</p>
+          <button type="button" className="lp-btn lp-btn-amber lp-btn-lg" onClick={() => setPage('login')}>
+            Sign In
+          </button>
         </div>
       </main>
     )
@@ -92,47 +100,101 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
   }
 
   return (
-    <div style={{ minHeight: '100vh', background: '#070910', color: '#f8fafc' }}>
-      <header style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '16px 28px', borderBottom: '1px solid rgba(148,163,184,0.12)' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          <button type="button" className="button button-outline button-small" onClick={() => setPage('profile')}>
-            <ArrowLeft size={14} /> Profile
-          </button>
-          <span style={{ fontWeight: 700, fontSize: 16 }}>Account &amp; Security</span>
+    <div className="st-shell">
+      <header className="pf-topbar">
+        <div className="pf-topbar-inner">
+          <div className="pf-topbar-left">
+            <button type="button" className="lp-brand ar-brand-btn" onClick={() => setPage('home')}>
+              <span className="lp-brand-mark">✳</span>
+              <span>yulya<span className="lp-brand-light">security</span></span>
+            </button>
+
+            <nav className="pf-nav" aria-label="Account navigation">
+              <button type="button" className="ar-nav-link" onClick={() => setPage('profile')}>
+                <ArrowLeft size={14} /><span>Profile</span>
+              </button>
+              <button type="button" className="ar-nav-link" onClick={() => setPage('home')}>
+                <Home size={14} /><span>Home</span>
+              </button>
+              <button type="button" className="ar-nav-link" onClick={() => setPage('arcade')}>
+                <Gamepad2 size={14} /><span>Arcade</span>
+              </button>
+              <button type="button" className="ar-nav-link" onClick={() => setPage('templates')}>
+                <Layers size={14} /><span>Templates</span>
+              </button>
+            </nav>
+          </div>
+
+          <div className="pf-topbar-right">
+            <button type="button" className="lp-btn lp-btn-ghost lp-btn-sm" onClick={() => setPage('profile')}>
+              <ArrowLeft size={14} /> <span>Back to Profile</span>
+            </button>
+            <button
+              type="button"
+              className="ar-mobile-toggle"
+              aria-label={mobileMenuOpen ? 'Close menu' : 'Open menu'}
+              aria-expanded={mobileMenuOpen}
+              onClick={() => setMobileMenuOpen((v) => !v)}
+            >
+              {mobileMenuOpen ? <X size={19} /> : <Menu size={19} />}
+            </button>
+          </div>
         </div>
+
+        {mobileMenuOpen && (
+          <div className="lp-mobile-drawer" role="dialog" aria-label="Settings mobile navigation">
+            <a href="/profile" onClick={(e) => { e.preventDefault(); setMobileMenuOpen(false); setPage('profile') }}>Creator Profile</a>
+            <a href="/" onClick={(e) => { e.preventDefault(); setMobileMenuOpen(false); setPage('home') }}>Studio Home</a>
+            <a href="/arcade" onClick={(e) => { e.preventDefault(); setMobileMenuOpen(false); setPage('arcade') }}>Community Arcade</a>
+            <a href="/templates" onClick={(e) => { e.preventDefault(); setMobileMenuOpen(false); setPage('templates') }}>Starter Templates</a>
+          </div>
+        )}
       </header>
 
-      <main style={{ maxWidth: 820, margin: '0 auto', padding: '32px 20px 80px', display: 'flex', flexDirection: 'column', gap: 22 }}>
+      <main className="st-main">
+        <div className="st-intro">
+          <div className="lp-hero-pill">
+            <ShieldCheck size={12} />
+            <span>Account &amp; Security</span>
+          </div>
+          <h1 className="ar-h1">Keep your studio secure.</h1>
+          <p className="ar-sub">
+            Manage your encrypted Gemini BYOK key, password credentials, active browser sessions, and GDPR data controls.
+          </p>
+        </div>
+
         {/* BYOK Gemini Key */}
-        <section style={{ background: '#0f121b', border: '1px solid rgba(148,163,184,0.16)', borderRadius: 16, padding: 22 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+        <section className="st-card">
+          <div className="st-card-row">
             <div>
-              <h2 style={{ margin: '0 0 6px', fontSize: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
-                <KeyRound size={17} color="#a78bfa" /> Gemini API Key (AES-256-GCM Encrypted)
+              <h2 className="st-card-title">
+                <span className="st-icon st-icon-amber"><KeyRound size={16} /></span>
+                <span>Gemini API Key (AES-256-GCM Encrypted)</span>
               </h2>
-              <p style={{ margin: 0, fontSize: 13.5, color: '#94a3b8' }}>
+              <p className="st-card-desc">
                 {hasKey
                   ? 'Connected and encrypted at rest using AES-256-GCM bound to your user ID.'
-                  : 'No Gemini API key connected yet.'}
+                  : 'No Gemini API key connected yet. Bring your free Google AI Studio key anytime.'}
               </p>
             </div>
-            <button type="button" className="button button-primary button-small" onClick={onOpenKeyModal}>
+            <button type="button" className="lp-btn lp-btn-amber lp-btn-sm" onClick={onOpenKeyModal}>
               {hasKey ? 'Manage Key' : 'Connect Key'}
             </button>
           </div>
         </section>
 
         {/* Password Security */}
-        <section style={{ background: '#0f121b', border: '1px solid rgba(148,163,184,0.16)', borderRadius: 16, padding: 22 }}>
-          <h2 style={{ margin: '0 0 8px', fontSize: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Lock size={17} color="#38bdf8" /> Password
+        <section className="st-card">
+          <h2 className="st-card-title">
+            <span className="st-icon st-icon-sky"><Lock size={16} /></span>
+            <span>Password &amp; Sign-In</span>
           </h2>
           {isGoogle ? (
-            <p style={{ margin: 0, fontSize: 13.5, color: '#94a3b8' }}>
+            <p className="st-card-desc">
               Your account signs in with Google OAuth. Manage your password and 2FA directly inside your Google Account security settings.
             </p>
           ) : (
-            <form onSubmit={handlePasswordChange} style={{ display: 'flex', flexDirection: 'column', gap: 12, maxWidth: 420, marginTop: 12 }}>
+            <form onSubmit={handlePasswordChange} className="st-pw-form">
               <input
                 id="settings-current-password"
                 name="current-password"
@@ -142,7 +204,7 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
                 onChange={(e) => setCurPw(e.target.value)}
                 placeholder="Current password"
                 required
-                style={{ background: '#070910', border: '1px solid rgba(148,163,184,0.2)', borderRadius: 10, padding: '10px 12px', color: '#f8fafc' }}
+                className="st-input"
               />
               <input
                 id="settings-new-password"
@@ -154,13 +216,13 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
                 placeholder="New password (min 10 characters)"
                 minLength={10}
                 required
-                style={{ background: '#070910', border: '1px solid rgba(148,163,184,0.2)', borderRadius: 10, padding: '10px 12px', color: '#f8fafc' }}
+                className="st-input"
               />
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: '#cbd5e1' }}>
+              <label className="st-check-row">
                 <input id="settings-revoke-others" name="revoke-others" type="checkbox" checked={revokeOthers} onChange={(e) => setRevokeOthers(e.target.checked)} />
-                Sign out all other active devices after updating password
+                <span>Sign out all other active devices after updating password</span>
               </label>
-              <button type="submit" className="button button-primary button-small" disabled={savingPw} style={{ alignSelf: 'flex-start' }}>
+              <button type="submit" className="lp-btn lp-btn-amber lp-btn-sm" disabled={savingPw} style={{ alignSelf: 'flex-start' }}>
                 <Check size={14} /> {savingPw ? 'Updating…' : 'Update Password'}
               </button>
             </form>
@@ -168,45 +230,46 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
         </section>
 
         {/* Active Sessions */}
-        <section style={{ background: '#0f121b', border: '1px solid rgba(148,163,184,0.16)', borderRadius: 16, padding: 22 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 14, flexWrap: 'wrap' }}>
-            <h2 style={{ margin: 0, fontSize: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Laptop size={17} color="#34d399" /> Active Sessions ({sessions.length})
+        <section className="st-card">
+          <div className="st-card-row st-sessions-head">
+            <h2 className="st-card-title">
+              <span className="st-icon st-icon-emerald"><Laptop size={16} /></span>
+              <span>Active Sessions ({sessions.length})</span>
             </h2>
-            <button type="button" className="button button-outline button-small" disabled={revoking || sessions.length <= 1} onClick={handleLogoutOthers}>
+            <button
+              type="button"
+              className="lp-btn lp-btn-ghost lp-btn-sm"
+              disabled={revoking || sessions.length <= 1}
+              onClick={handleLogoutOthers}
+            >
               <LogOut size={14} /> {revoking ? 'Signing out…' : 'Sign Out Other Devices'}
             </button>
           </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className="st-session-list">
             {sessions.map((s) => (
-              <div key={s.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, padding: '10px 14px', borderRadius: 10, background: 'rgba(255,255,255,0.03)', border: s.current ? '1px solid rgba(52,211,153,0.4)' : '1px solid rgba(148,163,184,0.1)' }}>
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 13, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {s.user_agent || 'Browser session'}
-                  </div>
-                  <div style={{ fontSize: 11.5, color: '#94a3b8' }}>
+              <div key={s.id} className={`st-session-item ${s.current ? 'is-current' : ''}`}>
+                <div className="st-session-info">
+                  <div className="st-session-ua">{s.user_agent || 'Browser session'}</div>
+                  <div className="st-session-meta">
                     {s.ip_hint ? `IP ${s.ip_hint} · ` : ''}Started {s.created_at ? new Date(s.created_at * 1000).toLocaleString() : 'recently'}
                   </div>
                 </div>
-                {s.current && (
-                  <span style={{ fontSize: 11, fontWeight: 700, color: '#34d399', background: 'rgba(52,211,153,0.14)', padding: '3px 9px', borderRadius: 999 }}>
-                    Current
-                  </span>
-                )}
+                {s.current && <span className="pf-key-pill is-on">Current</span>}
               </div>
             ))}
           </div>
         </section>
 
         {/* GDPR Permanent Account Deletion */}
-        <section style={{ background: 'rgba(239,68,68,0.06)', border: '1px solid rgba(239,68,68,0.28)', borderRadius: 16, padding: 22 }}>
-          <h2 style={{ margin: '0 0 8px', fontSize: 16, color: '#fca5a5', display: 'flex', alignItems: 'center', gap: 8 }}>
-            <ShieldAlert size={17} /> Danger Zone — Delete Account (GDPR Art. 17)
+        <section className="st-card st-danger-card">
+          <h2 className="st-card-title st-danger-title">
+            <ShieldAlert size={17} />
+            <span>Danger Zone — Delete Account (GDPR Art. 17)</span>
           </h2>
-          <p style={{ margin: '0 0 14px', fontSize: 13.5, color: '#fecaca', lineHeight: 1.5 }}>
+          <p className="st-danger-desc">
             Permanently deletes your account, encrypted Gemini API key, all projects, files, AI conversations, comments, and sessions. This cannot be undone.
           </p>
-          <form onSubmit={handleDeleteAccount} style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+          <form onSubmit={handleDeleteAccount} className="st-delete-form">
             <input
               id="settings-delete-confirm"
               name="delete-confirm"
@@ -216,14 +279,62 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
               onChange={(e) => setDeleteConfirm(e.target.value)}
               placeholder={isGoogle ? `Type "${user.username || user.email}" to confirm` : 'Enter current password to confirm'}
               required
-              style={{ flex: 1, minWidth: 240, background: '#090b12', border: '1px solid rgba(239,68,68,0.4)', borderRadius: 10, padding: '10px 12px', color: '#f8fafc' }}
+              className="st-input st-input-danger"
             />
-            <button type="submit" className="button button-small" disabled={deleting || !deleteConfirm.trim()} style={{ background: '#dc2626', color: '#fff', border: 'none' }}>
-              <Trash2 size={14} /> {deleting ? 'Deleting…' : 'Delete Account Permanently'}
+            <button type="submit" className="st-danger-btn" disabled={deleting || !deleteConfirm.trim()}>
+              <Trash2 size={14} /> {deleting ? 'Deleting…' : 'Delete Permanently'}
             </button>
           </form>
         </section>
       </main>
+
+      <footer className="lp-footer">
+        <div className="lp-footer-inner">
+          <div className="lp-footer-grid">
+            <div className="lp-footer-brand">
+              <a className="lp-brand" href="/" onClick={(e) => { e.preventDefault(); setPage('home') }}>
+                <span className="lp-brand-mark">✳</span>
+                <span>yulya<span className="lp-brand-light">studio</span></span>
+              </a>
+              <p className="lp-footer-tagline">
+                Browser-native game IDE, multimodal Gemini copilot, and isolated online arcade.
+              </p>
+              <div className="lp-footer-pills">
+                <a href="mailto:support@yulya.me" className="lp-footer-pill">
+                  <Mail size={13} /> support@yulya.me
+                </a>
+                <a href="https://moheith.tech" target="_blank" rel="noreferrer" className="lp-footer-pill">
+                  Creator Portfolio · moheith.tech <ArrowUpRight size={12} />
+                </a>
+              </div>
+            </div>
+
+            <div className="lp-footer-col">
+              <h4>Platform</h4>
+              <a href="/" onClick={(e) => { e.preventDefault(); setPage('home') }}>Studio Home</a>
+              <a href="/arcade" onClick={(e) => { e.preventDefault(); setPage('arcade') }}>Community Arcade</a>
+              <a href="/templates" onClick={(e) => { e.preventDefault(); setPage('templates') }}>Starter Templates</a>
+            </div>
+
+            <div className="lp-footer-col">
+              <h4>Legal &amp; Support</h4>
+              <a href="/terms" onClick={(e) => { e.preventDefault(); setPage('terms') }}>Terms of Service</a>
+              <a href="/privacy" onClick={(e) => { e.preventDefault(); setPage('privacy') }}>Privacy Policy</a>
+              <a href="mailto:support@yulya.me">support@yulya.me</a>
+            </div>
+          </div>
+
+          <div className="lp-footer-bottom">
+            <span>&copy; {new Date().getFullYear()} Yulya Studio. All rights reserved.</span>
+            <span>
+              Crafted by{' '}
+              <a href="https://moheith.tech" target="_blank" rel="noreferrer" className="lp-portfolio-link">
+                moheith.tech
+              </a>
+            </span>
+          </div>
+        </div>
+      </footer>
     </div>
   )
 }

@@ -33,8 +33,8 @@ export default function VerifyEmailPage({ email, onBack, onLogin, notify }: Veri
 
   return <AuthLayout eyebrow="ONE QUICK CHECK" title="Check your email." description={`Enter the six-digit verification code sent to ${email}.`} onBack={onBack}>
     <form className="auth-form" onSubmit={submit}>
-      <label>Verification code<input required inputMode="numeric" pattern="[0-9]{6}" maxLength={6} autoComplete="one-time-code" value={code} onChange={(event) => setCode(event.target.value.replace(/\D/g, ''))} placeholder="000000" /></label>
-      <button className="button button-primary auth-submit" disabled={busy}>{busy ? 'Verifying…' : 'Verify email'} <ArrowRight size={15} /></button>
+      <label>Verification code<input id="verify-email-code" name="code" required inputMode="numeric" pattern="[0-9]{6}" maxLength={6} autoComplete="one-time-code" value={code} onChange={(event) => setCode(event.target.value.replace(/\D/g, ''))} placeholder="000000" /></label>
+      <button className="lp-btn lp-btn-amber lp-btn-full auth-submit" disabled={busy}>{busy ? 'Verifying…' : 'Verify email'} <ArrowRight size={15} /></button>
       <p className="auth-switch">Wrong email? <button type="button" onClick={onBack}>Go back</button></p>
     </form>
   </AuthLayout>

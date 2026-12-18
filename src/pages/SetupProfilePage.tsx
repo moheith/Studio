@@ -78,17 +78,18 @@ export default function SetupProfilePage({ user, onComplete, notify }: SetupProf
   }
 
   return (
-    <main className="auth-screen">
-      <section className="auth-card setup-card" aria-labelledby="setup-title">
-        <div className="brand auth-brand">
-          <span className="brand-mark">✳</span>
+    <main className="auth-screen au-screen">
+      <div className="au-glow" aria-hidden="true" />
+      <section className="auth-card au-card setup-card" aria-labelledby="setup-title">
+        <div className="lp-brand auth-brand">
+          <span className="lp-brand-mark">✳</span>
           <span>
-            yulya<span className="brand-light">studio</span>
+            yulya<span className="lp-brand-light">studio</span>
           </span>
         </div>
 
-        <div className="auth-kicker">
-          <Sparkles size={11} className="text-lilac" /> CREATOR ONBOARDING
+        <div className="auth-kicker au-kicker">
+          <Sparkles size={11} /> CREATOR ONBOARDING
         </div>
         <h1 id="setup-title">Claim your handle.</h1>
         <p>Set up how you appear across the studio and claim your unique profile URL.</p>
@@ -123,6 +124,8 @@ export default function SetupProfilePage({ user, onComplete, notify }: SetupProf
           <label>
             Display name
             <input
+              id="setup-display-name"
+              name="display-name"
               required
               type="text"
               maxLength={50}
@@ -141,6 +144,8 @@ export default function SetupProfilePage({ user, onComplete, notify }: SetupProf
             <div className="setup-username-input-wrap">
               <span className="setup-username-at">@</span>
               <input
+                id="setup-username"
+                name="username"
                 required
                 type="text"
                 maxLength={24}
@@ -160,20 +165,13 @@ export default function SetupProfilePage({ user, onComplete, notify }: SetupProf
           </label>
 
           <button
-            className="button button-primary auth-submit setup-submit"
+            className="lp-btn lp-btn-amber lp-btn-full auth-submit setup-submit"
             disabled={busy || !isValidUsername || !displayName.trim()}
           >
             {busy ? 'Setting up profile…' : 'Enter My Studio'} <ArrowRight size={15} />
           </button>
         </form>
       </section>
-
-      <div className="auth-decoration" aria-hidden="true">
-        <span>✦</span>
-        <span>✧</span>
-        <span>·</span>
-        <span>✳</span>
-      </div>
     </main>
   )
 }

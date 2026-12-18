@@ -122,6 +122,8 @@ export default function LoginPage({ onBack, onRegister, onLogin, notify }: Login
           <label>
             Email address
             <input
+              id="login-email"
+              name="email"
               required
               type="email"
               autoComplete="email"
@@ -138,6 +140,8 @@ export default function LoginPage({ onBack, onRegister, onLogin, notify }: Login
             Password
             <div className="auth-password-wrap">
               <input
+                id="login-password"
+                name="password"
                 required
                 type={showPassword ? 'text' : 'password'}
                 autoComplete="current-password"
@@ -160,7 +164,7 @@ export default function LoginPage({ onBack, onRegister, onLogin, notify }: Login
             </div>
           </label>
 
-          <button className="button button-primary auth-submit" disabled={busy}>
+          <button className="lp-btn lp-btn-amber lp-btn-full auth-submit" disabled={busy}>
             {busy ? 'Signing in…' : 'Sign in'} <ArrowRight size={15} />
           </button>
 
@@ -180,11 +184,13 @@ export default function LoginPage({ onBack, onRegister, onLogin, notify }: Login
         </form>
 
         {resetMode !== 'none' && (
-          <div style={{ marginTop: 18, padding: 16, borderRadius: 12, background: 'rgba(139,92,246,0.08)', border: '1px solid rgba(139,92,246,0.28)' }}>
+          <div className="au-reset-box">
             {resetMode === 'request' ? (
               <form onSubmit={handleRequestReset} className="auth-form" style={{ gap: 10 }}>
                 <strong style={{ fontSize: 13.5 }}>Reset your password</strong>
                 <input
+                  id="reset-email"
+                  name="reset-email"
                   required
                   type="email"
                   value={email}
@@ -192,22 +198,22 @@ export default function LoginPage({ onBack, onRegister, onLogin, notify }: Login
                   placeholder="Account email address"
                 />
                 <div style={{ display: 'flex', gap: 8 }}>
-                  <button type="submit" className="button button-primary button-small" disabled={resetBusy}>
+                  <button type="submit" className="lp-btn lp-btn-amber lp-btn-sm" disabled={resetBusy}>
                     {resetBusy ? 'Sending…' : 'Send 6-Digit Code'}
                   </button>
-                  <button type="button" className="button button-outline button-small" onClick={() => setResetMode('none')}>Cancel</button>
+                  <button type="button" className="lp-btn lp-btn-ghost lp-btn-sm" onClick={() => setResetMode('none')}>Cancel</button>
                 </div>
               </form>
             ) : (
               <form onSubmit={handleConfirmReset} className="auth-form" style={{ gap: 10 }}>
                 <strong style={{ fontSize: 13.5 }}>Enter 6-digit reset code</strong>
-                <input required maxLength={6} value={resetCode} onChange={(e) => setResetCode(e.target.value)} placeholder="6-digit code from email" />
-                <input required type="password" minLength={10} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="New password (min 10 chars)" />
+                <input id="reset-code" name="reset-code" required maxLength={6} value={resetCode} onChange={(e) => setResetCode(e.target.value)} placeholder="6-digit code from email" />
+                <input id="reset-new-password" name="reset-new-password" required type="password" minLength={10} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="New password (min 10 chars)" />
                 <div style={{ display: 'flex', gap: 8 }}>
-                  <button type="submit" className="button button-primary button-small" disabled={resetBusy}>
+                  <button type="submit" className="lp-btn lp-btn-amber lp-btn-sm" disabled={resetBusy}>
                     {resetBusy ? 'Resetting…' : 'Set New Password'}
                   </button>
-                  <button type="button" className="button button-outline button-small" onClick={() => setResetMode('none')}>Cancel</button>
+                  <button type="button" className="lp-btn lp-btn-ghost lp-btn-sm" onClick={() => setResetMode('none')}>Cancel</button>
                 </div>
               </form>
             )}

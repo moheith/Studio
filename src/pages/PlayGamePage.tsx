@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowLeft, Code2, Copy, Check, ExternalLink, Flag, GitFork, Heart,
-  Maximize2, MessageSquare, Play, ShieldCheck, Trash2, Trophy, X, Monitor,
+  ArrowLeft, ArrowUpRight, Check, Code2, Copy, ExternalLink, Flag, GitFork, Heart,
+  Mail, Maximize2, MessageSquare, Monitor, Play, RotateCw, ShieldCheck, Trash2, Trophy, X,
 } from 'lucide-react'
 import {
   deleteGameComment, fetchGameComments, fetchGameScores, fetchPublicGameMeta,
@@ -34,6 +34,7 @@ export default function PlayGamePage({
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [theater, setTheater] = useState(false)
+  const [frameKey, setFrameKey] = useState(0)
   const [liked, setLiked] = useState(false)
   const [likesCount, setLikesCount] = useState(0)
   const [playsCount, setPlaysCount] = useState(0)
@@ -82,7 +83,6 @@ export default function PlayGamePage({
         setComments(c.comments || [])
         setScores(s.scores || [])
         document.title = `${m.title} by @${m.username} — Yulya Studio`
-        // Track play strictly ONCE per game view (fixes BUG-03 3x inflation)
         const key = `${m.username}/${m.slug}`
         if (trackedRef.current !== key) {
           trackedRef.current = key
@@ -202,19 +202,23 @@ export default function PlayGamePage({
 
   if (loading) {
     return (
-      <main style={{ minHeight: '100vh', background: '#080a10', color: '#f8fafc', display: 'grid', placeItems: 'center' }}>
-        <div style={{ textAlign: 'center', color: '#94a3b8' }}>Loading sandboxed experience…</div>
+      <main className="pg-shell">
+        <div className="pf-state-center">
+          <span className="key-spinner" />
+          <span>Booting isolated game sandbox…</span>
+        </div>
       </main>
     )
   }
 
   if (error || !meta) {
     return (
-      <main style={{ minHeight: '100vh', background: '#080a10', color: '#f8fafc', display: 'grid', placeItems: 'center', padding: 24 }}>
-        <div style={{ maxWidth: 440, textAlign: 'center', background: '#111420', border: '1px solid rgba(148,163,184,0.18)', borderRadius: 16, padding: 28 }}>
-          <h1 style={{ fontSize: 22, marginBottom: 8 }}>Project Unavailable</h1>
-          <p style={{ color: '#94a3b8', marginBottom: 20 }}>{error || 'This project is private or does not exist.'}</p>
-          <button type="button" className="button button-primary" onClick={() => setPage('arcade')}>
+      <main className="pg-shell">
+        <div className="pf-state-center">
+          <span className="pf-404">404</span>
+          <h1>Project Unavailable</h1>
+          <p>{error || 'This project is private or does not exist on Yulya Arcade.'}</p>
+          <button type="button" className="lp-btn lp-btn-amber lp-btn-lg" onClick={() => setPage('arcade')}>
             <ArrowLeft size={15} /> Back to Arcade
           </button>
         </div>
@@ -223,160 +227,238 @@ export default function PlayGamePage({
   }
 
   return (
-    <div style={{ minHeight: '100vh', background: '#070910', color: '#f8fafc' }}>
-      <header className="play-page-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12, padding: '12px 20px', borderBottom: '1px solid rgba(148,163,184,0.12)', background: 'rgba(11,13,20,0.9)', backdropFilter: 'blur(12px)', position: 'sticky', top: 0, zIndex: 40, maxWidth: '100%', boxSizing: 'border-box' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0, flex: '1 1 220px' }}>
-          <button type="button" className="button button-outline button-small" style={{ flexShrink: 0 }} onClick={() => setPage('arcade')}>
-            <ArrowLeft size={14} /> Arcade
-          </button>
-          <div style={{ minWidth: 0 }}>
-            <div style={{ fontWeight: 700, fontSize: 15, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{meta.title}</div>
-            <div style={{ fontSize: 12, color: '#94a3b8', display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                onClick={() => onOpenCreatorProfile(meta.username)}
-                style={{ background: 'none', border: 'none', color: '#a78bfa', padding: 0, cursor: 'pointer', fontSize: 12 }}
-              >
-                @{meta.username}
-              </button>
-              <span>·</span>
-              <span>{meta.genre}</span>
-              <span>·</span>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: '#34d399' }}>
-                <ShieldCheck size={12} /> Isolated Sandbox
-              </span>
+    <div className="pg-shell">
+      {/* Unified Sticky Frosted Game Stage Topbar */}
+      <header className="pg-topbar">
+        <div className="pg-topbar-inner">
+          <div className="pg-topbar-left">
+            <button type="button" className="lp-btn lp-btn-ghost lp-btn-sm pg-back-btn" onClick={() => setPage('arcade')}>
+              <ArrowLeft size={14} /> <span>Arcade</span>
+            </button>
+            <div className="pg-title-block">
+              <div className="pg-title-row">
+                <h1>{meta.title}</h1>
+                <span className="ar-genre-badge">{meta.genre}</span>
+              </div>
+              <div className="pg-sub-row">
+                <button
+                  type="button"
+                  className="pg-creator-link"
+                  onClick={() => onOpenCreatorProfile(meta.username)}
+                >
+                  @{meta.username}
+                </button>
+                <span className="pg-dot">·</span>
+                <span className="pg-sandbox-pill">
+                  <ShieldCheck size={12} /> Isolated Sandbox
+                </span>
+              </div>
             </div>
           </div>
-        </div>
 
-        <div className="play-page-actions" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', maxWidth: '100%' }}>
-          <button type="button" className={`button button-small ${liked ? 'button-primary' : 'button-outline'}`} onClick={handleLike}>
-            <Heart size={14} fill={liked ? 'currentColor' : 'none'} /> <span>{likesCount}</span>
-          </button>
-          {meta.allow_remix && (
-            <button type="button" className="button button-primary button-small" disabled={remixing} onClick={handleRemix}>
-              <GitFork size={14} /> <span>{remixing ? 'Remixing…' : 'Remix in Studio'}</span>
+          <div className="pg-topbar-actions">
+            <button
+              type="button"
+              className={`lp-btn lp-btn-sm ${liked ? 'lp-btn-amber' : 'lp-btn-ghost'}`}
+              onClick={handleLike}
+              aria-label={liked ? 'Unlike project' : 'Like project'}
+            >
+              <Heart size={14} fill={liked ? 'currentColor' : 'none'} />
+              <span className="tabular-count">{likesCount}</span>
             </button>
-          )}
-          <button type="button" className="button button-outline button-small" onClick={() => {
-            navigator.clipboard?.writeText(window.location.href)
-            setCopiedLink(true)
-            notify('Share link copied!')
-            window.setTimeout(() => setCopiedLink(false), 1400)
-          }}>
-            {copiedLink ? <Check size={14} /> : <Copy size={14} />} <span>Share</span>
-          </button>
-          <button type="button" className="button button-outline button-small" onClick={() => setShowEmbed(true)}>
-            <Code2 size={14} /> <span>Embed</span>
-          </button>
-          <button type="button" className="button button-outline button-small" onClick={() => setTheater((t) => !t)} title="Toggle Theater Mode">
-            <Monitor size={14} />
-          </button>
-          <button type="button" className="button button-outline button-small" onClick={() => frameWrapRef.current?.requestFullscreen().catch(() => notify('Fullscreen unavailable'))} title="Fullscreen">
-            <Maximize2 size={14} />
-          </button>
-          <button type="button" className="button button-outline button-small" onClick={() => setShowReport(true)} title="Report Abuse or Phishing">
-            <Flag size={14} />
-          </button>
+            {meta.allow_remix && (
+              <button type="button" className="lp-btn lp-btn-amber lp-btn-sm" disabled={remixing} onClick={handleRemix}>
+                <GitFork size={14} />
+                <span>{remixing ? 'Remixing…' : 'Remix'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="lp-btn lp-btn-ghost lp-btn-sm"
+              onClick={() => {
+                navigator.clipboard?.writeText(window.location.href).catch(() => {})
+                setCopiedLink(true)
+                notify('Share link copied!')
+                window.setTimeout(() => setCopiedLink(false), 1400)
+              }}
+            >
+              {copiedLink ? <Check size={14} /> : <Copy size={14} />}
+              <span className="pg-hide-xs">Share</span>
+            </button>
+            <button type="button" className="lp-btn lp-btn-ghost lp-btn-sm" onClick={() => setShowEmbed(true)}>
+              <Code2 size={14} />
+              <span className="pg-hide-xs">Embed</span>
+            </button>
+            <button
+              type="button"
+              className="pf-icon-btn"
+              onClick={() => setFrameKey((k) => k + 1)}
+              title="Restart game"
+              aria-label="Restart game"
+            >
+              <RotateCw size={14} />
+            </button>
+            <button
+              type="button"
+              className={`pf-icon-btn pg-hide-mobile ${theater ? 'is-on' : ''}`}
+              onClick={() => setTheater((t) => !t)}
+              title="Toggle Theater Mode"
+              aria-label="Toggle Theater Mode"
+            >
+              <Monitor size={14} />
+            </button>
+            <button
+              type="button"
+              className="pf-icon-btn"
+              onClick={() => frameWrapRef.current?.requestFullscreen().catch(() => notify('Fullscreen unavailable'))}
+              title="Fullscreen"
+              aria-label="Fullscreen"
+            >
+              <Maximize2 size={14} />
+            </button>
+            <button
+              type="button"
+              className="pf-icon-btn"
+              onClick={() => setShowReport(true)}
+              title="Report Abuse or Phishing"
+              aria-label="Report project"
+            >
+              <Flag size={14} />
+            </button>
+          </div>
         </div>
       </header>
 
-      <main style={{ maxWidth: theater ? '100%' : 1220, margin: '0 auto', padding: theater ? '16px 20px' : '24px 20px 64px' }}>
-        <div
-          ref={frameWrapRef}
-          style={{
-            position: 'relative',
-            width: '100%',
-            aspectRatio: theater ? '21 / 10' : '16 / 9',
-            maxHeight: theater ? '82vh' : '74vh',
-            background: '#05060a',
-            borderRadius: 16,
-            overflow: 'hidden',
-            border: '1px solid rgba(148,163,184,0.18)',
-            boxShadow: '0 24px 70px rgba(0,0,0,0.55)',
-          }}
-        >
-          <iframe
-            ref={iframeRef}
-            title={`${meta.title} sandbox`}
-            src={iframeSrc}
-            sandbox="allow-scripts allow-same-origin allow-pointer-lock allow-forms"
-            allow="fullscreen; gamepad"
-            style={{ width: '100%', height: '100%', border: 0, display: 'block', background: '#05060a' }}
-          />
-        </div>
-
-        <div className="play-page-grid">
-          <section style={{ background: '#0f121b', border: '1px solid rgba(148,163,184,0.14)', borderRadius: 16, padding: 20 }}>
-            <div style={{ display: 'flex', gap: 10, borderBottom: '1px solid rgba(148,163,184,0.14)', paddingBottom: 12, marginBottom: 16 }}>
-              <button
-                type="button"
-                className={`button button-small ${activeTab === 'comments' ? 'button-primary' : 'button-outline'}`}
-                onClick={() => setActiveTab('comments')}
-              >
-                <MessageSquare size={14} /> <span>Comments ({comments.length})</span>
+      <main className={`pg-main ${theater ? 'is-theater' : ''}`}>
+        {/* Cinematic Game Stage */}
+        <section className="pg-stage-wrap" aria-label="Playable Game Sandbox">
+          <div ref={frameWrapRef} className={`pg-stage-frame ${theater ? 'is-theater' : ''}`}>
+            <iframe
+              key={frameKey}
+              ref={iframeRef}
+              title={`${meta.title} sandbox`}
+              src={iframeSrc}
+              sandbox="allow-scripts allow-same-origin allow-pointer-lock allow-forms"
+              allow="fullscreen; gamepad"
+              className="pg-iframe"
+            />
+          </div>
+          <div className="pg-stage-bar">
+            <span className="pg-stage-origin">
+              <span className="lp-live-dot" />
+              Running on isolated <code>{resolvedPlayOrigin.replace(/^https?:\/\//, '')}</code>
+            </span>
+            <div className="pg-stage-bar-right">
+              <button type="button" className="pg-stage-mini-btn" onClick={() => setFrameKey((k) => k + 1)}>
+                <RotateCw size={12} /> Restart
               </button>
               <button
                 type="button"
-                className={`button button-small ${activeTab === 'leaderboard' ? 'button-primary' : 'button-outline'}`}
+                className="pg-stage-mini-btn"
+                onClick={() => frameWrapRef.current?.requestFullscreen().catch(() => notify('Fullscreen unavailable'))}
+              >
+                <Maximize2 size={12} /> Fullscreen
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {/* Below-Stage Community & Project Info Grid */}
+        <div className="pg-content-grid">
+          <section className="pg-panel" aria-label="Comments and Leaderboard">
+            <div className="pg-tabs-row" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'comments'}
+                className={`pf-tab ${activeTab === 'comments' ? 'active' : ''}`}
+                onClick={() => setActiveTab('comments')}
+              >
+                <MessageSquare size={14} />
+                <span>Comments</span>
+                <span className="pf-tab-count tabular-count">{comments.length}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'leaderboard'}
+                className={`pf-tab ${activeTab === 'leaderboard' ? 'active' : ''}`}
                 onClick={() => setActiveTab('leaderboard')}
               >
-                <Trophy size={14} /> <span>Leaderboard ({scores.length})</span>
+                <Trophy size={14} />
+                <span>Leaderboard</span>
+                <span className="pf-tab-count tabular-count">{scores.length}</span>
               </button>
             </div>
 
             {activeTab === 'comments' ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-                <form onSubmit={handleComment} style={{ display: 'flex', gap: 10 }}>
+              <div className="pg-comments-wrap">
+                <form onSubmit={handleComment} className="pg-comment-form">
                   <input
+                    id="play-comment-input"
+                    name="comment"
                     value={commentDraft}
                     onChange={(e) => setCommentDraft(e.target.value)}
                     placeholder={user ? 'Leave feedback for the creator…' : 'Sign in to leave a comment…'}
                     maxLength={600}
-                    style={{ flex: 1, background: '#080a10', border: '1px solid rgba(148,163,184,0.2)', borderRadius: 10, padding: '10px 14px', color: '#f8fafc', fontSize: 13.5 }}
+                    aria-label="Write a comment"
                   />
-                  <button type="submit" className="button button-primary button-small" disabled={postingComment || !commentDraft.trim()}>
+                  <button
+                    type="submit"
+                    className="lp-btn lp-btn-amber lp-btn-sm"
+                    disabled={postingComment || !commentDraft.trim()}
+                  >
                     {postingComment ? 'Posting…' : 'Post'}
                   </button>
                 </form>
 
                 {comments.length === 0 ? (
-                  <p style={{ color: '#64748b', fontSize: 13.5, margin: 0 }}>No comments yet. Be the first to share feedback!</p>
+                  <p className="pg-empty-note">No comments yet. Be the first player to share feedback!</p>
                 ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div className="pg-comment-list">
                     {comments.map((c) => (
-                      <div key={c.id} style={{ padding: 12, borderRadius: 12, background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(148,163,184,0.1)' }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                          <span style={{ fontSize: 13, fontWeight: 600, color: '#e2e8f0' }}>
-                            {c.display_name} <span style={{ color: '#94a3b8', fontWeight: 400 }}>@{c.username}</span>
+                      <div key={c.id} className="pg-comment-card">
+                        <div className="pg-comment-head">
+                          <span className="pg-comment-author">
+                            {c.display_name} <small>@{c.username}</small>
                           </span>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                            <span style={{ fontSize: 11, color: '#64748b' }}>{new Date(c.created_at * 1000).toLocaleDateString()}</span>
+                          <div className="pg-comment-meta">
+                            <span>{new Date(c.created_at * 1000).toLocaleDateString()}</span>
                             {user && (user.id === c.user_id || user.username === meta.username) && (
-                              <button type="button" onClick={() => handleDeleteComment(c.id)} style={{ background: 'none', border: 'none', color: '#f87171', cursor: 'pointer', padding: 2 }} title="Delete comment">
+                              <button
+                                type="button"
+                                className="pg-del-btn"
+                                onClick={() => handleDeleteComment(c.id)}
+                                title="Delete comment"
+                                aria-label="Delete comment"
+                              >
                                 <Trash2 size={13} />
                               </button>
                             )}
                           </div>
                         </div>
-                        <p style={{ margin: 0, fontSize: 13.5, color: '#cbd5e1', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{c.body}</p>
+                        <p className="pg-comment-body">{c.body}</p>
                       </div>
                     ))}
                   </div>
                 )}
               </div>
             ) : (
-              <div>
+              <div className="pg-scores-wrap">
                 {scores.length === 0 ? (
-                  <p style={{ color: '#64748b', fontSize: 13.5, margin: 0 }}>
-                    No scores recorded yet. Creators can send scores from any game using <code>window.YulyaSDK.submitScore(score)</code>.
+                  <p className="pg-empty-note">
+                    No scores recorded yet. Creators can post live high scores using{' '}
+                    <code>window.YulyaSDK.submitScore(score)</code>.
                   </p>
                 ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div className="pg-score-list">
                     {scores.map((s, idx) => (
-                      <div key={s.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 14px', borderRadius: 10, background: idx === 0 ? 'rgba(245,158,11,0.12)' : 'rgba(255,255,255,0.03)' }}>
-                        <span style={{ fontSize: 13.5 }}><b>#{idx + 1}</b> &nbsp; {s.player}</span>
-                        <span style={{ fontWeight: 700, color: '#38bdf8' }}>{s.score}</span>
+                      <div key={s.id} className={`pg-score-row ${idx < 3 ? `pg-rank-${idx + 1}` : ''}`}>
+                        <span className="pg-score-player">
+                          <span className="pg-rank-badge tabular-count">#{idx + 1}</span>
+                          <span>{s.player}</span>
+                        </span>
+                        <strong className="pg-score-val tabular-count">{s.score.toLocaleString()}</strong>
                       </div>
                     ))}
                   </div>
@@ -385,48 +467,134 @@ export default function PlayGamePage({
             )}
           </section>
 
-          <aside style={{ background: '#0f121b', border: '1px solid rgba(148,163,184,0.14)', borderRadius: 16, padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <h2 style={{ margin: 0, fontSize: 16 }}>About this Project</h2>
-            <p style={{ margin: 0, fontSize: 13.5, color: '#94a3b8', lineHeight: 1.6 }}>
-              {meta.description || 'Interactive web experience built live in Yulya Studio.'}
-            </p>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-              <div style={{ padding: 12, borderRadius: 12, background: 'rgba(255,255,255,0.03)' }}>
-                <div style={{ fontSize: 11, color: '#94a3b8' }}>PLAYS</div>
-                <div style={{ fontSize: 20, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6 }}><Play size={14} color="#38bdf8" /> {playsCount}</div>
+          <aside className="pg-sidebar" aria-label="About this game">
+            <div className="pg-panel pg-about-card">
+              <div className="pf-side-heading">About this Game</div>
+              <p className="pg-about-desc">
+                {meta.description || 'Interactive web experience built and published live in Yulya Studio.'}
+              </p>
+
+              <button
+                type="button"
+                className="pg-creator-card"
+                onClick={() => onOpenCreatorProfile(meta.username)}
+              >
+                <span className="ar-creator-avatar">{(meta.username || 'Y')[0].toUpperCase()}</span>
+                <div>
+                  <strong>@{meta.username}</strong>
+                  <small>View creator portfolio</small>
+                </div>
+                <ArrowUpRight size={14} className="pg-creator-arrow" />
+              </button>
+
+              <div className="pf-stats-grid tabular-count">
+                <div className="pf-stat-tile">
+                  <strong>{playsCount.toLocaleString()}</strong>
+                  <span><Play size={10} fill="currentColor" /> Plays</span>
+                </div>
+                <div className="pf-stat-tile">
+                  <strong>{likesCount.toLocaleString()}</strong>
+                  <span><Heart size={10} /> Likes</span>
+                </div>
               </div>
-              <div style={{ padding: 12, borderRadius: 12, background: 'rgba(255,255,255,0.03)' }}>
-                <div style={{ fontSize: 11, color: '#94a3b8' }}>LIKES</div>
-                <div style={{ fontSize: 20, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6 }}><Heart size={14} color="#f43f5e" /> {likesCount}</div>
+
+              <div className="pg-about-actions">
+                {meta.allow_remix && (
+                  <button
+                    type="button"
+                    className="lp-btn lp-btn-amber lp-btn-sm pf-side-full-btn"
+                    disabled={remixing}
+                    onClick={handleRemix}
+                  >
+                    <GitFork size={14} /> {remixing ? 'Remixing…' : 'Remix in Yulya Studio'}
+                  </button>
+                )}
+                <a
+                  href={iframeSrc}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="lp-btn lp-btn-ghost lp-btn-sm pf-side-full-btn"
+                >
+                  <ExternalLink size={14} /> Open Sandbox Tab
+                </a>
               </div>
             </div>
-            <a
-              href={iframeSrc}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="button button-outline button-small"
-              style={{ justifyContent: 'center', textDecoration: 'none' }}
-            >
-              <ExternalLink size={14} /> Open Isolated Sandbox Tab
-            </a>
           </aside>
         </div>
       </main>
 
+      {/* Unified 3-Column Footer */}
+      <footer className="lp-footer">
+        <div className="lp-footer-inner">
+          <div className="lp-footer-grid">
+            <div className="lp-footer-brand">
+              <a className="lp-brand" href="/" onClick={(e) => { e.preventDefault(); setPage('home') }}>
+                <span className="lp-brand-mark">✳</span>
+                <span>yulya<span className="lp-brand-light">studio</span></span>
+              </a>
+              <p className="lp-footer-tagline">
+                Browser-native game IDE, multimodal Gemini copilot, and isolated online arcade.
+              </p>
+              <div className="lp-footer-pills">
+                <a href="mailto:support@yulya.me" className="lp-footer-pill">
+                  <Mail size={13} /> support@yulya.me
+                </a>
+                <a href="https://moheith.tech" target="_blank" rel="noreferrer" className="lp-footer-pill">
+                  Creator Portfolio · moheith.tech <ArrowUpRight size={12} />
+                </a>
+              </div>
+            </div>
+
+            <div className="lp-footer-col">
+              <h4>Platform</h4>
+              <a href="/" onClick={(e) => { e.preventDefault(); setPage('home') }}>Studio Home</a>
+              <a href="/arcade" onClick={(e) => { e.preventDefault(); setPage('arcade') }}>Community Arcade</a>
+              <a href="/templates" onClick={(e) => { e.preventDefault(); setPage('templates') }}>Starter Templates</a>
+            </div>
+
+            <div className="lp-footer-col">
+              <h4>Legal &amp; Support</h4>
+              <a href="/terms" onClick={(e) => { e.preventDefault(); setPage('terms') }}>Terms of Service</a>
+              <a href="/privacy" onClick={(e) => { e.preventDefault(); setPage('privacy') }}>Privacy Policy</a>
+              <a href="mailto:support@yulya.me">support@yulya.me</a>
+            </div>
+          </div>
+
+          <div className="lp-footer-bottom">
+            <span>&copy; {new Date().getFullYear()} Yulya Studio. All rights reserved.</span>
+            <span>
+              Crafted by{' '}
+              <a href="https://moheith.tech" target="_blank" rel="noreferrer" className="lp-portfolio-link">
+                moheith.tech
+              </a>
+            </span>
+          </div>
+        </div>
+      </footer>
+
       {showEmbed && (
         <div className="modal-backdrop" onClick={() => setShowEmbed(false)}>
-          <div className="modal-card" style={{ width: 'min(540px, 92vw)', background: '#10121a', borderRadius: 16, padding: 22 }} onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-              <h3 style={{ margin: 0, fontSize: 16 }}>Embed on Your Website</h3>
-              <button type="button" onClick={() => setShowEmbed(false)} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer' }}><X size={18} /></button>
-            </div>
-            <textarea readOnly rows={4} value={embedCode} style={{ width: '100%', background: '#070910', border: '1px solid rgba(148,163,184,0.2)', borderRadius: 10, padding: 12, color: '#38bdf8', fontFamily: 'monospace', fontSize: 12 }} />
+          <div className="modal-card pg-modal-card" onClick={(e) => e.stopPropagation()}>
+            <button type="button" className="modal-close" onClick={() => setShowEmbed(false)} aria-label="Close embed modal">
+              <X size={16} />
+            </button>
+            <div className="modal-icon"><Code2 size={18} /></div>
+            <h2>Embed on Your Website</h2>
+            <p>Drop this isolated sandbox iframe into any blog, portfolio, or itch page.</p>
+            <textarea
+              id="play-embed-code"
+              name="embed-code"
+              readOnly
+              rows={4}
+              value={embedCode}
+              className="pg-embed-textarea"
+              aria-label="Embed HTML code"
+            />
             <button
               type="button"
-              className="button button-primary"
-              style={{ marginTop: 12, width: '100%' }}
+              className="lp-btn lp-btn-amber lp-btn-full modal-submit"
               onClick={() => {
-                navigator.clipboard?.writeText(embedCode)
+                navigator.clipboard?.writeText(embedCode).catch(() => {})
                 setCopiedEmbed(true)
                 notify('Embed snippet copied!')
                 window.setTimeout(() => setCopiedEmbed(false), 1500)
@@ -440,30 +608,45 @@ export default function PlayGamePage({
 
       {showReport && (
         <div className="modal-backdrop" onClick={() => setShowReport(false)}>
-          <div className="modal-card" style={{ width: 'min(480px, 92vw)', background: '#10121a', borderRadius: 16, padding: 22 }} onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-              <h3 style={{ margin: 0, fontSize: 16 }}>Report Project</h3>
-              <button type="button" onClick={() => setShowReport(false)} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer' }}><X size={18} /></button>
-            </div>
-            <form onSubmit={handleReport} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <select value={reportReason} onChange={(e) => setReportReason(e.target.value)} style={{ background: '#070910', border: '1px solid rgba(148,163,184,0.2)', borderRadius: 10, padding: 10, color: '#f8fafc' }}>
-                <option value="phishing">Phishing or fake login screen</option>
-                <option value="malware">Malicious script or redirect</option>
-                <option value="copyright">Copyright / unauthorized clone</option>
-                <option value="harassment">Harassment or hate content</option>
-                <option value="inappropriate">NSFW / inappropriate content</option>
-                <option value="other">Other issue</option>
-              </select>
-              <textarea
-                rows={3}
-                value={reportDetails}
-                onChange={(e) => setReportDetails(e.target.value)}
-                placeholder="Briefly describe the issue (optional)…"
-                maxLength={500}
-                style={{ background: '#070910', border: '1px solid rgba(148,163,184,0.2)', borderRadius: 10, padding: 10, color: '#f8fafc' }}
-              />
-              <button type="submit" className="button button-primary" disabled={reporting}>
-                {reporting ? 'Submitting…' : 'Submit Safety Report'}
+          <div className="modal-card pg-modal-card" onClick={(e) => e.stopPropagation()}>
+            <button type="button" className="modal-close" onClick={() => setShowReport(false)} aria-label="Close report modal">
+              <X size={16} />
+            </button>
+            <div className="modal-icon danger-icon"><Flag size={18} /></div>
+            <h2>Report Project</h2>
+            <p>Help keep Yulya Arcade safe for every player and creator.</p>
+            <form onSubmit={handleReport} className="pg-report-form">
+              <label>
+                Reason
+                <select
+                  id="play-report-reason"
+                  name="report-reason"
+                  value={reportReason}
+                  onChange={(e) => setReportReason(e.target.value)}
+                  className="pf-sort-select pg-report-select"
+                >
+                  <option value="phishing">Phishing or fake login screen</option>
+                  <option value="malware">Malicious redirect or script</option>
+                  <option value="copyright">Copyright or trademark infringement</option>
+                  <option value="harassment">Harassment or abusive content</option>
+                  <option value="other">Other safety concern</option>
+                </select>
+              </label>
+              <label>
+                Details (optional)
+                <textarea
+                  id="play-report-details"
+                  name="report-details"
+                  rows={3}
+                  value={reportDetails}
+                  onChange={(e) => setReportDetails(e.target.value)}
+                  placeholder="Share any context that helps our review…"
+                  maxLength={500}
+                  className="pro-bio-textarea"
+                />
+              </label>
+              <button type="submit" className="lp-btn lp-btn-amber lp-btn-full" disabled={reporting}>
+                {reporting ? 'Submitting…' : 'Submit Report'}
               </button>
             </form>
           </div>
