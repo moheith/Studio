@@ -859,6 +859,12 @@ class FileBody(BaseModel):
     content: str = Field(max_length=MAX_SINGLE_FILE_BYTES)
 
 
+class RenameFileBody(BaseModel):
+    old_path: str = Field(min_length=1, max_length=240)
+    new_path: str = Field(min_length=1, max_length=240)
+    is_folder: bool = False
+
+
 class ChatBody(BaseModel):
     prompt: str = Field(min_length=1, max_length=12000)
     model: str | None = None
@@ -1758,6 +1764,126 @@ async def delete_project_file(project_id: str, file_path: str, user: dict[str, A
         raise HTTPException(400, "A project must keep its index.html entrypoint")
     await remove_project_file(project, rel)
     return {"deleted": rel}
+
+
+def _safe_folder_prefix(raw_folder: str) -> str:
+    cleaned = (raw_folder or "").replace("\\", "/").strip("/")
+    if not cleaned:
+        return ""
+    if len(cleaned) > 200 or "\0" in cleaned:
+        raise HTTPException(400, "Invalid folder path")
+    parts: list[str] = []
+    for seg in cleaned.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == ".." or seg.startswith(".") or len(seg) > 120:
+            raise HTTPException(400, "Invalid folder path segment")
+        if not re.fullmatch(r"[A-Za-z0-9._\- ()+\[\]]+", seg):
+            raise HTTPException(400, "Folder path contains unsupported characters")
+        parts.append(seg)
+    return "/".join(parts)
+
+
+@app.post("/api/projects/{project_id}/files/rename")
+async def rename_project_path(
+    project_id: str,
+    body: RenameFileBody,
+    user: dict[str, Any] = Depends(mutating_user),
+):
+    """Atomically rename or move a file (text or binary) or an entire folder without losing binary bytes."""
+    project = await owned_project(user, project_id)
+    pid = project["id"]
+    await rate_limit("write-file", f"{user['id']}:{pid}", 240)
+
+    if not body.is_folder:
+        old_rel = files_store._relative(body.old_path)
+        new_rel = files_store._relative(body.new_path)
+        if old_rel == "index.html":
+            raise HTTPException(400, "index.html is required at the project root and cannot be renamed or moved")
+        if old_rel == new_rel:
+            existing = await store.collection("files").find_one({"project_id": pid, "path": old_rel}, {"etag": 1})
+            return {"renamed": [{"old_path": old_rel, "new_path": new_rel, "etag": (existing or {}).get("etag", "")}]}
+        async with _project_file_lock(pid):
+            src_doc = await store.collection("files").find_one({"owner_id": project["owner_id"], "project_id": pid, "path": old_rel})
+            if not src_doc or not isinstance(src_doc.get("content"), (bytes, bytearray)):
+                raise HTTPException(404, "Source file not found")
+            dst_exists = await store.collection("files").find_one({"project_id": pid, "path": new_rel}, {"path": 1})
+            if dst_exists:
+                raise HTTPException(409, f"File '{new_rel}' already exists")
+            raw_bytes = bytes(src_doc["content"])
+            etag = src_doc.get("etag") or hashlib.sha256(raw_bytes).hexdigest()
+            now = _now()
+            await store.collection("files").update_one(
+                {"project_id": pid, "path": new_rel},
+                {
+                    "$set": {
+                        "owner_id": project["owner_id"],
+                        "project_id": pid,
+                        "path": new_rel,
+                        "content": raw_bytes,
+                        "size": len(raw_bytes),
+                        "etag": etag,
+                        "updated_at": now,
+                    }
+                },
+                upsert=True,
+            )
+            await store.collection("files").delete_one({"project_id": pid, "path": old_rel})
+            await store.collection("projects").update_one({"id": pid}, {"$set": {"updated_at": now}})
+            return {"renamed": [{"old_path": old_rel, "new_path": new_rel, "etag": etag}]}
+
+    # Folder rename / move
+    old_prefix = _safe_folder_prefix(body.old_path)
+    new_prefix = _safe_folder_prefix(body.new_path)
+    if not old_prefix:
+        raise HTTPException(400, "Source folder path cannot be empty")
+    if old_prefix == new_prefix:
+        return {"renamed": []}
+    if new_prefix == old_prefix or new_prefix.startswith(f"{old_prefix}/"):
+        raise HTTPException(400, "Cannot move a folder into itself or its own subfolder")
+
+    async with _project_file_lock(pid):
+        all_rows = await store.collection("files").find({"owner_id": project["owner_id"], "project_id": pid}).to_list(500)
+        to_move = [row for row in all_rows if row.get("path", "").startswith(f"{old_prefix}/")]
+        existing_paths = {row.get("path", "") for row in all_rows}
+        moving_old_paths = {row["path"] for row in to_move}
+        plan: list[tuple[dict[str, Any], str]] = []
+        for row in to_move:
+            old_p = row["path"]
+            if old_p == "index.html":
+                raise HTTPException(400, "Cannot move index.html")
+            rel_suffix = old_p[len(old_prefix) + 1 :]
+            target_p = files_store._relative(f"{new_prefix}/{rel_suffix}" if new_prefix else rel_suffix)
+            if target_p in existing_paths and target_p not in moving_old_paths:
+                raise HTTPException(409, f"Destination file '{target_p}' already exists")
+            plan.append((row, target_p))
+        now = _now()
+        moved_out: list[dict[str, str]] = []
+        for row, target_p in plan:
+            raw_bytes = bytes(row.get("content") or b"")
+            etag = row.get("etag") or hashlib.sha256(raw_bytes).hexdigest()
+            await store.collection("files").update_one(
+                {"project_id": pid, "path": target_p},
+                {
+                    "$set": {
+                        "owner_id": project["owner_id"],
+                        "project_id": pid,
+                        "path": target_p,
+                        "content": raw_bytes,
+                        "size": len(raw_bytes),
+                        "etag": etag,
+                        "updated_at": now,
+                    }
+                },
+                upsert=True,
+            )
+            moved_out.append({"old_path": row["path"], "new_path": target_p, "etag": etag})
+        for row, target_p in plan:
+            if row["path"] != target_p:
+                await store.collection("files").delete_one({"project_id": pid, "path": row["path"]})
+        if plan:
+            await store.collection("projects").update_one({"id": pid}, {"$set": {"updated_at": now}})
+        return {"renamed": moved_out}
 
 
 @app.patch("/api/projects/{project_id}/visibility")

@@ -7,8 +7,8 @@ import {
   X, Zap,
 } from 'lucide-react'
 import {
-  api, deleteFile, downloadProjectZip, getFile, saveFile,
-  saveProjectThumbnail, setCsrfToken, streamSse, trackGamePlay,
+  api, deleteFile, downloadProjectZip, getFile, renameProjectFileApi, saveFile,
+  saveProjectThumbnail, seedFileEtag, setCsrfToken, streamSse, trackGamePlay,
   updateProjectDetails, uploadAsset
 } from './api'
 import LoginPage from './pages/LoginPage'
@@ -57,13 +57,19 @@ function publicGameUrl(username: string, slug: string) {
   return `${origin}/${encodeURIComponent(username)}/${encodeURIComponent(slug)}`
 }
 
+const TEXT_FILE_EXT_RE = /\.(html|htm|css|js|mjs|cjs|ts|tsx|jsx|json|md|glsl|vert|frag|svg|txt|csv|tsv|atlas|fnt|obj|mtl)$/i
+const SUPPORTED_FILE_EXT_RE = /\.(html|htm|css|js|mjs|cjs|ts|tsx|jsx|json|md|glsl|vert|frag|svg|txt|csv|tsv|atlas|fnt|obj|mtl|png|jpe?g|webp|gif|ico|mp3|wav|ogg|m4a|mp4|webm|woff2?|ttf|otf|glb|gltf)$/i
+
 function inferMonacoLanguage(path: string): string {
   const low = path.toLowerCase()
   if (low.endsWith('.html') || low.endsWith('.htm')) return 'html'
+  if (low.endsWith('.svg') || low.endsWith('.xml')) return 'xml'
   if (low.endsWith('.css')) return 'css'
   if (low.endsWith('.json')) return 'json'
   if (low.endsWith('.ts') || low.endsWith('.tsx')) return 'typescript'
   if (low.endsWith('.md')) return 'markdown'
+  if (low.endsWith('.txt') || low.endsWith('.csv') || low.endsWith('.tsv') || low.endsWith('.atlas') || low.endsWith('.fnt') || low.endsWith('.obj') || low.endsWith('.mtl')) return 'plaintext'
+  if (low.endsWith('.glsl') || low.endsWith('.vert') || low.endsWith('.frag')) return 'c'
   return 'javascript'
 }
 
@@ -186,7 +192,46 @@ export default function App() {
   const [previewUrl, setPreviewUrl] = useState('')
   const [isAiGenerating, setIsAiGenerating] = useState(false)
   const aiAbortController = useRef<AbortController | null>(null)
-  const saveTimer = useRef<number | undefined>(undefined)
+  const saveTimersRef = useRef<Map<string, number>>(new Map())
+  const codeRef = useRef(code)
+  codeRef.current = code
+  const dirtyFilesRef = useRef(dirtyFiles)
+  dirtyFilesRef.current = dirtyFiles
+  const currentProjectIdRef = useRef(currentProjectId)
+  currentProjectIdRef.current = currentProjectId
+
+  const clearAllSaveTimers = () => {
+    for (const tid of saveTimersRef.current.values()) {
+      window.clearTimeout(tid)
+    }
+    saveTimersRef.current.clear()
+  }
+
+  const flushDirtyFiles = async (projectIdOverride?: string) => {
+    const pid = projectIdOverride || currentProjectIdRef.current
+    if (!pid) return
+    const pendingPaths = Array.from(dirtyFilesRef.current)
+    clearAllSaveTimers()
+    if (pendingPaths.length === 0) return
+    setSaveState('Saving…')
+    let hadError = false
+    for (const filePath of pendingPaths) {
+      const content = codeRef.current[filePath]
+      if (content === undefined) continue
+      try {
+        await saveFile(pid, filePath, content)
+        setDirtyFiles((prev) => {
+          const next = new Set(prev)
+          next.delete(filePath)
+          return next
+        })
+      } catch (err) {
+        hadError = true
+        notify(err instanceof Error ? err.message : `Could not save ${filePath}`)
+      }
+    }
+    setSaveState(hadError ? 'Save failed' : 'Saved')
+  }
 
   const stopAiGeneration = () => {
     if (aiAbortController.current) {
@@ -284,7 +329,11 @@ export default function App() {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
         event.preventDefault()
         if (!currentProjectId || !activeFile) { setToast('Open a project file before saving'); return }
-        window.clearTimeout(saveTimer.current)
+        const existingTimer = saveTimersRef.current.get(activeFile)
+        if (existingTimer) {
+          window.clearTimeout(existingTimer)
+          saveTimersRef.current.delete(activeFile)
+        }
         setSaveState('Saving…')
         saveFile(currentProjectId, activeFile, code[activeFile] ?? '').then(() => { setSaveState('Saved'); setDirtyFiles(prev => { const next = new Set(prev); next.delete(activeFile); return next }); setPreviewKey(value => value + 1); setToast('Project saved') }).catch(error => { setSaveState('Save failed'); setToast(error instanceof Error ? error.message : 'Could not save project') })
       }
@@ -296,7 +345,7 @@ export default function App() {
 
   useEffect(() => {
     if (!currentProjectId || !activeFile) return
-    if (code[activeFile] === undefined && /\.(html|htm|css|js|mjs|cjs|ts|tsx|jsx|json|md|glsl|vert|frag|txt|csv|tsv)$/i.test(activeFile)) {
+    if (code[activeFile] === undefined && TEXT_FILE_EXT_RE.test(activeFile)) {
       getFile(currentProjectId, activeFile).then(res => {
         setCode(prev => ({ ...prev, [activeFile]: res.content }))
       }).catch(() => {})
@@ -315,17 +364,22 @@ export default function App() {
   const notify = (message: string) => setToast(message)
   const handleEditor = (value?: string) => {
     const content = value ?? ''
-    setCode((previous) => ({ ...previous, [activeFile]: content }))
-    setDirtyFiles((prev) => new Set(prev).add(activeFile))
+    const fileToSave = activeFile
+    const projectToSave = currentProjectId
+    if (!fileToSave) return
+    setCode((previous) => ({ ...previous, [fileToSave]: content }))
+    setDirtyFiles((prev) => new Set(prev).add(fileToSave))
     setSaveState('Unsaved')
-    window.clearTimeout(saveTimer.current)
-    saveTimer.current = window.setTimeout(() => {
-      if (currentProjectId) {
-        saveFile(currentProjectId, activeFile, content).then(() => {
-          setSaveState('Saved')
+    const prevTid = saveTimersRef.current.get(fileToSave)
+    if (prevTid) window.clearTimeout(prevTid)
+    const tid = window.setTimeout(() => {
+      saveTimersRef.current.delete(fileToSave)
+      if (projectToSave && currentProjectIdRef.current === projectToSave) {
+        saveFile(projectToSave, fileToSave, content).then(() => {
           setDirtyFiles((prev) => {
             const next = new Set(prev)
-            next.delete(activeFile)
+            next.delete(fileToSave)
+            if (next.size === 0) setSaveState('Saved')
             return next
           })
           setPreviewKey((v) => v + 1)
@@ -333,10 +387,11 @@ export default function App() {
           setSaveState('Save failed')
           notify(error.message)
         })
-      } else {
+      } else if (!projectToSave) {
         setSaveState('Local preview')
       }
     }, 600)
+    saveTimersRef.current.set(fileToSave, tid)
   }
   const createProjectWithTemplate = async (title: string, vis: 'private' | 'public', tplId = 'blank') => {
     if (!user) { setPage('login'); setModal(null); return }
@@ -382,6 +437,10 @@ export default function App() {
     if (!currentProjectId) {
       setChatMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, text: 'Studio AI: Open a project to start an AI coding session.' } : m))
       return
+    }
+    // Flush any pending unsaved edits before starting AI turn so debounced saves never race with AI tools
+    if (dirtyFilesRef.current.size > 0) {
+      await flushDirtyFiles(currentProjectId)
     }
     const controller = new AbortController()
     aiAbortController.current = controller
@@ -533,11 +592,13 @@ export default function App() {
         const current = await api<{ files: Array<{ path: string }> }>(`/api/projects/${currentProjectId}/files`)
         const nextCode: Record<string, string> = {}
         for (const file of current.files) {
-          if (/\.(html|htm|css|js|mjs|cjs|ts|tsx|jsx|json|md|glsl|vert|frag|txt|csv|tsv)$/i.test(file.path)) {
+          if (TEXT_FILE_EXT_RE.test(file.path)) {
             nextCode[file.path] = (await getFile(currentProjectId, file.path)).content
           }
         }
         setCode(nextCode)
+        setDirtyFiles(new Set())
+        setSaveState('Saved')
         setTree(current.files.map(file => ({
           name: file.path,
           kind: 'file',
@@ -724,7 +785,7 @@ export default function App() {
   const addFile = (explicitName?: string) => {
     const raw = typeof explicitName === 'string' ? explicitName : newFileName
     const name = raw.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim()
-    if (!name || name.includes('..') || !/\.(html|htm|css|js|mjs|cjs|ts|tsx|jsx|json|md|glsl|vert|frag|txt|csv|tsv|svg|png|jpe?g|webp|gif|mp3|wav|ogg|mp4|webm|woff2?)$/i.test(name)) { notify('Use a supported browser file name'); return }
+    if (!name || name.includes('..') || !SUPPORTED_FILE_EXT_RE.test(name)) { notify('Use a supported browser file name'); return }
     setTree((items) => items.some((file) => file.name === name) ? items : [...items, { name, kind: 'file', language: inferMonacoLanguage(name) }])
     setCode((files) => ({ ...files, [name]: files[name] ?? '' }))
     setActiveFile(name)
@@ -733,40 +794,63 @@ export default function App() {
     setModal(null)
     if (currentProjectId) saveFile(currentProjectId, name, '').catch((error) => notify(error.message))
   }
-  const renameProjectFile = async (oldPath: string, newPath: string) => {
+  const renameProjectFile = async (oldPath: string, newPath: string, isFolder = false) => {
     if (!currentProjectId || oldPath === newPath) return
-    if (oldPath === 'index.html') {
+    if (!isFolder && oldPath === 'index.html') {
       notify('index.html is required and cannot be renamed')
       return
     }
     const clean = newPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim()
-    if (!clean || clean.includes('..') || !/\.(html|htm|css|js|mjs|cjs|ts|tsx|jsx|json|md|glsl|vert|frag|txt|csv|tsv|svg|png|jpe?g|webp|gif|mp3|wav|ogg|mp4|webm|woff2?)$/i.test(clean)) {
-      notify('Please enter a valid file name with supported extension')
+    if (!clean || clean.includes('..')) {
+      notify('Please enter a valid path')
       return
     }
-    if (code[clean] !== undefined) {
-      notify(`File "${clean}" already exists`)
-      return
+    if (!isFolder) {
+      if (!SUPPORTED_FILE_EXT_RE.test(clean)) {
+        notify('Please enter a valid file name with supported extension')
+        return
+      }
+      if (tree.some((f) => f.name === clean)) {
+        notify(`File "${clean}" already exists`)
+        return
+      }
     }
     try {
-      const content = code[oldPath] ?? ''
-      await saveFile(currentProjectId, clean, content)
-      await deleteFile(currentProjectId, oldPath)
+      // Flush any unsaved text edits before server-side atomic rename so latest content is preserved
+      if (dirtyFilesRef.current.size > 0) {
+        await flushDirtyFiles(currentProjectId)
+      }
+      const res = await renameProjectFileApi(currentProjectId, oldPath, clean, isFolder)
+      const movedMap = new Map<string, string>()
+      for (const item of res.renamed || []) {
+        movedMap.set(item.old_path, item.new_path)
+      }
+      if (movedMap.size === 0 && !isFolder) {
+        movedMap.set(oldPath, clean)
+      }
       setCode((files) => {
         const copy = { ...files }
-        copy[clean] = copy[oldPath] ?? ''
-        delete copy[oldPath]
+        for (const [src, dst] of movedMap.entries()) {
+          if (copy[src] !== undefined) {
+            copy[dst] = copy[src]
+            delete copy[src]
+          }
+        }
         return copy
       })
-      setTree((items) => items.map(f => f.name === oldPath ? {
-        ...f,
-        name: clean,
-        language: clean.endsWith('.css') ? 'css' : clean.endsWith('.html') ? 'html' : clean.endsWith('.json') ? 'json' : 'javascript'
-      } : f))
-      setOpenFiles((tabs) => tabs.map(t => t === oldPath ? clean : t))
-      if (activeFile === oldPath) setActiveFile(clean)
+      setTree((items) => items.map(f => {
+        const mapped = movedMap.get(f.name)
+        if (!mapped) return f
+        return {
+          ...f,
+          name: mapped,
+          language: inferMonacoLanguage(mapped),
+        }
+      }))
+      setOpenFiles((tabs) => tabs.map(t => movedMap.get(t) ?? t))
+      setActiveFile((curr) => movedMap.get(curr) ?? curr)
       setPreviewKey((v) => v + 1)
-      notify(`Renamed to ${clean}`)
+      notify(isFolder ? `Moved folder to ${clean}` : `Renamed to ${clean}`)
     } catch (error) {
       notify(error instanceof Error ? error.message : 'Could not rename file')
       throw error
@@ -808,8 +892,16 @@ export default function App() {
 
   const loadProject = async (id: string, meta: Game) => {
     try {
+      // Cancel any pending debounced saves from a previously open project and reset dirty indicators
+      if (currentProjectIdRef.current && currentProjectIdRef.current !== id && dirtyFilesRef.current.size > 0) {
+        await flushDirtyFiles(currentProjectIdRef.current)
+      }
+      clearAllSaveTimers()
+      setDirtyFiles(new Set())
+      setSaveState('Saved')
+
       // 1. Concurrently fetch AI chat history in the background so it never stalls editor booting
-      const historyPromise = api<{ conversations: Array<{ id: string; prompt: string; response: string; error?: string; status?: string; thought?: string; model?: string; created_at: number; telemetry?: any; grounding?: any; media?: any[] }> }>(`/api/projects/${id}/ai/history`).catch(() => ({ conversations: [] }))
+      const historyPromise = api<{ conversations: Array<{ id: string; prompt: string; response: string; error?: string; status?: string; thought?: string; model?: string; created_at: number; telemetry?: any; grounding?: any; media?: any[]; tools?: string[] }> }>(`/api/projects/${id}/ai/history`).catch(() => ({ conversations: [] }))
 
       let loaded: Record<string, string> = {}
       let treeList: FileEntry[] = []
@@ -827,6 +919,7 @@ export default function App() {
         if (bundle.play_origin) setPlayOrigin(bundle.play_origin)
         precomputedPreview = bundle.preview_url || ''
         for (const file of bundle.files) {
+          if (file.etag) seedFileEtag(id, file.path, file.etag)
           if (file.content !== null && file.content !== undefined) {
             loaded[file.path] = file.content
           }
@@ -842,9 +935,9 @@ export default function App() {
         treeList = result.files.map(file => ({
           name: file.path,
           kind: 'file',
-          language: file.path.endsWith('.css') ? 'css' : file.path.endsWith('.html') ? 'html' : file.path.endsWith('.json') ? 'json' : 'javascript'
+          language: inferMonacoLanguage(file.path)
         }))
-        const textFiles = result.files.filter(f => /\.(html|css|js|mjs|json|svg|txt)$/i.test(f.path))
+        const textFiles = result.files.filter(f => TEXT_FILE_EXT_RE.test(f.path))
         const fetched = await Promise.all(textFiles.map(f => getFile(id, f.path).then(res => ({ path: f.path, content: res.content })).catch(() => ({ path: f.path, content: '' }))))
         for (const f of fetched) {
           loaded[f.path] = f.content
@@ -1181,6 +1274,7 @@ export default function App() {
     onDownloadZip: () => { if (currentGame) void handleDownloadZip(currentGame) },
     onUpdateProjectDetails: handleUpdateProjectDetails,
     onRefreshPreviewToken: refreshPreviewToken,
+    onFlushDirtyFiles: () => flushDirtyFiles(),
   }} />{modal === 'new-file' && <Modal close={() => setModal(null)}><div className="eyebrow">PROJECT FILE</div><h2>Create a browser asset</h2><label>File path<input autoFocus value={newFileName} onChange={e => setNewFileName(e.target.value)} placeholder="assets/scene.js" /></label><button className="button button-primary modal-submit" onClick={() => addFile()}>Create file</button></Modal>}{modal === 'api-key' && <KeyModal value={apiKey} setValue={setApiKey} close={() => setModal(null)} save={saveKey} remove={removeKey} hasKey={hasKey}/>} {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}</>
 
   const filteredGames = selectedGenre === 'ALL' ? games : games.filter(g => g.genre.toUpperCase() === selectedGenre.toUpperCase())

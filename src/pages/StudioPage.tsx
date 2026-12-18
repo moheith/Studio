@@ -56,7 +56,7 @@ type StudioProps = {
   setNewFileName: (s: string) => void
   addFile: (explicitName?: string) => void
   deleteProjectFile: (path: string) => Promise<void> | void
-  renameProjectFile?: (oldPath: string, newPath: string) => Promise<void> | void
+  renameProjectFile?: (oldPath: string, newPath: string, isFolder?: boolean) => Promise<void> | void
   toggleVisibility: () => void
   setSelectedModel: (s: string) => void
   onRefreshModels?: () => Promise<void> | void
@@ -77,6 +77,7 @@ type StudioProps = {
   aiMode?: 'build' | 'plan'
   setAiMode?: (mode: 'build' | 'plan') => void
   onRefreshPreviewToken?: () => Promise<void> | void
+  onFlushDirtyFiles?: () => Promise<void> | void
 }
 
 type ActivityTab = 'explorer' | 'search' | 'assets'
@@ -1063,7 +1064,11 @@ export default function StudioPage(p: StudioProps) {
       p.notify('Open a project before taking a snapshot')
       return
     }
-    if (p.dirtyFiles && p.dirtyFiles.size > 0 && p.code[p.activeFile] !== undefined) {
+    if (p.onFlushDirtyFiles && p.dirtyFiles && p.dirtyFiles.size > 0) {
+      try {
+        await p.onFlushDirtyFiles()
+      } catch {}
+    } else if (p.dirtyFiles && p.dirtyFiles.size > 0 && p.code[p.activeFile] !== undefined) {
       try {
         await saveFile(p.currentProjectId, p.activeFile, p.code[p.activeFile])
         if (p.setDirtyFiles) {
@@ -1383,8 +1388,9 @@ export default function StudioPage(p: StudioProps) {
 
   const deleteFolder = async (folderPath: string) => {
     const filesInFolder = p.tree.filter(f => f.name === folderPath || f.name.startsWith(`${folderPath}/`))
-    const confirmMsg = filesInFolder.length > 0
-      ? `Delete folder "${folderPath}" and all ${filesInFolder.length} file(s) inside it?`
+    const visibleFilesInFolder = filesInFolder.filter(f => !f.name.endsWith('/.keep.json') && f.name !== '.keep.json')
+    const confirmMsg = visibleFilesInFolder.length > 0
+      ? `Delete folder "${folderPath}" and all ${visibleFilesInFolder.length} file(s) inside it?`
       : `Delete empty folder "${folderPath}"?`
     if (!window.confirm(confirmMsg)) return
 
@@ -1421,13 +1427,8 @@ export default function StudioPage(p: StudioProps) {
 
     setProcessingPath(oldFolderPath)
     try {
-      const filesInFolder = p.tree.filter(f => f.name.startsWith(`${oldFolderPath}/`))
       if (p.renameProjectFile) {
-        for (const file of filesInFolder) {
-          const suffix = file.name.slice(oldFolderPath.length)
-          const newFilePath = `${newFolderPath}${suffix}`
-          await p.renameProjectFile(file.name, newFilePath)
-        }
+        await p.renameProjectFile(oldFolderPath, newFolderPath, true)
       }
       setEmptyFolders(prev => {
         const next = new Set(prev)
@@ -1470,13 +1471,8 @@ export default function StudioPage(p: StudioProps) {
     }
     setProcessingPath(oldFolderPath)
     try {
-      const filesInFolder = p.tree.filter(f => f.name.startsWith(`${oldFolderPath}/`))
       if (p.renameProjectFile) {
-        for (const file of filesInFolder) {
-          const suffix = file.name.slice(oldFolderPath.length)
-          const newFilePath = `${newFolderPath}${suffix}`
-          await p.renameProjectFile(file.name, newFilePath)
-        }
+        await p.renameProjectFile(oldFolderPath, newFolderPath, true)
       }
       setEmptyFolders(prev => {
         const next = new Set(prev)
@@ -1546,18 +1542,30 @@ export default function StudioPage(p: StudioProps) {
     }
   }
 
-  const downloadFile = (filePath: string) => {
-    const content = p.code[filePath] ?? ''
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = filePath.split('/').pop() || 'file'
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
-    URL.revokeObjectURL(url)
-    p.notify(`Downloaded ${filePath}`)
+  const downloadFile = async (filePath: string) => {
+    try {
+      let blob: Blob
+      if (p.code[filePath] !== undefined) {
+        blob = new Blob([p.code[filePath]], { type: 'text/plain;charset=utf-8' })
+      } else if (p.currentProjectId) {
+        const resp = await fetch(getFileRawUrl(p.currentProjectId, filePath), { credentials: 'include' })
+        if (!resp.ok) throw new Error(`Could not download ${filePath}`)
+        blob = await resp.blob()
+      } else {
+        blob = new Blob([''], { type: 'application/octet-stream' })
+      }
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = filePath.split('/').pop() || 'file'
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      URL.revokeObjectURL(url)
+      p.notify(`Downloaded ${filePath}`)
+    } catch (err: any) {
+      p.notify(err?.message || `Could not download ${filePath}`)
+    }
   }
 
   const handleRefresh = async () => {
@@ -2001,9 +2009,13 @@ export default function StudioPage(p: StudioProps) {
     return results
   }, [searchQuery, p.code])
 
-  // Media assets filter
+  // Media assets filter (matches all backend BINARY_ASSET_EXTENSIONS)
   const assetFiles = useMemo(() => {
-    return p.tree.filter(f => /\.(png|jpe?g|webp|gif|mp3|wav|ogg|mp4|webm|woff2?)$/i.test(f.name))
+    return p.tree.filter(f => /\.(png|jpe?g|webp|gif|svg|ico|mp3|wav|ogg|m4a|mp4|webm|woff2?|ttf|otf|glb|gltf)$/i.test(f.name))
+  }, [p.tree])
+
+  const visibleFileCount = useMemo(() => {
+    return p.tree.filter(f => !f.name.endsWith('/.keep.json') && f.name !== '.keep.json').length
   }, [p.tree])
 
   // Open a file into editor tabs
@@ -2323,7 +2335,7 @@ export default function StudioPage(p: StudioProps) {
                     <input
                       id="vsc-asset-file-input"
                       type="file"
-                      accept=".png,.jpg,.jpeg,.webp,.gif,.mp3,.wav,.ogg,.mp4,.webm,.woff,.woff2"
+                      accept=".png,.jpg,.jpeg,.webp,.gif,.svg,.ico,.mp3,.wav,.ogg,.m4a,.mp4,.webm,.woff,.woff2,.ttf,.otf,.glb,.gltf"
                       hidden
                       onChange={e => {
                         const file = e.target.files?.[0]
@@ -2418,7 +2430,7 @@ export default function StudioPage(p: StudioProps) {
                     </span>
                   ) : (
                     <span className="vsc-file-count-badge">
-                      {p.tree.length} files
+                      {visibleFileCount} {visibleFileCount === 1 ? 'file' : 'files'}
                     </span>
                   )}
                 </div>
@@ -2541,7 +2553,7 @@ export default function StudioPage(p: StudioProps) {
                   <input
                     id="vsc-asset-file-input-2"
                     type="file"
-                    accept=".png,.jpg,.jpeg,.webp,.gif,.mp3,.wav,.ogg,.mp4,.webm,.woff,.woff2"
+                    accept=".png,.jpg,.jpeg,.webp,.gif,.svg,.ico,.mp3,.wav,.ogg,.m4a,.mp4,.webm,.woff,.woff2,.ttf,.otf,.glb,.gltf"
                     hidden
                     onChange={e => {
                       const file = e.target.files?.[0]
@@ -3011,7 +3023,9 @@ export default function StudioPage(p: StudioProps) {
                     className="device-btn"
                     title="Reload Preview"
                     onClick={async () => {
-                      if (p.currentProjectId && p.dirtyFiles && p.dirtyFiles.size > 0 && p.code[p.activeFile] !== undefined) {
+                      if (p.onFlushDirtyFiles && p.dirtyFiles && p.dirtyFiles.size > 0) {
+                        try { await p.onFlushDirtyFiles() } catch {}
+                      } else if (p.currentProjectId && p.dirtyFiles && p.dirtyFiles.size > 0 && p.code[p.activeFile] !== undefined) {
                         try {
                           await saveFile(p.currentProjectId, p.activeFile, p.code[p.activeFile])
                           if (p.setDirtyFiles) {
@@ -4654,10 +4668,10 @@ export default function StudioPage(p: StudioProps) {
 
 function FileIcon({ name }: { name: string }) {
   const ext = name.split('.').pop()?.toLowerCase()
-  if (ext === 'html') return <FileCode2 size={14} className="icon-html" />
+  if (ext === 'html' || ext === 'htm') return <FileCode2 size={14} className="icon-html" />
   if (ext === 'css') return <Braces size={14} className="icon-css" />
-  if (['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext ?? '')) return <FileImage size={14} className="icon-image" />
-  if (['mp3', 'wav', 'ogg'].includes(ext ?? '')) return <Sparkles size={14} className="icon-audio" />
+  if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'ico'].includes(ext ?? '')) return <FileImage size={14} className="icon-image" />
+  if (['mp3', 'wav', 'ogg', 'm4a', 'mp4', 'webm'].includes(ext ?? '')) return <Volume2 size={14} className="icon-audio" />
   if (ext === 'json') return <Braces size={14} className="icon-json" />
   return <Code2 size={14} className="icon-js" />
 }

@@ -594,3 +594,48 @@ async def test_dynamic_seo_og_cards_json_ld_and_xss_escaping(clients):
     assert rb.status_code == 200
     assert "Allow: /og/" in rb.text
     assert "User-agent: Claude-SearchBot" in rb.text
+
+
+@pytest.mark.asyncio
+async def test_atomic_binary_rename_folder_move_and_protections(clients):
+    app_client, _, _ = clients
+    auth = await _signup_user(app_client, "rename_dev@test.dev", username="rename_dev", connect_key=False)
+    proj = (await app_client.post("/api/projects", headers=auth["headers"], json={"title": "Asset Vault", "visibility": "private"})).json()["project"]
+    pid = proj["id"]
+
+    # 1. Upload a real binary PNG asset and rename it via /files/rename — exact bytes MUST survive!
+    raw_png = b"\x89PNG\r\n\x1a\n" + bytes(range(64))
+    up = await app_client.put(
+        f"/api/projects/{pid}/assets/assets/hero.png",
+        headers={**auth["headers"], "Content-Type": "image/png"},
+        content=raw_png,
+    )
+    assert up.status_code == 200
+
+    rn = await app_client.post(
+        f"/api/projects/{pid}/files/rename",
+        headers=auth["headers"],
+        json={"old_path": "assets/hero.png", "new_path": "assets/sprites/hero-v2.png", "is_folder": False},
+    )
+    assert rn.status_code == 200
+    assert rn.json()["renamed"][0]["new_path"] == "assets/sprites/hero-v2.png"
+    assert (await app_client.get(f"/api/projects/{pid}/files/assets/hero.png")).status_code == 404
+    moved_png = await app_client.get(f"/api/projects/{pid}/files/assets/sprites/hero-v2.png")
+    assert moved_png.status_code == 200 and moved_png.content == raw_png
+
+    # 2. Atomic folder move preserves BOTH text and binary files inside nested folders
+    await app_client.put(f"/api/projects/{pid}/files/assets/meta.json", headers=auth["headers"], json={"content": '{"ok":true}'})
+    f_rn = await app_client.post(
+        f"/api/projects/{pid}/files/rename",
+        headers=auth["headers"],
+        json={"old_path": "assets", "new_path": "media", "is_folder": True},
+    )
+    assert f_rn.status_code == 200 and len(f_rn.json()["renamed"]) == 2
+    assert (await app_client.get(f"/api/projects/{pid}/files/media/sprites/hero-v2.png")).content == raw_png
+    assert (await app_client.get(f"/api/projects/{pid}/files/media/meta.json")).text == '{"ok":true}'
+    assert (await app_client.get(f"/api/projects/{pid}/files/assets/meta.json")).status_code == 404
+
+    # 3. Safety guards: cannot rename index.html, cannot overwrite existing file, cannot move folder into subfolder
+    assert (await app_client.post(f"/api/projects/{pid}/files/rename", headers=auth["headers"], json={"old_path": "index.html", "new_path": "main.html"})).status_code == 400
+    assert (await app_client.post(f"/api/projects/{pid}/files/rename", headers=auth["headers"], json={"old_path": "media/meta.json", "new_path": "index.html"})).status_code == 409
+    assert (await app_client.post(f"/api/projects/{pid}/files/rename", headers=auth["headers"], json={"old_path": "media", "new_path": "media/sub", "is_folder": True})).status_code == 400

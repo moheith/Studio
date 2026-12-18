@@ -29,6 +29,19 @@ export async function api<T = any>(path: string, options: RequestInit = {}): Pro
 
 const fileEtags = new Map<string, string>()
 
+export function seedFileEtag(projectId: string, path: string, etag: string) {
+  if (projectId && path && etag) {
+    fileEtags.set(`${projectId}:${path}`, etag)
+  }
+}
+
+export function clearProjectEtags(projectId: string) {
+  const prefix = `${projectId}:`
+  for (const key of Array.from(fileEtags.keys())) {
+    if (key.startsWith(prefix)) fileEtags.delete(key)
+  }
+}
+
 export async function getFile(projectId: string, path: string) {
   const response = await fetch(`${API_ORIGIN}/api/projects/${encodeURIComponent(projectId)}/files/${path.split('/').map(encodeURIComponent).join('/')}`, { credentials: 'include', cache: 'no-store' })
   if (!response.ok) {
@@ -59,6 +72,21 @@ export async function saveFile(projectId: string, path: string, content: string)
 export async function deleteFile(projectId: string, path: string) {
   const result = await api<{ deleted: string }>(`/api/projects/${encodeURIComponent(projectId)}/files/${path.split('/').map(encodeURIComponent).join('/')}`, { method: 'DELETE' })
   fileEtags.delete(`${projectId}:${path}`)
+  return result
+}
+
+export async function renameProjectFileApi(projectId: string, oldPath: string, newPath: string, isFolder = false) {
+  const result = await api<{ renamed: Array<{ old_path: string; new_path: string; etag: string }> }>(
+    `/api/projects/${encodeURIComponent(projectId)}/files/rename`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ old_path: oldPath, new_path: newPath, is_folder: isFolder }),
+    },
+  )
+  for (const item of result.renamed || []) {
+    fileEtags.delete(`${projectId}:${item.old_path}`)
+    if (item.etag) fileEtags.set(`${projectId}:${item.new_path}`, item.etag)
+  }
   return result
 }
 
