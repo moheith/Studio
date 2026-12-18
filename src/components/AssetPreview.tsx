@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Check, Copy, FileAudio, FileImage, FileVideo, ZoomIn, ZoomOut } from 'lucide-react'
+import { Check, Code2, Copy, FileAudio, FileImage, FileVideo, ZoomIn, ZoomOut } from 'lucide-react'
 import { getFileRawUrl } from '../api'
 
 const IMAGE_EXTS = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.ico']
@@ -14,17 +14,21 @@ export function isPreviewableBinaryAsset(path: string): boolean {
 type AssetPreviewProps = {
   projectId: string
   path: string
+  cacheKey?: number | string
+  onEditCode?: () => void
   onNotify: (msg: string) => void
 }
 
-export default function AssetPreview({ projectId, path, onNotify }: AssetPreviewProps) {
+export default function AssetPreview({ projectId, path, cacheKey, onEditCode, onNotify }: AssetPreviewProps) {
   const [zoom, setZoom] = useState(1)
   const [copied, setCopied] = useState(false)
   const lower = path.toLowerCase()
-  const rawUrl = getFileRawUrl(projectId, path)
+  const baseUrl = getFileRawUrl(projectId, path)
+  const rawUrl = cacheKey !== undefined ? `${baseUrl}?v=${encodeURIComponent(String(cacheKey))}` : baseUrl
   const isImage = IMAGE_EXTS.some((e) => lower.endsWith(e))
   const isAudio = AUDIO_EXTS.some((e) => lower.endsWith(e))
   const isVideo = VIDEO_EXTS.some((e) => lower.endsWith(e))
+  const isSvg = lower.endsWith('.svg')
 
   const copyPath = () => {
     navigator.clipboard?.writeText(path)
@@ -41,6 +45,11 @@ export default function AssetPreview({ projectId, path, onNotify }: AssetPreview
           <span>{path}</span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {isSvg && onEditCode && (
+            <button type="button" className="button button-outline button-small" onClick={onEditCode} title="Edit SVG XML in Monaco">
+              <Code2 size={13} /> <span>Edit SVG</span>
+            </button>
+          )}
           {isImage && (
             <>
               <button type="button" className="button button-outline button-small" onClick={() => setZoom((z) => Math.max(0.25, +(z - 0.25).toFixed(2)))} title="Zoom Out"><ZoomOut size={13} /></button>

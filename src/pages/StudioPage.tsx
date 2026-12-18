@@ -10,7 +10,7 @@ import {
   Rocket, ScreenShare, ScreenShareOff, Search, Settings2, SlidersHorizontal, Smartphone, Sparkles, Square, StretchHorizontal, Tablet, Terminal, Trash2, Upload, User as UserIcon, Volume2, X, XCircle, Zap,
   Gamepad2, LogOut
 } from 'lucide-react'
-import { getFileRawUrl, saveFile, submitAiToolResult } from '../api'
+import { api, getFileRawUrl, saveFile, submitAiToolResult } from '../api'
 import AssetPreview, { isPreviewableBinaryAsset } from '../components/AssetPreview'
 import CommandPalette from '../components/CommandPalette'
 import { bundleProjectToHtml, buildLocalPreviewFallbackHtml, projectNeedsTranspile } from '../lib/esbuildBundler'
@@ -447,6 +447,9 @@ export default function StudioPage(p: StudioProps) {
   const [screenShareActive, setScreenShareActive] = useState(false)
   const [sharedGameFrame, setSharedGameFrame] = useState<{ dataUrl: string; width: number; height: number; time: string } | null>(null)
   const [mobileTab, setMobileTab] = useState<'files' | 'code' | 'preview' | 'chat'>('code')
+  const [svgCodeMode, setSvgCodeMode] = useState(false)
+  const monacoRef = useRef<any>(null)
+  const pendingJumpLineRef = useRef<{ file: string; line: number } | null>(null)
   const chatImageInputRef = useRef<HTMLInputElement | null>(null)
   const pendingVisionCallsRef = useRef<Map<string, { forCover?: boolean }>>(new Map())
   const pendingStateCallsRef = useRef<Set<string>>(new Set())
@@ -689,17 +692,50 @@ export default function StudioPage(p: StudioProps) {
     try { win.postMessage(payload, dest) } catch {}
   }
 
-  // Global Ctrl+K / Ctrl+P Command Palette shortcut
+  // Global Ctrl+K / Ctrl+P Command Palette & Shift+Alt+F Format Document shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'p')) {
         e.preventDefault()
         setPaletteOpen((prev) => !prev)
+      } else if (e.shiftKey && e.altKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault()
+        void formatDocument()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [])
+
+  // Dispose cached Monaco models when switching projects so memory & undo stacks stay strictly scoped per project
+  useEffect(() => {
+    return () => {
+      try {
+        const models = monacoRef.current?.editor?.getModels?.()
+        if (Array.isArray(models)) {
+          models.forEach((m: any) => { try { m.dispose() } catch {} })
+        }
+      } catch {}
+    }
+  }, [p.currentProjectId])
+
+  // Jump to exact line in Monaco when navigating from Search in Files
+  useEffect(() => {
+    const target = pendingJumpLineRef.current
+    if (!target || target.file !== p.activeFile) return
+    const timer = window.setTimeout(() => {
+      const ed = editorRef.current
+      if (ed) {
+        try {
+          ed.revealLineInCenter(target.line)
+          ed.setPosition({ lineNumber: target.line, column: 1 })
+          ed.focus()
+        } catch {}
+        pendingJumpLineRef.current = null
+      }
+    }, 60)
+    return () => window.clearTimeout(timer)
+  }, [p.activeFile, p.code])
 
   // In-browser esbuild-wasm bundler for TypeScript / JSX / TSX projects (lazy-loaded only when needed)
   useEffect(() => {
@@ -821,6 +857,10 @@ export default function StudioPage(p: StudioProps) {
 
   const errorCount = useMemo(() => {
     return termHistory.filter(t => t.type === 'error').length
+  }, [termHistory])
+
+  const warnCount = useMemo(() => {
+    return termHistory.filter(t => t.type === 'system' && t.text.startsWith('[Game warn]')).length
   }, [termHistory])
 
   const filteredTermHistory = useMemo(() => {
@@ -1122,24 +1162,28 @@ export default function StudioPage(p: StudioProps) {
     const createThumbnail = (source: HTMLCanvasElement): string | null => {
       try {
         const off = document.createElement('canvas')
-        off.width = 480
-        off.height = 270
+        off.width = 960
+        off.height = 540
         const octx = off.getContext('2d')
         if (!octx) return null
         octx.fillStyle = '#101114'
-        octx.fillRect(0, 0, 480, 270)
-        const sw = source.width || 480
-        const sh = source.height || 270
-        const scale = Math.max(480 / sw, 270 / sh)
+        octx.fillRect(0, 0, 960, 540)
+        const sw = source.width || 960
+        const sh = source.height || 540
+        const scale = Math.max(960 / sw, 540 / sh)
         const dw = sw * scale
         const dh = sh * scale
-        octx.drawImage(source, (480 - dw) / 2, (270 - dh) / 2, dw, dh)
-        let dUrl = off.toDataURL('image/jpeg', 0.85)
-        try {
-          const wp = off.toDataURL('image/webp', 0.85)
-          if (wp && wp.startsWith('data:image/webp')) dUrl = wp
-        } catch {}
-        if (dUrl && dUrl.length > 500) return dUrl
+        octx.drawImage(source, (960 - dw) / 2, (540 - dh) / 2, dw, dh)
+        for (const q of [0.85, 0.74, 0.62]) {
+          let dUrl = off.toDataURL('image/jpeg', q)
+          try {
+            const wp = off.toDataURL('image/webp', q)
+            if (wp && wp.startsWith('data:image/webp') && wp.length < dUrl.length) dUrl = wp
+          } catch {}
+          if (dUrl && dUrl.length > 500 && dUrl.length <= 420_000) return dUrl
+        }
+        const fallbackUrl = off.toDataURL('image/jpeg', 0.54)
+        if (fallbackUrl && fallbackUrl.length > 500) return fallbackUrl
       } catch {}
       return null
     }
@@ -2131,10 +2175,75 @@ export default function StudioPage(p: StudioProps) {
     return p.tree.filter(f => !f.name.endsWith('/.keep.json') && f.name !== '.keep.json').length
   }, [p.tree])
 
-  // Open a file into editor tabs
-  const openFileTab = (fileName: string) => {
+  // Open a file into editor tabs (optionally jumping to a specific line in Monaco)
+  const openFileTab = (fileName: string, jumpLine?: number) => {
+    if (jumpLine && jumpLine > 0) {
+      pendingJumpLineRef.current = { file: fileName, line: jumpLine }
+      if (fileName === p.activeFile && editorRef.current) {
+        try {
+          editorRef.current.revealLineInCenter(jumpLine)
+          editorRef.current.setPosition({ lineNumber: jumpLine, column: 1 })
+          editorRef.current.focus()
+          pendingJumpLineRef.current = null
+        } catch {}
+      }
+    }
     p.setActiveFile(fileName)
     p.setOpenFiles(prev => (prev.includes(fileName) ? prev : [...prev, fileName]))
+  }
+
+  // Run fast local diagnostics and print summary into the integrated terminal
+  const runQuickDiagnostics = () => {
+    const issues: string[] = []
+    const allPaths = new Set(p.tree.map((f) => f.name))
+    if (!allPaths.has('index.html')) issues.push('[ERROR] Missing root index.html entrypoint.')
+    for (const [fPath, content] of Object.entries(p.code)) {
+      if (fPath.toLowerCase().endsWith('.json')) {
+        try { JSON.parse(content) } catch (err: any) { issues.push(`[ERROR] ${fPath}: Invalid JSON (${err?.message || 'parse error'})`) }
+      }
+      if (fPath.toLowerCase().endsWith('.html')) {
+        const opens = (content.match(/<script\b/gi) || []).length
+        const closes = (content.match(/<\/script>/gi) || []).length
+        if (opens !== closes) issues.push(`[ERROR] ${fPath}: Mismatched <script> tags (${opens} open vs ${closes} closed)`)
+      }
+    }
+    const time = new Date().toLocaleTimeString()
+    setTermHistory((prev) => [
+      ...prev,
+      {
+        id: `diag-${Date.now()}`,
+        type: issues.length > 0 ? 'error' : 'output',
+        text: issues.length > 0
+          ? `Project Diagnostics (${issues.length} issue${issues.length === 1 ? '' : 's'}):\n${issues.join('\n')}`
+          : `Project Diagnostics: Clean! Checked ${Object.keys(p.code).length} code file(s) with 0 errors.`,
+        time,
+      },
+    ])
+    p.setTerminalOpen(true)
+    p.notify(issues.length > 0 ? `Diagnostics found ${issues.length} issue(s)` : 'Project diagnostics passed with 0 errors')
+  }
+
+  // Inspect connected AI providers & specialist sub-agents in Terminal
+  const inspectProvidersAndAgents = async () => {
+    try {
+      const data = await api<{ providers: Array<{ id: string; display_name: string; status: string; connected: boolean }> }>('/api/ai/providers')
+      const summary = (data.providers || [])
+        .map((pr) => `  • ${pr.display_name} [${pr.id}]: ${pr.connected ? 'CONNECTED' : pr.status === 'planned' ? 'Extensible BYOK slot (ready)' : 'Not connected'}`)
+        .join('\n')
+      setTermHistory((prev) => [
+        ...prev,
+        {
+          id: `prov-${Date.now()}`,
+          type: 'output',
+          text: `AI Providers & Agent Orchestration Registry:\n${summary}\n  Specialists: architect · gameplay_engineer · shader_graphics · ui_ux_designer · qa_debugger`,
+          time: new Date().toLocaleTimeString(),
+        },
+      ])
+      p.setTerminalOpen(true)
+      p.notify('Listed connected AI providers & specialist agents in Terminal')
+    } catch (err: any) {
+      p.notify(err?.message || 'Could not inspect AI providers')
+    }
   }
 
   // Close an editor tab
@@ -2633,7 +2742,7 @@ export default function StudioPage(p: StudioProps) {
                     <div
                       key={i}
                       className="search-result-item"
-                      onClick={() => openFileTab(res.file)}
+                      onClick={() => openFileTab(res.file, res.line)}
                     >
                       <div className="result-file">
                         <FileIcon name={res.file} />
@@ -2854,23 +2963,40 @@ export default function StudioPage(p: StudioProps) {
                 </span>
               )}
               <span className="vsc-spacer" />
+              {p.activeFile.toLowerCase().endsWith('.svg') && (
+                <button
+                  type="button"
+                  className="vsc-tool-btn"
+                  style={{ fontSize: 11, padding: '1px 7px', marginRight: 6 }}
+                  onClick={() => setSvgCodeMode((v) => !v)}
+                  title={svgCodeMode ? 'Switch to Visual SVG Preview' : 'Edit SVG XML Code'}
+                >
+                  {svgCodeMode ? 'Visual Preview' : 'Edit SVG'}
+                </button>
+              )}
               <span className="lang-tag">{(p.language || 'text').toUpperCase()}</span>
             </div>
 
             {/* Monaco Editor or Visual Asset Previewer */}
             <div className="vsc-monaco-wrapper">
-              {p.activeFile && isPreviewableBinaryAsset(p.activeFile) && p.currentProjectId ? (
-                <AssetPreview projectId={p.currentProjectId} path={p.activeFile} onNotify={p.notify} />
+              {p.activeFile && isPreviewableBinaryAsset(p.activeFile) && !(p.activeFile.toLowerCase().endsWith('.svg') && svgCodeMode) && p.currentProjectId ? (
+                <AssetPreview
+                  projectId={p.currentProjectId}
+                  path={p.activeFile}
+                  cacheKey={p.previewKey}
+                  onEditCode={p.activeFile.toLowerCase().endsWith('.svg') ? () => setSvgCodeMode(true) : undefined}
+                  onNotify={p.notify}
+                />
               ) : p.activeFile ? (
                 <Editor
-                  key={p.activeFile}
-                  path={p.activeFile}
+                  path={`${p.currentProjectId || 'local'}/${p.activeFile}`}
                   height="100%"
                   language={p.language}
                   theme="vs-dark"
                   value={p.code[p.activeFile] ?? ''}
-                  onMount={editor => {
+                  onMount={(editor, monaco) => {
                     editorRef.current = editor
+                    monacoRef.current = monaco
                     const pos = editor.getPosition()
                     if (pos) setCursorPos({ line: pos.lineNumber, col: pos.column })
                     editor.onDidChangeCursorPosition((e: any) => {
@@ -3560,11 +3686,11 @@ export default function StudioPage(p: StudioProps) {
                 const isUser = msg.role === 'user'
                 const modelDisplay = msg.model
                   ? msg.model.replace('models/', '')
-                  : (p.selectedModel ? p.selectedModel.replace('models/', '') : 'gemini-2.5-flash')
-                const isAntigravity = !isUser && (
-                  Boolean(p.isAntigravityMode) ||
-                  modelDisplay.toLowerCase().includes('antigravity') ||
-                  (p.selectedModel?.toLowerCase().includes('antigravity') ?? false)
+                  : (p.selectedModel ? p.selectedModel.replace('models/', '') : 'Copilot')
+                const isAntigravity = !isUser && Boolean(
+                  msg.model
+                    ? msg.model.toLowerCase().includes('antigravity')
+                    : p.isAntigravityMode
                 )
                 const isThoughtOpen = expandedThoughts[msg.id] !== false
 
@@ -4259,13 +4385,13 @@ export default function StudioPage(p: StudioProps) {
           <button
             type="button"
             className={`vsc-footer-item ${errorCount > 0 ? 'vsc-footer-problems-has-errors' : ''}`}
-            title={`${errorCount} error(s). Click to view in Terminal.`}
-            onClick={() => p.setTerminalOpen(true)}
+            title={`${errorCount} error(s), ${warnCount} warning(s). Click to view in Terminal.`}
+            onClick={() => { setTermFilter(errorCount > 0 ? 'errors' : 'all'); p.setTerminalOpen(true) }}
           >
             <XCircle size={13} className={errorCount > 0 ? 'icon-err' : ''} />
             <span>{errorCount}</span>
             <AlertTriangle size={13} />
-            <span>0</span>
+            <span>{warnCount}</span>
           </button>
 
           <button
@@ -4334,18 +4460,31 @@ export default function StudioPage(p: StudioProps) {
           <button
             type="button"
             className={`vsc-footer-item vsc-footer-ai-item ${p.isAiGenerating ? 'pulse-ai' : ''} ${aiChatOpen ? 'active' : ''}`}
-            title={`AI Assistant (${p.isAntigravityMode ? 'Antigravity Agent' : 'Standard Copilot'}): ${p.selectedModel || 'gemini-3.8-flash'}. Click to toggle chat.`}
-            onClick={() => setAiChatOpen(!aiChatOpen)}
+            title={p.user?.has_api_key
+              ? `AI Assistant (${p.isAntigravityMode ? 'Antigravity Agent' : 'Standard Copilot'}): ${p.selectedModel || 'Auto'}. Click to toggle chat.`
+              : 'No Gemini API key connected — click to connect'}
+            onClick={() => (p.user?.has_api_key ? setAiChatOpen(!aiChatOpen) : p.setModal('api-key'))}
           >
             <Sparkles size={13} />
-            <span>{p.isAntigravityMode ? 'Antigravity' : 'Copilot'}: {(p.selectedModel || 'gemini-3.8-flash').replace(/^models\//, '').replace(/^antigravity-/, '')}</span>
+            <span>
+              {p.user?.has_api_key
+                ? `${p.isAntigravityMode ? 'Antigravity' : 'Copilot'}: ${(p.selectedModel || 'auto').replace(/^models\//, '').replace(/^antigravity-/, '')}`
+                : 'Connect AI Key'}
+            </span>
           </button>
 
           <button
             type="button"
             className="vsc-footer-item"
-            title="Notifications"
-            onClick={() => p.notify('Notifications: No pending alerts')}
+            title={errorCount > 0 ? `${errorCount} runtime error(s) in Terminal` : 'Project status & alerts'}
+            onClick={() => {
+              if (errorCount > 0 || warnCount > 0) {
+                setTermFilter('errors')
+                p.setTerminalOpen(true)
+              } else {
+                runQuickDiagnostics()
+              }
+            }}
           >
             <Bell size={13} />
           </button>
@@ -4772,6 +4911,8 @@ export default function StudioPage(p: StudioProps) {
         actions={[
           { id: 'cmd-screenshare', label: screenShareActive ? 'Stop Live Screen Share' : 'Share Screen Live with Gemini', hint: 'Vision', icon: 'preview', run: () => (screenShareActive ? stopScreenShare() : void startScreenShare()) },
           { id: 'cmd-picker', label: pickerActive ? 'Disable Element Picker' : 'Enable Click-to-Edit Element Picker', hint: 'Preview', icon: 'picker', run: () => { const n = !pickerActive; setPickerActive(n); postToPreview({ type: 'yulya:set-picker', active: n }) } },
+          { id: 'cmd-diagnostics', label: 'Run Static Project Diagnostics', hint: 'Audit', icon: 'terminal', run: () => runQuickDiagnostics() },
+          { id: 'cmd-providers', label: 'Inspect AI Providers & Specialist Agents', hint: 'Multi-Agent', icon: 'ai', run: () => void inspectProvidersAndAgents() },
           { id: 'cmd-format', label: 'Format Current Document', hint: 'Shift+Alt+F', icon: 'file', run: () => void formatDocument() },
           { id: 'cmd-preview', label: previewOpen ? 'Collapse Live Preview' : 'Expand Live Preview', hint: 'View', icon: 'preview', run: () => setPreviewOpen(!previewOpen) },
           { id: 'cmd-terminal', label: p.terminalOpen ? 'Hide Terminal Console' : 'Show Terminal Console', hint: 'View', icon: 'terminal', run: () => p.setTerminalOpen(!p.terminalOpen) },
