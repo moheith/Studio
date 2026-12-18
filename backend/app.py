@@ -5,6 +5,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import html as html_lib
 import json
 import logging
 import os
@@ -30,7 +31,7 @@ from cryptography.fernet import InvalidToken
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from pymongo import AsyncMongoClient, ReturnDocument
 from pymongo.errors import DuplicateKeyError
@@ -105,7 +106,7 @@ MAX_PROJECT_STORAGE_BYTES = 50 * 1024 * 1024
 MAX_SINGLE_FILE_BYTES = 5 * 1024 * 1024
 
 RESERVED_NAMES = {
-    "api", "auth", "studio", "profile", "settings", "assets", "static", "play",
+    "api", "auth", "studio", "profile", "settings", "assets", "static", "play", "og",
     "admin", "health", "setup-profile", "docs", "terms", "privacy", "legal",
     "arcade", "templates", "login", "register", "verify-email", "reset-password", "not-found",
 }
@@ -3554,24 +3555,297 @@ async def private_preview_file(user_id: str, project_id: str, token: str, reques
 
 
 FRONTEND_DIST = (Path(__file__).resolve().parent.parent / "dist").resolve()
+_SEO_BLOCK_RE = re.compile(r"<!-- YULYA_SEO_START -->.*?<!-- YULYA_SEO_END -->", re.DOTALL)
+_DATA_IMAGE_RE = re.compile(r"^data:(image/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=\s]+)$", re.IGNORECASE)
+_INDEX_HTML_CACHE: dict[str, Any] = {"mtime": 0.0, "text": ""}
 
 
-def frontend_file(path: str = "") -> FileResponse:
+def _public_base_url() -> str:
+    return (APP_ORIGIN if APP_ENV == "production" else "https://studio.yulya.me").rstrip("/")
+
+
+def _load_index_html() -> str | None:
+    index = FRONTEND_DIST / "index.html"
+    if not index.is_file():
+        return None
+    try:
+        mtime = index.stat().st_mtime
+        if _INDEX_HTML_CACHE["mtime"] != mtime or not _INDEX_HTML_CACHE["text"]:
+            _INDEX_HTML_CACHE["text"] = index.read_text(encoding="utf-8")
+            _INDEX_HTML_CACHE["mtime"] = mtime
+        return str(_INDEX_HTML_CACHE["text"])
+    except Exception:
+        return None
+
+
+def _decode_thumbnail_data_url(raw: Any) -> tuple[bytes, str] | None:
+    if not isinstance(raw, str) or not raw.startswith("data:image/"):
+        return None
+    match = _DATA_IMAGE_RE.match(raw.strip())
+    if not match:
+        return None
+    mime = match.group(1).lower()
+    if mime == "image/jpg":
+        mime = "image/jpeg"
+    try:
+        data = base64.b64decode(match.group(2), validate=True)
+    except Exception:
+        return None
+    if not data or len(data) > MAX_SINGLE_FILE_BYTES:
+        return None
+    return data, mime
+
+
+def _render_spa_html(
+    *,
+    title: str,
+    description: str,
+    canonical_url: str,
+    og_image: str,
+    og_image_alt: str,
+    og_type: str = "website",
+    robots: str = "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1",
+    json_ld: dict[str, Any] | None = None,
+) -> Response:
+    template = _load_index_html()
+    if not template:
+        raise HTTPException(404, "Frontend build not found")
+
+    t_esc = html_lib.escape(title.strip()[:160], quote=True)
+    d_esc = html_lib.escape(description.strip()[:300], quote=True)
+    c_esc = html_lib.escape(canonical_url.strip(), quote=True)
+    img_esc = html_lib.escape(og_image.strip(), quote=True)
+    alt_esc = html_lib.escape(og_image_alt.strip()[:140], quote=True)
+    type_esc = html_lib.escape(og_type.strip(), quote=True)
+    rob_esc = html_lib.escape(robots.strip(), quote=True)
+
+    ld_tag = ""
+    if json_ld:
+        safe_json = json.dumps(json_ld, ensure_ascii=False).replace("</", "<\\/")
+        ld_tag = f'\n    <script type="application/ld+json">{safe_json}</script>'
+
+    seo_block = f"""<!-- YULYA_SEO_START -->
+    <title>{t_esc}</title>
+    <meta name="title" content="{t_esc}" />
+    <meta name="description" content="{d_esc}" />
+    <meta name="robots" content="{rob_esc}" />
+    <link rel="canonical" href="{c_esc}" />
+    <meta property="og:type" content="{type_esc}" />
+    <meta property="og:url" content="{c_esc}" />
+    <meta property="og:title" content="{t_esc}" />
+    <meta property="og:description" content="{d_esc}" />
+    <meta property="og:site_name" content="Yulya Studio" />
+    <meta property="og:image" content="{img_esc}" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="{alt_esc}" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:url" content="{c_esc}" />
+    <meta name="twitter:title" content="{t_esc}" />
+    <meta name="twitter:description" content="{d_esc}" />
+    <meta name="twitter:image" content="{img_esc}" />
+    <meta name="twitter:image:alt" content="{alt_esc}" />{ld_tag}
+    <!-- YULYA_SEO_END -->"""
+
+    if _SEO_BLOCK_RE.search(template):
+        rendered = _SEO_BLOCK_RE.sub(lambda _m: seo_block, template, count=1)
+    else:
+        rendered = template.replace("</head>", f"{seo_block}\n  </head>", 1)
+    return HTMLResponse(content=rendered, headers={"Cache-Control": "no-cache"})
+
+
+def _static_route_seo(route_key: str) -> Response | None:
+    base = _public_base_url()
+    if route_key == "":
+        return _render_spa_html(
+            title="Yulya Studio — Next-Gen Game Maker, Browser IDE & Online Arcade",
+            description="Make real games in your browser. Yulya Studio is a browser-native game engine & Monaco IDE powered by Gemini AI. Code Canvas 2D, Three.js, Phaser, or React + TypeScript and ship live on isolated play.yulya.me.",
+            canonical_url=f"{base}/",
+            og_image=f"{base}/og-home.png",
+            og_image_alt="Yulya Studio — Browser Game Studio & Online Arcade",
+            json_ld={
+                "@context": "https://schema.org",
+                "@graph": [
+                    {
+                        "@type": "WebApplication",
+                        "@id": f"{base}/#app",
+                        "name": "Yulya Studio",
+                        "url": base,
+                        "image": f"{base}/og-home.png",
+                        "description": "Browser-native game engine, Monaco + esbuild-wasm IDE, multimodal Gemini AI copilot, isolated play.yulya.me hosting, and community online arcade.",
+                        "applicationCategory": "DeveloperApplication",
+                        "genre": "Game Maker",
+                        "operatingSystem": "All modern browsers",
+                        "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
+                    },
+                    {
+                        "@type": "WebSite",
+                        "@id": f"{base}/#website",
+                        "url": base,
+                        "name": "Yulya Studio",
+                        "publisher": {
+                            "@type": "Organization",
+                            "name": "Yulya Studio",
+                            "url": base,
+                            "email": "mailto:support@yulya.me",
+                            "founder": {"@type": "Person", "url": "https://moheith.tech"},
+                        },
+                    },
+                ],
+            },
+        )
+    if route_key == "arcade":
+        return _render_spa_html(
+            title="Community Arcade — Play Free Online Browser Games | Yulya Studio",
+            description="Play community-built 2D, Three.js 3D, Phaser, and shader games free in your browser on isolated play.yulya.me — with leaderboards, likes, and opt-in remixing.",
+            canonical_url=f"{base}/arcade",
+            og_image=f"{base}/og-arcade.png",
+            og_image_alt="Yulya Arcade — Community Browser Games",
+            json_ld={
+                "@context": "https://schema.org",
+                "@type": "CollectionPage",
+                "name": "Yulya Community Arcade",
+                "url": f"{base}/arcade",
+                "description": "Curated community browser games built and hosted on Yulya Studio.",
+            },
+        )
+    if route_key == "templates":
+        return _render_spa_html(
+            title="Starter Game Engine Templates — Canvas 2D, Three.js, Phaser & React | Yulya Studio",
+            description="Launch Canvas 2D arcade games, Three.js 3D worlds, Phaser 3 platformers, WebGL2 GLSL shaders, or React + TypeScript apps in one click inside your browser.",
+            canonical_url=f"{base}/templates",
+            og_image=f"{base}/og-templates.png",
+            og_image_alt="Yulya Studio Starter Game Templates",
+            json_ld={
+                "@context": "https://schema.org",
+                "@type": "CollectionPage",
+                "name": "Yulya Studio Starter Templates",
+                "url": f"{base}/templates",
+            },
+        )
+    if route_key == "docs":
+        return _render_spa_html(
+            title="Documentation & Creator Guides — Yulya Studio",
+            description="Complete guides for Yulya Studio: 5-minute quickstart, Monaco + esbuild-wasm IDE, Gemini BYOK multimodal AI, headless playtesting, YulyaSDK leaderboards, and sandbox security.",
+            canonical_url=f"{base}/docs",
+            og_image=f"{base}/og-docs.png",
+            og_image_alt="Yulya Studio Documentation & Guides",
+            json_ld={
+                "@context": "https://schema.org",
+                "@type": "TechArticle",
+                "headline": "Yulya Studio Documentation & Creator Guides",
+                "url": f"{base}/docs",
+            },
+        )
+    if route_key == "terms":
+        return _render_spa_html(
+            title="Terms of Service & Conditions — Yulya Studio",
+            description="Terms of Service, creator IP ownership, sandbox safety rules, and community guidelines for Yulya Studio.",
+            canonical_url=f"{base}/terms",
+            og_image=f"{base}/og-home.png",
+            og_image_alt="Yulya Studio Terms of Service",
+        )
+    if route_key == "privacy":
+        return _render_spa_html(
+            title="Privacy Policy & Data Transparency — Yulya Studio",
+            description="How Yulya Studio protects your privacy, encrypts BYOK Gemini API keys with AES-256-GCM, and supports full GDPR self-service deletion.",
+            canonical_url=f"{base}/privacy",
+            og_image=f"{base}/og-home.png",
+            og_image_alt="Yulya Studio Privacy Policy",
+        )
+    if route_key in {"login", "register", "verify-email", "setup-profile", "settings", "studio", "profile", "not-found"}:
+        titles = {
+            "login": "Sign In — Yulya Studio",
+            "register": "Create Account — Yulya Studio",
+            "verify-email": "Verify Email — Yulya Studio",
+            "setup-profile": "Claim Creator Handle — Yulya Studio",
+            "settings": "Account & Security — Yulya Studio",
+            "studio": "Studio IDE — Yulya Studio",
+            "profile": "Creator Profile — Yulya Studio",
+            "not-found": "Page Not Found — Yulya Studio",
+        }
+        return _render_spa_html(
+            title=titles[route_key],
+            description="Browser-native game creation IDE and isolated online arcade.",
+            canonical_url=f"{base}/{route_key}",
+            og_image=f"{base}/og-home.png",
+            og_image_alt="Yulya Studio",
+            robots="noindex, nofollow",
+        )
+    return None
+
+
+def _serve_fallback_og(filename: str) -> Response:
+    for candidate in (FRONTEND_DIST / filename, FRONTEND_DIST / "og-home.png"):
+        if candidate.is_file():
+            return FileResponse(candidate, media_type="image/png", headers={"Cache-Control": "public, max-age=3600"})
+    raise HTTPException(404, "OG image not found")
+
+
+def frontend_file(path: str = "") -> Response:
     """Serve only built studio SPA assets; user projects are never part of this tree."""
     if path == "api" or path.startswith("api/"):
         raise HTTPException(404, "API route not found")
-    target = (FRONTEND_DIST / path).resolve()
+    clean = path.strip("/")
+    if not clean:
+        static_resp = _static_route_seo("")
+        if static_resp is not None:
+            return static_resp
+    target = (FRONTEND_DIST / clean).resolve()
     try:
         target.relative_to(FRONTEND_DIST)
     except ValueError:
         raise HTTPException(404, "File not found")
-    if target.is_file():
-        return FileResponse(target, headers={"Cache-Control": "no-cache"} if target.name == "index.html" else None)
-    if not Path(path).suffix:
+    if clean and target.is_file():
+        cache = "no-cache" if target.name == "index.html" else "public, max-age=3600"
+        return FileResponse(target, headers={"Cache-Control": cache})
+    if not Path(clean).suffix:
+        static_resp = _static_route_seo(clean.lower())
+        if static_resp is not None:
+            return static_resp
         index = FRONTEND_DIST / "index.html"
         if index.is_file():
             return FileResponse(index, headers={"Cache-Control": "no-cache"})
     raise HTTPException(404, "File not found")
+
+
+@app.get("/og/game/{username}/{slug}.png", include_in_schema=False)
+async def og_game_image(username: str, slug: str):
+    uname = username.lstrip("@").strip().lower()
+    clean_slug = slug.strip().lower()
+    try:
+        project = await store.collection("projects").find_one(
+            {"username": uname, "slug": clean_slug, "visibility": "public"},
+            {"thumbnail": 1},
+        )
+        if project and project.get("thumbnail"):
+            decoded = _decode_thumbnail_data_url(project["thumbnail"])
+            if decoded:
+                data, mime = decoded
+                return Response(content=data, media_type=mime, headers={"Cache-Control": "public, max-age=1800"})
+    except Exception:
+        pass
+    return _serve_fallback_og("og-arcade.png")
+
+
+@app.get("/og/profile/{username}.png", include_in_schema=False)
+async def og_profile_image(username: str):
+    uname = username.lstrip("@").strip().lower()
+    try:
+        projects = (
+            await store.collection("projects")
+            .find({"username": uname, "visibility": "public"}, {"thumbnail": 1, "plays": 1})
+            .sort("plays", -1)
+            .to_list(10)
+        )
+        for p in projects:
+            decoded = _decode_thumbnail_data_url(p.get("thumbnail"))
+            if decoded:
+                data, mime = decoded
+                return Response(content=data, media_type=mime, headers={"Cache-Control": "public, max-age=1800"})
+    except Exception:
+        pass
+    return _serve_fallback_og("og-profile.png")
 
 
 @app.get("/", include_in_schema=False)
@@ -3583,7 +3857,15 @@ async def frontend_root():
 async def editor_route(username: str, slug: str):
     if username.lower() == "api":
         raise HTTPException(404, "API route not found")
-    return frontend_file()
+    base = _public_base_url()
+    return _render_spa_html(
+        title=f"{slug} — Studio IDE | Yulya Studio",
+        description="Browser-native game creation workspace in Yulya Studio.",
+        canonical_url=f"{base}/{username}/{slug}/edit",
+        og_image=f"{base}/og-home.png",
+        og_image_alt="Yulya Studio IDE",
+        robots="noindex, nofollow",
+    )
 
 
 @app.api_route("/robots.txt", methods=["GET", "HEAD"], include_in_schema=False)
@@ -3597,6 +3879,12 @@ Allow: /templates
 Allow: /docs
 Allow: /terms
 Allow: /privacy
+Allow: /og/
+Allow: /og-home.png
+Allow: /og-arcade.png
+Allow: /og-templates.png
+Allow: /og-docs.png
+Allow: /og-profile.png
 Allow: /llms.txt
 Allow: /llms-full.txt
 Disallow: /api/
@@ -3610,7 +3898,19 @@ Disallow: /reset-password
 Disallow: /login
 Disallow: /register
 
-# AI Agents & LLM Web Crawlers
+# Search & AI Crawlers
+User-agent: Googlebot
+Allow: /
+Disallow: /api/
+Disallow: /*/edit
+Disallow: /settings
+
+User-agent: Bingbot
+Allow: /
+Disallow: /api/
+Disallow: /*/edit
+Disallow: /settings
+
 User-agent: GPTBot
 Allow: /
 Disallow: /api/
@@ -3632,6 +3932,11 @@ Allow: /
 Disallow: /api/
 Disallow: /*/edit
 
+User-agent: Claude-SearchBot
+Allow: /
+Disallow: /api/
+Disallow: /*/edit
+
 User-agent: PerplexityBot
 Allow: /
 Disallow: /api/
@@ -3643,6 +3948,11 @@ Disallow: /api/
 Disallow: /*/edit
 
 User-agent: Applebot-Extended
+Allow: /
+Disallow: /api/
+Disallow: /*/edit
+
+User-agent: CCBot
 Allow: /
 Disallow: /api/
 Disallow: /*/edit
@@ -3737,10 +4047,60 @@ async def named_public_game(username: str, slug: str, request: Request):
     if username.lower() in RESERVED_NAMES:
         return frontend_file(f"{username}/{slug}")
     # On isolated PLAY_ORIGIN (play.yulya.me), serve the sandboxed game HTML directly.
-    # On main APP_ORIGIN (studio.yulya.me), serve the safe React Play Wrapper Page (SEC-01)!
+    # On main APP_ORIGIN (studio.yulya.me), serve the safe React Play Wrapper Page with dynamic OG + VideoGame JSON-LD (SEC-01)!
     if _is_play_host_request(request) or not IS_SEPARATE_PLAY_ORIGIN:
         return await public_game_file(username, slug, request, "index.html")
-    return frontend_file()
+    clean_user = username.lstrip("@").strip().lower()
+    clean_slug = slug.strip().lower()
+    base = _public_base_url()
+    try:
+        project = await store.collection("projects").find_one(
+            {"username": clean_user, "slug": clean_slug, "visibility": "public"},
+            {"title": 1, "description": 1, "genre": 1, "plays": 1, "likes_count": 1, "username": 1, "slug": 1},
+        )
+    except Exception:
+        project = None
+    if project:
+        g_title = str(project.get("title") or clean_slug)
+        g_genre = str(project.get("genre") or "ARCADE").upper()
+        g_desc = str(project.get("description") or "").strip() or f"Play {g_title} ({g_genre}) free in your browser on Yulya Arcade."
+        g_plays = int(project.get("plays") or 0)
+        g_url = f"{base}/{project['username']}/{project['slug']}"
+        g_img = f"{base}/og/game/{project['username']}/{project['slug']}.png"
+        return _render_spa_html(
+            title=f"{g_title} by @{project['username']} — Play Free on Yulya Arcade",
+            description=f"{g_desc} · {g_genre} · {g_plays} plays on Yulya Studio.",
+            canonical_url=g_url,
+            og_image=g_img,
+            og_image_alt=f"{g_title} — Playable browser game by @{project['username']}",
+            json_ld={
+                "@context": "https://schema.org",
+                "@type": "VideoGame",
+                "name": g_title,
+                "description": g_desc,
+                "genre": g_genre,
+                "url": g_url,
+                "image": g_img,
+                "applicationCategory": "Game",
+                "operatingSystem": "Web Browser",
+                "playMode": "SinglePlayer",
+                "author": {
+                    "@type": "Person",
+                    "name": f"@{project['username']}",
+                    "url": f"{base}/@{project['username']}",
+                },
+                "publisher": {"@type": "Organization", "name": "Yulya Studio", "url": base},
+                "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
+            },
+        )
+    return _render_spa_html(
+        title="Game Not Found — Yulya Arcade",
+        description="This game may be private or no longer published on Yulya Arcade.",
+        canonical_url=f"{base}/{clean_user}/{clean_slug}",
+        og_image=f"{base}/og-arcade.png",
+        og_image_alt="Yulya Community Arcade",
+        robots="noindex, nofollow",
+    )
 
 
 @app.get("/{username}/{slug}/{file_path:path}", include_in_schema=False)
@@ -3759,9 +4119,53 @@ async def named_public_game_file(username: str, slug: str, file_path: str, reque
 async def named_profile(username: str):
     if username.lower() == "api":
         raise HTTPException(404, "API route not found")
-    if username.lower() in {"favicon.ico", "favicon.svg", "robots.txt", "sitemap.xml", "llms.txt", "llms-full.txt"}:
+    if username.lower() in {
+        "favicon.ico", "favicon.svg", "robots.txt", "sitemap.xml", "llms.txt", "llms-full.txt",
+        "og-home.png", "og-arcade.png", "og-templates.png", "og-docs.png", "og-profile.png",
+    }:
         return frontend_file(username)
-    return frontend_file()
+    if username.lower() in RESERVED_NAMES:
+        return frontend_file(username)
+    clean_user = username.lstrip("@").strip().lower()
+    if USERNAME_RE.fullmatch(clean_user):
+        base = _public_base_url()
+        try:
+            creator = await store.collection("users").find_one(
+                {"username": clean_user},
+                {"username": 1, "display_name": 1, "bio": 1},
+            )
+            if creator:
+                pub_count = await store.collection("projects").count_documents(
+                    {"username": clean_user, "visibility": "public"}
+                )
+                d_name = str(creator.get("display_name") or clean_user)
+                bio = str(creator.get("bio") or "").strip() or f"Indie creator building playable browser games on Yulya Studio."
+                p_url = f"{base}/@{clean_user}"
+                p_img = f"{base}/og/profile/{clean_user}.png"
+                return _render_spa_html(
+                    title=f"{d_name} (@{clean_user}) — Creator Profile | Yulya Studio",
+                    description=f"{bio} · {pub_count} playable browser {'game' if pub_count == 1 else 'games'} on Yulya Studio.",
+                    canonical_url=p_url,
+                    og_image=p_img,
+                    og_image_alt=f"{d_name} (@{clean_user}) on Yulya Studio",
+                    og_type="profile",
+                    json_ld={
+                        "@context": "https://schema.org",
+                        "@type": "ProfilePage",
+                        "url": p_url,
+                        "mainEntity": {
+                            "@type": "Person",
+                            "name": d_name,
+                            "alternateName": f"@{clean_user}",
+                            "description": bio,
+                            "url": p_url,
+                            "image": p_img,
+                        },
+                    },
+                )
+        except Exception:
+            pass
+    return frontend_file(username)
 
 
 @app.get("/{path:path}", include_in_schema=False)

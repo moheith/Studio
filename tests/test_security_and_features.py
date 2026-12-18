@@ -503,3 +503,94 @@ async def test_multimodal_inspect_game_screen_tool_broker_roundtrip(clients):
     assert "Test err" in second_payload
     assert '"visual_attached": true' in second_payload
 
+
+
+@pytest.mark.asyncio
+async def test_dynamic_seo_og_cards_json_ld_and_xss_escaping(clients):
+    app_client, _, _ = clients
+
+    # 1. Static pages get unique self-referencing canonicals, OG images, and proper robots directives
+    home_res = await app_client.get("/")
+    assert home_res.status_code == 200
+    assert 'rel="canonical" href="https://studio.yulya.me/"' in home_res.text
+    assert 'property="og:image" content="https://studio.yulya.me/og-home.png"' in home_res.text
+
+    arcade_res = await app_client.get("/arcade")
+    assert arcade_res.status_code == 200
+    assert 'rel="canonical" href="https://studio.yulya.me/arcade"' in arcade_res.text
+    assert 'property="og:image" content="https://studio.yulya.me/og-arcade.png"' in arcade_res.text
+    assert '"@type": "CollectionPage"' in arcade_res.text
+
+    login_res = await app_client.get("/login")
+    assert login_res.status_code == 200
+    assert 'name="robots" content="noindex, nofollow"' in login_res.text
+
+    # 2. Create public creator profile + public game with XSS characters in title and a real PNG thumbnail
+    auth = await _signup_user(app_client, "seo_creator@test.dev", username="seo_dev")
+    await app_client.put(
+        "/api/profile",
+        headers=auth["headers"],
+        json={"display_name": "Nova <Dev>", "bio": 'Building 3D islands & "shaders"'},
+    )
+    created = (
+        await app_client.post(
+            "/api/projects",
+            headers=auth["headers"],
+            json={"title": "Sky Island", "visibility": "public"},
+        )
+    ).json()["project"]
+    pid = created["id"]
+    slug = created["slug"]
+
+    xss_title = 'Sky "><script>alert(1)</script> Island'
+    await app_client.patch(
+        f"/api/projects/{pid}/details",
+        headers=auth["headers"],
+        json={"title": xss_title, "description": "Explore floating islands & rings.", "genre": "3D"},
+    )
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    thumb_data_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode()
+    t_res = await app_client.post(
+        f"/api/projects/{pid}/thumbnail",
+        headers=auth["headers"],
+        json={"thumbnail": thumb_data_url},
+    )
+    assert t_res.status_code == 200
+
+    # 3. Public game page serves dynamic VideoGame JSON-LD, OG image URL, and escapes XSS safely
+    game_html = await app_client.get(f"/seo_dev/{slug}")
+    assert game_html.status_code == 200
+    assert f'rel="canonical" href="https://studio.yulya.me/seo_dev/{slug}"' in game_html.text
+    assert f'property="og:image" content="https://studio.yulya.me/og/game/seo_dev/{slug}.png"' in game_html.text
+    assert '"@type": "VideoGame"' in game_html.text
+    assert "<script>alert(1)</script>" not in game_html.text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in game_html.text
+
+    # 4. Public creator profile serves dynamic ProfilePage JSON-LD & OG profile image
+    prof_html = await app_client.get("/@seo_dev")
+    assert prof_html.status_code == 200
+    assert 'rel="canonical" href="https://studio.yulya.me/@seo_dev"' in prof_html.text
+    assert 'property="og:type" content="profile"' in prof_html.text
+    assert 'property="og:image" content="https://studio.yulya.me/og/profile/seo_dev.png"' in prof_html.text
+    assert '"@type": "ProfilePage"' in prof_html.text
+
+    # 5. Dynamic OG image endpoints decode the real PNG thumbnail (and fall back cleanly when missing)
+    og_game = await app_client.get(f"/og/game/seo_dev/{slug}.png")
+    assert og_game.status_code == 200
+    assert og_game.headers["content-type"].startswith("image/png")
+    assert og_game.content == png_bytes
+
+    og_prof = await app_client.get("/og/profile/seo_dev.png")
+    assert og_prof.status_code == 200
+    assert og_prof.content == png_bytes
+
+    og_missing = await app_client.get("/og/game/nobody/no-game.png")
+    assert og_missing.status_code == 200
+    assert og_missing.headers["content-type"].startswith("image/png")
+    assert og_missing.content.startswith(b"\x89PNG\r\n\x1a\n")
+
+    # 6. robots.txt explicitly allows OG image paths & AI/search crawlers
+    rb = await app_client.get("/robots.txt")
+    assert rb.status_code == 200
+    assert "Allow: /og/" in rb.text
+    assert "User-agent: Claude-SearchBot" in rb.text

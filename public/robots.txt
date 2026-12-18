@@ -6,6 +6,12 @@ Allow: /templates
 Allow: /docs
 Allow: /terms
 Allow: /privacy
+Allow: /og/
+Allow: /og-home.png
+Allow: /og-arcade.png
+Allow: /og-templates.png
+Allow: /og-docs.png
+Allow: /og-profile.png
 Allow: /llms.txt
 Allow: /llms-full.txt
 Disallow: /api/
@@ -19,7 +25,19 @@ Disallow: /reset-password
 Disallow: /login
 Disallow: /register
 
-# AI Agents & LLM Web Crawlers
+# Search & AI Crawlers
+User-agent: Googlebot
+Allow: /
+Disallow: /api/
+Disallow: /*/edit
+Disallow: /settings
+
+User-agent: Bingbot
+Allow: /
+Disallow: /api/
+Disallow: /*/edit
+Disallow: /settings
+
 User-agent: GPTBot
 Allow: /
 Disallow: /api/
@@ -41,6 +59,11 @@ Allow: /
 Disallow: /api/
 Disallow: /*/edit
 
+User-agent: Claude-SearchBot
+Allow: /
+Disallow: /api/
+Disallow: /*/edit
+
 User-agent: PerplexityBot
 Allow: /
 Disallow: /api/
@@ -52,6 +75,11 @@ Disallow: /api/
 Disallow: /*/edit
 
 User-agent: Applebot-Extended
+Allow: /
+Disallow: /api/
+Disallow: /*/edit
+
+User-agent: CCBot
 Allow: /
 Disallow: /api/
 Disallow: /*/edit
