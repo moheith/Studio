@@ -54,12 +54,49 @@ function inferLoader(path: string): EsbuildTypes.Loader {
   return 'js'
 }
 
+function escapeHtmlAttr(val: string): string {
+  return val.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+function injectBaseTagIfNeeded(html: string, assetBaseUrl?: string): string {
+  const cleanBase = (assetBaseUrl || '').trim()
+  if (!cleanBase || !/^https?:\/\//i.test(cleanBase)) return html
+  const baseHref = cleanBase.endsWith('/') ? cleanBase : `${cleanBase}/`
+  const baseTag = `<base href="${escapeHtmlAttr(baseHref)}">`
+  if (/<base\b[^>]*>/i.test(html)) {
+    return html.replace(/<base\b[^>]*>/i, baseTag)
+  }
+  if (/<head(?:\s[^>]*)?>/i.test(html)) {
+    return html.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}\n${baseTag}`)
+  }
+  return `${baseTag}\n${html}`
+}
+
 function buildSrcdocBridgeScript(parentOrigin: string): string {
   const safeOrigin = JSON.stringify(parentOrigin || '*')
   return `
 <script src="https://cdn.jsdelivr.net/npm/modern-screenshot@4.7.0/dist/index.js" defer></script>
 <script>
 (function() {
+  // Opaque-origin srcDoc polyfill for localStorage & sessionStorage so games never crash with SecurityError
+  try {
+    var _lsProbe = window.localStorage;
+    _lsProbe.getItem('__yulya_probe');
+  } catch (_storageErr) {
+    var _mkMemStore = function() {
+      var _m = Object.create(null);
+      return {
+        get length() { return Object.keys(_m).length; },
+        key: function(i) { return Object.keys(_m)[i] || null; },
+        getItem: function(k) { return Object.prototype.hasOwnProperty.call(_m, String(k)) ? _m[String(k)] : null; },
+        setItem: function(k, v) { _m[String(k)] = String(v); },
+        removeItem: function(k) { delete _m[String(k)]; },
+        clear: function() { _m = Object.create(null); }
+      };
+    };
+    try { Object.defineProperty(window, 'localStorage', { value: _mkMemStore(), configurable: true }); } catch(_) {}
+    try { Object.defineProperty(window, 'sessionStorage', { value: _mkMemStore(), configurable: true }); } catch(_) {}
+  }
   var TARGET_ORIGIN = ${safeOrigin};
   function postToHost(payload) {
     if (!TARGET_ORIGIN || window.parent === window) return;
@@ -162,16 +199,19 @@ function buildSrcdocBridgeScript(parentOrigin: string): string {
   }
   var activeKeys = {}; var activeTimers = [];
   function releaseAllKeys() {
+    var relTarget = (document.activeElement && document.activeElement.isConnected && document.activeElement !== document.body) ? document.activeElement : (document.querySelector('canvas') || document.body || window);
     for (var k in activeKeys) {
       if (activeKeys[k]) {
         try {
-          var ev = new KeyboardEvent('keyup', { key: k, code: activeKeys[k], bubbles: true, cancelable: true });
-          window.dispatchEvent(ev); document.dispatchEvent(ev);
+          var ev = new KeyboardEvent('keyup', { key: k, code: activeKeys[k], bubbles: true, cancelable: true, composed: true });
+          relTarget.dispatchEvent(ev);
         } catch(_) {}
       }
     }
     activeKeys = {}; activeTimers.forEach(clearTimeout); activeTimers = [];
   }
+  window.addEventListener('blur', releaseAllKeys);
+  document.addEventListener('visibilitychange', function() { if (document.hidden) releaseAllKeys(); });
   function resolveKeyCode(key) {
     if (!key) return { key: ' ', code: 'Space', keyCode: 32 };
     var k = String(key); var lk = k.toLowerCase();
@@ -233,11 +273,22 @@ function buildSrcdocBridgeScript(parentOrigin: string): string {
       var d = e.data; var kind = d.inputKind || 'click';
       if (kind === 'keydown' || kind === 'keyup' || kind === 'keypress') {
         var mapped = resolveKeyCode(d.key);
-        var kev = new KeyboardEvent(kind, { key: mapped.key, code: mapped.code, keyCode: mapped.keyCode, which: mapped.keyCode, bubbles: true, cancelable: true });
-        var kt = document.activeElement && document.activeElement !== document.body ? document.activeElement : (document.querySelector('canvas') || document.body);
-        try { if (kt) kt.dispatchEvent(kev); } catch(_) {}
-        window.dispatchEvent(kev); document.dispatchEvent(kev);
-        if (kind === 'keydown') { activeKeys[mapped.key] = mapped.code; } else if (kind === 'keyup') { delete activeKeys[mapped.key]; }
+        var kev = new KeyboardEvent(kind, { key: mapped.key, code: mapped.code, keyCode: mapped.keyCode, which: mapped.keyCode, bubbles: true, cancelable: true, composed: true });
+        var kt = (document.activeElement && document.activeElement.isConnected && document.activeElement !== document.body) ? document.activeElement : (document.querySelector('canvas') || document.body || window);
+        try { kt.dispatchEvent(kev); } catch(_) { try { window.dispatchEvent(kev); } catch(_2) {} }
+        if (kind === 'keydown') {
+          activeKeys[mapped.key] = mapped.code;
+          if (d.duration_ms && d.duration_ms > 0) {
+            var tid = setTimeout(function() {
+              delete activeKeys[mapped.key];
+              var upEv = new KeyboardEvent('keyup', { key: mapped.key, code: mapped.code, keyCode: mapped.keyCode, which: mapped.keyCode, bubbles: true, cancelable: true, composed: true });
+              var upTarget = (kt && kt.isConnected) ? kt : (document.body || window);
+              try { upTarget.dispatchEvent(upEv); } catch(_) {}
+              postToHost({ type: 'yulya:input-held-released', key: mapped.key });
+            }, d.duration_ms);
+            activeTimers.push(tid);
+          }
+        } else if (kind === 'keyup') { delete activeKeys[mapped.key]; }
         return;
       }
       if (kind === 'type') {
@@ -260,21 +311,37 @@ function buildSrcdocBridgeScript(parentOrigin: string): string {
       }
       if (kind === 'scroll') {
         var sx = Number(d.deltaX || 0), sy = Number(d.deltaY || 240);
+        var scEl = (d.selector ? document.querySelector(d.selector) : null) || document.elementFromPoint(d.x || window.innerWidth/2, d.y || window.innerHeight/2) || document.body;
+        try { scEl.dispatchEvent(new WheelEvent('wheel', { deltaX: sx, deltaY: sy, clientX: d.x || window.innerWidth/2, clientY: d.y || window.innerHeight/2, bubbles: true, cancelable: true })); } catch(_) {}
         try { window.scrollBy(sx, sy); } catch(_) {}
+        return;
+      }
+      if (kind === 'touchstart' || kind === 'touchmove' || kind === 'touchend') {
+        var tx = typeof d.x === 'number' ? d.x : (window.innerWidth / 2);
+        var ty = typeof d.y === 'number' ? d.y : (window.innerHeight / 2);
+        var tTarget = document.elementFromPoint(tx, ty) || document.body;
+        try {
+          var touch = new Touch({ identifier: Date.now(), target: tTarget, clientX: tx, clientY: ty, pageX: tx, pageY: ty, screenX: tx, screenY: ty });
+          tTarget.dispatchEvent(new TouchEvent(kind, { touches: kind === 'touchend' ? [] : [touch], targetTouches: kind === 'touchend' ? [] : [touch], changedTouches: [touch], bubbles: true, cancelable: true }));
+        } catch(_) {
+          var fbKind = kind === 'touchstart' ? 'mousedown' : (kind === 'touchend' ? 'mouseup' : 'mousemove');
+          try { tTarget.dispatchEvent(new MouseEvent(fbKind, { clientX: tx, clientY: ty, bubbles: true, cancelable: true })); } catch(_2) {}
+        }
         return;
       }
       if (kind === 'drag') {
         var x1 = Number(d.x || 100), y1 = Number(d.y || 100), x2 = Number(d.toX || 300), y2 = Number(d.toY || 100);
+        var steps = Math.max(4, Math.min(20, Number(d.steps || 10)));
         var dt = (d.selector ? document.querySelector(d.selector) : null) || document.elementFromPoint(x1, y1) || document.querySelector('canvas') || document.body;
         try { dt.dispatchEvent(new PointerEvent('pointerdown', { clientX: x1, clientY: y1, button: 0, buttons: 1, bubbles: true })); } catch(_) {}
         try { dt.dispatchEvent(new MouseEvent('mousedown', { clientX: x1, clientY: y1, button: 0, buttons: 1, bubbles: true })); } catch(_) {}
-        for (var si = 1; si <= 8; si++) {
+        for (var si = 1; si <= steps; si++) {
           (function(idx) {
-            var mx = x1 + ((x2 - x1) * idx) / 8, my = y1 + ((y2 - y1) * idx) / 8;
+            var mx = x1 + ((x2 - x1) * idx) / steps, my = y1 + ((y2 - y1) * idx) / steps;
             setTimeout(function() {
               try { dt.dispatchEvent(new PointerEvent('pointermove', { clientX: mx, clientY: my, buttons: 1, bubbles: true })); } catch(_) {}
               try { dt.dispatchEvent(new MouseEvent('mousemove', { clientX: mx, clientY: my, buttons: 1, bubbles: true })); } catch(_) {}
-              if (idx === 8) {
+              if (idx === steps) {
                 try { dt.dispatchEvent(new PointerEvent('pointerup', { clientX: x2, clientY: y2, button: 0, bubbles: true })); } catch(_) {}
                 try { dt.dispatchEvent(new MouseEvent('mouseup', { clientX: x2, clientY: y2, button: 0, bubbles: true })); } catch(_) {}
               }
@@ -298,9 +365,20 @@ function buildSrcdocBridgeScript(parentOrigin: string): string {
       if (target && typeof target.closest === 'function') { var btn = target.closest('button, a, input, [role="button"]'); if (btn) target = btn; }
       if (target) { var r = target.getBoundingClientRect(); x = r.left + r.width / 2; y = r.top + r.height / 2; postToHost({ type: 'yulya:target-located', x: x, y: y, label: d.label || d.text || d.selector || 'Element' }); }
       else { target = document.elementFromPoint(x, y) || document.body; }
-      try { target.dispatchEvent(new PointerEvent(kind === 'mousedown' ? 'pointerdown' : (kind === 'mouseup' ? 'pointerup' : 'pointermove'), { clientX: x, clientY: y, button: d.button || 0, bubbles: true, cancelable: true })); } catch(_) {}
-      try { target.dispatchEvent(new MouseEvent(kind, { clientX: x, clientY: y, button: d.button || 0, buttons: kind === 'mousedown' ? 1 : 0, bubbles: true, cancelable: true })); } catch(_) {}
-      if (kind === 'click') { try { target.focus && target.focus(); target.click && target.click(); } catch (_) {} }
+      var button = d.button || 0;
+      if (kind === 'mousedown' || kind === 'mouseup' || kind === 'mousemove') {
+        try { target.dispatchEvent(new PointerEvent(kind === 'mousedown' ? 'pointerdown' : (kind === 'mouseup' ? 'pointerup' : 'pointermove'), { clientX: x, clientY: y, button: button, buttons: kind === 'mousedown' ? 1 : 0, bubbles: true, cancelable: true })); } catch(_) {}
+        try { target.dispatchEvent(new MouseEvent(kind, { clientX: x, clientY: y, button: button, buttons: kind === 'mousedown' ? 1 : 0, bubbles: true, cancelable: true })); } catch(_) {}
+      } else if (kind === 'click') {
+        try { target.focus && target.focus(); } catch (_) {}
+        if (target.tagName && target.tagName !== 'CANVAS' && typeof target.click === 'function') {
+          try { target.click(); } catch (_) { try { target.dispatchEvent(new MouseEvent('click', { clientX: x, clientY: y, button: button, bubbles: true, cancelable: true })); } catch(_2) {} }
+        } else {
+          try { target.dispatchEvent(new MouseEvent('click', { clientX: x, clientY: y, button: button, bubbles: true, cancelable: true })); } catch(_) {}
+        }
+      } else {
+        try { target.dispatchEvent(new MouseEvent(kind, { clientX: x, clientY: y, button: button, bubbles: true, cancelable: true })); } catch(_) {}
+      }
       return;
     }
     if (e.data.type === 'yulya:capture-screen') {
@@ -309,25 +387,50 @@ function buildSrcdocBridgeScript(parentOrigin: string): string {
       var errors = recentLogs.filter(function(l) { return l.level === 'error' || l.level === 'warn'; }).slice(-15);
       var bg = '#0f172a';
       try { var comp = window.getComputedStyle(document.body).backgroundColor; if (comp && comp !== 'transparent' && comp !== 'rgba(0, 0, 0, 0)') bg = comp; } catch (_) {}
-      function sendCap(du) {
-        postToHost({ type: 'yulya:screen-captured', reqId: reqId, dataUrl: du || '', hasCanvas: !!(du && du.length > 500), width: window.innerWidth, height: window.innerHeight, domElements: domItems, consoleErrors: errors });
+      function sendCap(du, w, h) {
+        postToHost({ type: 'yulya:screen-captured', reqId: reqId, dataUrl: du || '', hasCanvas: !!(du && du.length > 500), width: w || window.innerWidth, height: h || window.innerHeight, domElements: domItems, consoleErrors: errors });
+      }
+      function tryCanvasCap() {
+        var canvases = document.querySelectorAll('canvas');
+        for (var ci = 0; ci < canvases.length; ci++) {
+          var c = canvases[ci];
+          if ((c.width > 20 || c.clientWidth > 20) && (c.height > 20 || c.clientHeight > 20)) {
+            try {
+              var off = document.createElement('canvas'); off.width = 960; off.height = 540;
+              var octx = off.getContext('2d');
+              if (octx) {
+                octx.fillStyle = bg; octx.fillRect(0, 0, 960, 540);
+                var srcW = c.width || c.clientWidth || 960; var srcH = c.height || c.clientHeight || 540;
+                var sc = Math.max(960 / srcW, 540 / srcH);
+                var dw = srcW * sc, dh = srcH * sc;
+                octx.drawImage(c, (960 - dw) / 2, (540 - dh) / 2, dw, dh);
+                var du = off.toDataURL('image/jpeg', 0.84);
+                if (du && du.length > 500) return du;
+              }
+            } catch(_) {}
+          }
+        }
+        return '';
+      }
+      function fallbackCap() {
+        var cUrl = tryCanvasCap();
+        sendCap(cUrl, cUrl ? 960 : window.innerWidth, cUrl ? 540 : window.innerHeight);
       }
       requestAnimationFrame(function() {
         var ms = window.modernScreenshot;
         if (ms && typeof ms.createContext === 'function' && typeof ms.domToDataUrl === 'function') {
           ms.createContext(document.body, { type: 'image/jpeg', quality: 0.82, scale: 0.75, backgroundColor: bg, width: window.innerWidth, height: window.innerHeight, autoDestruct: true })
             .then(function(ctx) {
-              // Opaque-origin sandboxed srcDoc cannot access child iframe.contentWindow.document; disable dummy style sandbox cleanly
               ctx.sandbox = { contentWindow: null, remove: function() {} };
               return ms.domToDataUrl(ctx);
             })
-            .then(function(du) { sendCap(du && du.length > 500 ? du : ''); })
-            .catch(function() { sendCap(''); });
+            .then(function(du) { if (du && du.length > 500) sendCap(du); else fallbackCap(); })
+            .catch(function() { fallbackCap(); });
         } else if (ms && typeof ms.domToJpeg === 'function') {
           ms.domToJpeg(document.body, { quality: 0.82, scale: 0.75, backgroundColor: bg, width: window.innerWidth, height: window.innerHeight })
-            .then(function(du) { sendCap(du && du.length > 500 ? du : ''); })
-            .catch(function() { sendCap(''); });
-        } else { sendCap(''); }
+            .then(function(du) { if (du && du.length > 500) sendCap(du); else fallbackCap(); })
+            .catch(function() { fallbackCap(); });
+        } else { fallbackCap(); }
       });
     }
   });
@@ -348,7 +451,7 @@ export type BundleResult = {
  * Compile a project containing .ts/.tsx/.jsx entrypoints into a self-contained HTML preview document
  * with bare npm imports resolved via esm.sh and the Yulya Studio runtime bridge injected.
  */
-export async function bundleProjectToHtml(files: Record<string, string>, parentOrigin?: string): Promise<BundleResult> {
+export async function bundleProjectToHtml(files: Record<string, string>, parentOrigin?: string, assetBaseUrl?: string): Promise<BundleResult> {
   const start = performance.now()
   const indexHtml = files['index.html'] || '<!doctype html><html><head><meta charset="UTF-8"></head><body><div id="root"></div></body></html>'
 
@@ -414,6 +517,7 @@ export async function bundleProjectToHtml(files: Record<string, string>, parentO
     })
 
     const bridgeTag = buildSrcdocBridgeScript(parentOrigin || (typeof window !== 'undefined' ? window.location.origin : '*'))
+    outHtml = injectBaseTagIfNeeded(outHtml, assetBaseUrl)
     if (outHtml.includes('</head>')) {
       outHtml = outHtml.replace('</head>', `${cssOut ? `<style>\n${cssOut}\n</style>\n` : ''}${bridgeTag}\n</head>`)
     } else {
@@ -441,7 +545,7 @@ export async function bundleProjectToHtml(files: Record<string, string>, parentO
  * Used when the remote isolated play origin hasn't responded yet or when editing unsaved local drafts,
  * preventing blank/black preview screens while keeping full Studio bridge capabilities.
  */
-export function buildLocalPreviewFallbackHtml(files: Record<string, string>, parentOrigin?: string): string {
+export function buildLocalPreviewFallbackHtml(files: Record<string, string>, parentOrigin?: string, assetBaseUrl?: string): string {
   let html = files['index.html'] || '<!doctype html><html><head><meta charset="UTF-8"><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#101218;color:#e5e7eb;font-family:system-ui,sans-serif}</style></head><body><div>Add content to index.html to preview your project.</div></body></html>'
   const norm = (p: string) => p.replace(/^\.?\//, '')
   html = html.replace(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+)["'][^>]*>/gi, (full, href) => {
@@ -459,6 +563,7 @@ export function buildLocalPreviewFallbackHtml(files: Record<string, string>, par
     }
     return full
   })
+  html = injectBaseTagIfNeeded(html, assetBaseUrl)
   const bridgeTag = buildSrcdocBridgeScript(parentOrigin || (typeof window !== 'undefined' ? window.location.origin : '*'))
   if (/<head(?:\s[^>]*)?>/i.test(html)) {
     html = html.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}\n${bridgeTag}`)

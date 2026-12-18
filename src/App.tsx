@@ -644,10 +644,18 @@ export default function App() {
       notify('Save or publish the project to copy a live preview link')
     }
   }
+  const resolveSafePlayOrigin = () => {
+    if (playOrigin) return playOrigin.replace(/\/$/, '')
+    const host = window.location.hostname.toLowerCase()
+    if (host === 'studio.yulya.me') return 'https://play.yulya.me'
+    if (host.startsWith('studio.')) return `${window.location.protocol}//play.${host.slice('studio.'.length)}`
+    return window.location.origin.replace(/\/$/, '')
+  }
+
   const refreshPreviewToken = async () => {
     if (!currentProjectId || !currentGame) return
     if (currentGame.visibility === 'public') {
-      const origin = (playOrigin || window.location.origin).replace(/\/$/, '')
+      const origin = resolveSafePlayOrigin()
       setPreviewUrl(`${origin}/api/games/${encodeURIComponent(user?.username ?? currentGame.creator)}/${encodeURIComponent(currentGame.id)}/index.html`)
       setPreviewKey((v) => v + 1)
       return
@@ -666,7 +674,7 @@ export default function App() {
       const visRes = await api<{ visibility: string; url?: string | null; play_url?: string | null }>(`/api/projects/${currentProjectId}/visibility`, { method: 'PATCH', body: JSON.stringify({ visibility: next }) })
       const updated = { ...currentGame, visibility: next as 'public' | 'private', play_url: visRes.play_url || undefined }
       setCurrentGame(updated); setProjects(items => items.map(item => item.projectId === currentProjectId ? updated : item))
-      if (next === 'public') setPreviewUrl(visRes.play_url || `${(playOrigin || window.location.origin).replace(/\/$/, '')}/${encodeURIComponent(user?.username ?? currentGame.creator)}/${encodeURIComponent(updated.id)}/`)
+      if (next === 'public') setPreviewUrl(visRes.play_url || `${resolveSafePlayOrigin()}/${encodeURIComponent(user?.username ?? currentGame.creator)}/${encodeURIComponent(updated.id)}/`)
       else { const token = await api<{url:string; play_origin?: string}>(`/api/projects/${currentProjectId}/preview-token`, { method: 'POST', body: '{}' }); if (token.play_origin) setPlayOrigin(token.play_origin); setPreviewUrl(token.url) }
       setPreviewKey(v => v + 1); notify(next === 'public' ? 'Project is now public in the Arcade' : 'Project is now private')
     }
@@ -960,7 +968,7 @@ export default function App() {
       if (precomputedPreview) {
         setPreviewUrl(precomputedPreview)
       } else if (meta.visibility === 'public') {
-        const origin = (playOrigin || window.location.origin).replace(/\/$/, '')
+        const origin = resolveSafePlayOrigin()
         setPreviewUrl(`${origin}/api/games/${encodeURIComponent(meta.creator)}/${encodeURIComponent(meta.id)}/index.html`)
       } else {
         api<{ url: string; play_origin?: string }>(`/api/projects/${id}/preview-token`, { method: 'POST', body: '{}' })

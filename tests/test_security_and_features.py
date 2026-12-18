@@ -639,3 +639,60 @@ async def test_atomic_binary_rename_folder_move_and_protections(clients):
     assert (await app_client.post(f"/api/projects/{pid}/files/rename", headers=auth["headers"], json={"old_path": "index.html", "new_path": "main.html"})).status_code == 400
     assert (await app_client.post(f"/api/projects/{pid}/files/rename", headers=auth["headers"], json={"old_path": "media/meta.json", "new_path": "index.html"})).status_code == 409
     assert (await app_client.post(f"/api/projects/{pid}/files/rename", headers=auth["headers"], json={"old_path": "media", "new_path": "media/sub", "is_folder": True})).status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_published_tsx_runtime_es_module_isolation_and_single_dispatch_bridge(clients):
+    app_client, _, play_client = clients
+    auth = await _signup_user(app_client, "ts_dev@test.dev", username="ts_dev", connect_key=False)
+
+    # 1. Published React + TypeScript project served on play origin MUST include live esbuild-wasm runtime (never raw main.tsx!)
+    ts_proj = (
+        await app_client.post(
+            "/api/projects",
+            headers=auth["headers"],
+            json={"title": "React TS Lab", "visibility": "public", "template_id": "react-ts-tailwind"},
+        )
+    ).json()["project"]
+    ts_resp = await play_client.get(f"/ts_dev/{ts_proj['slug']}")
+    assert ts_resp.status_code == 200
+    assert 'data-yulya-ts-runtime="1"' in ts_resp.text
+    assert 'src="main.tsx"' not in ts_resp.text
+    assert "esbuild-wasm@0.28.2" in ts_resp.text
+    assert ", '*')" not in ts_resp.text
+
+    # 2. Modular ES6 JS game MUST NOT have root helper modules blindly auto-injected as classic scripts
+    es_proj = (
+        await app_client.post(
+            "/api/projects",
+            headers=auth["headers"],
+            json={"title": "ES Module Game", "visibility": "public", "template_id": "blank"},
+        )
+    ).json()["project"]
+    es_pid = es_proj["id"]
+    await app_client.put(
+        f"/api/projects/{es_pid}/files/index.html",
+        headers=auth["headers"],
+        json={"content": '<!doctype html><html><head><title>Mod</title></head><body><script type="module" src="app.js"></script></body></html>'},
+    )
+    await app_client.put(
+        f"/api/projects/{es_pid}/files/player.js",
+        headers=auth["headers"],
+        json={"content": "export const SPEED = 5;"},
+    )
+    es_resp = await play_client.get(f"/ts_dev/{es_proj['slug']}")
+    assert es_resp.status_code == 200
+    assert '<script src="player.js" defer></script>' not in es_resp.text
+    # Bridge uses single-dispatch keyboard events (no duplicate window+document dispatch)
+    assert "window.dispatchEvent(evt); document.dispatchEvent(evt);" not in es_resp.text
+
+    # 3. Canvas Arcade starter safely guards localStorage access
+    arc_proj = (
+        await app_client.post(
+            "/api/projects",
+            headers=auth["headers"],
+            json={"title": "Safe Arcade", "visibility": "private", "template_id": "canvas-arcade"},
+        )
+    ).json()["project"]
+    app_js = (await app_client.get(f"/api/projects/{arc_proj['id']}/files/app.js")).text
+    assert "try { best = Number(localStorage.getItem('yulya_best')" in app_js

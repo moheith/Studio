@@ -456,13 +456,25 @@ export default function StudioPage(p: StudioProps) {
   const propsRef = useRef(p)
   propsRef.current = p
 
+  // Base URL of the isolated play sandbox directory so relative assets (images, Nano Banana sprites, TTS WAVs) load inside srcDoc too
+  const previewAssetBaseUrl = useMemo(() => {
+    if (!p.previewUrl) return ''
+    try {
+      const u = new URL(p.previewUrl, window.location.origin)
+      const dirPath = u.pathname.endsWith('/') ? u.pathname : u.pathname.slice(0, u.pathname.lastIndexOf('/') + 1)
+      return `${u.origin}${dirPath}`
+    } catch {
+      return ''
+    }
+  }, [p.previewUrl])
+
   // Self-contained local fallback HTML if remote isolated preview is unavailable or still initializing
   const localFallbackSrcDoc = useMemo(() => {
     if (compiledSrcDoc) return null
     if (!useLocalFallbackPreview && p.previewUrl) return null
     if (!p.code || Object.keys(p.code).length === 0) return null
-    return buildLocalPreviewFallbackHtml(p.code, typeof window !== 'undefined' ? window.location.origin : '*')
-  }, [compiledSrcDoc, useLocalFallbackPreview, p.previewUrl, p.code])
+    return buildLocalPreviewFallbackHtml(p.code, typeof window !== 'undefined' ? window.location.origin : '*', previewAssetBaseUrl)
+  }, [compiledSrcDoc, useLocalFallbackPreview, p.previewUrl, p.code, previewAssetBaseUrl])
 
   const effectiveSrcDoc = compiledSrcDoc || localFallbackSrcDoc
 
@@ -625,7 +637,7 @@ export default function StudioPage(p: StudioProps) {
     let cancelled = false
     const timer = window.setTimeout(() => {
       setEsbuildStatus('Bundling TS/JSX…')
-      bundleProjectToHtml(p.code, window.location.origin).then((res) => {
+      bundleProjectToHtml(p.code, window.location.origin, previewAssetBaseUrl).then((res) => {
         if (cancelled) return
         if (res.ok) {
           setCompiledSrcDoc(res.html)
@@ -644,7 +656,7 @@ export default function StudioPage(p: StudioProps) {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [p.code, p.previewKey])
+  }, [p.code, p.previewKey, previewAssetBaseUrl])
 
   useEffect(() => {
     if (p.user?.waterfall && p.user.waterfall.length > 0) {

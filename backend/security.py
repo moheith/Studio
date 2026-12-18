@@ -377,11 +377,12 @@ def build_sandbox_bridge_html(
         "  } catch(e) {}\n"
         "  var activeKeys = {}; var activeTimers = [];\n"
         "  function releaseAllKeys() {\n"
+        "    var relTarget = (document.activeElement && document.activeElement.isConnected && document.activeElement !== document.body) ? document.activeElement : (document.querySelector('canvas') || document.body || window);\n"
         "    for (var k in activeKeys) {\n"
         "      if (activeKeys[k]) {\n"
         "        try {\n"
-        "          var evt = new KeyboardEvent('keyup', { key: k, code: activeKeys[k], bubbles: true, cancelable: true });\n"
-        "          window.dispatchEvent(evt); document.dispatchEvent(evt);\n"
+        "          var evt = new KeyboardEvent('keyup', { key: k, code: activeKeys[k], bubbles: true, cancelable: true, composed: true });\n"
+        "          relTarget.dispatchEvent(evt);\n"
         "        } catch(e) {}\n"
         "      }\n"
         "    }\n"
@@ -510,18 +511,17 @@ def build_sandbox_bridge_html(
         "      var d = e.data; var kind = d.inputKind || 'keydown';\n"
         "      if (kind === 'keydown' || kind === 'keyup' || kind === 'keypress') {\n"
         "        var mapped = resolveKeyCode(d.key);\n"
-        "        var evt = new KeyboardEvent(kind, { key: mapped.key, code: mapped.code, keyCode: mapped.keyCode, which: mapped.keyCode, bubbles: true, cancelable: true });\n"
-        "        var kTarget = document.activeElement && document.activeElement !== document.body ? document.activeElement : (document.querySelector('canvas') || document.body);\n"
-        "        try { if (kTarget) kTarget.dispatchEvent(evt); } catch(ke) {}\n"
-        "        window.dispatchEvent(evt); document.dispatchEvent(evt);\n"
+        "        var evt = new KeyboardEvent(kind, { key: mapped.key, code: mapped.code, keyCode: mapped.keyCode, which: mapped.keyCode, bubbles: true, cancelable: true, composed: true });\n"
+        "        var kTarget = (document.activeElement && document.activeElement.isConnected && document.activeElement !== document.body) ? document.activeElement : (document.querySelector('canvas') || document.body || window);\n"
+        "        try { kTarget.dispatchEvent(evt); } catch(ke) { try { window.dispatchEvent(evt); } catch(_) {} }\n"
         "        if (kind === 'keydown') {\n"
         "          activeKeys[mapped.key] = mapped.code;\n"
         "          if (d.duration_ms && d.duration_ms > 0) {\n"
         "            var tid = setTimeout(function() {\n"
         "              delete activeKeys[mapped.key];\n"
-        "              var upEvt = new KeyboardEvent('keyup', { key: mapped.key, code: mapped.code, keyCode: mapped.keyCode, which: mapped.keyCode, bubbles: true, cancelable: true });\n"
-        "              try { if (kTarget) kTarget.dispatchEvent(upEvt); } catch(ke2) {}\n"
-        "              window.dispatchEvent(upEvt); document.dispatchEvent(upEvt);\n"
+        "              var upEvt = new KeyboardEvent('keyup', { key: mapped.key, code: mapped.code, keyCode: mapped.keyCode, which: mapped.keyCode, bubbles: true, cancelable: true, composed: true });\n"
+        "              var upTarget = (kTarget && kTarget.isConnected) ? kTarget : (document.body || window);\n"
+        "              try { upTarget.dispatchEvent(upEvt); } catch(ke2) { try { window.dispatchEvent(upEvt); } catch(_) {} }\n"
         "              postToHost({ type: 'yulya:input-held-released', key: mapped.key });\n"
         "            }, d.duration_ms);\n"
         "            activeTimers.push(tid);\n"
@@ -593,11 +593,19 @@ def build_sandbox_bridge_html(
         "          postToHost({ type: 'yulya:target-located', x: x, y: y, label: d.label || d.text || d.selector || 'Button' });\n"
         "        } else { target = document.elementFromPoint(x, y) || document.body; }\n"
         "        var button = d.button || 0;\n"
-        "        try { target.dispatchEvent(new PointerEvent(kind === 'mousedown' ? 'pointerdown' : (kind === 'mouseup' ? 'pointerup' : 'pointermove'), { clientX: x, clientY: y, button: button, bubbles: true, cancelable: true, view: window })); } catch(pe) {}\n"
-        "        try { target.dispatchEvent(new MouseEvent(kind, { clientX: x, clientY: y, button: button, buttons: kind === 'mousedown' ? 1 : 0, bubbles: true, cancelable: true, view: window })); } catch(me) {}\n"
-        "        if (kind === 'click') {\n"
+        "        if (kind === 'mousedown' || kind === 'mouseup' || kind === 'mousemove') {\n"
+        "          try { target.dispatchEvent(new PointerEvent(kind === 'mousedown' ? 'pointerdown' : (kind === 'mouseup' ? 'pointerup' : 'pointermove'), { clientX: x, clientY: y, button: button, buttons: kind === 'mousedown' ? 1 : 0, bubbles: true, cancelable: true, view: window })); } catch(pe) {}\n"
+        "          try { target.dispatchEvent(new MouseEvent(kind, { clientX: x, clientY: y, button: button, buttons: kind === 'mousedown' ? 1 : 0, bubbles: true, cancelable: true, view: window })); } catch(me) {}\n"
+        "        } else if (kind === 'click') {\n"
         "          if (typeof target.focus === 'function') { try { target.focus(); } catch(fe) {} }\n"
-        "          if (typeof target.click === 'function') { try { target.click(); } catch(ce) {} }\n"
+        "          var isNativeInteractive = target.tagName && target.tagName !== 'CANVAS' && typeof target.click === 'function';\n"
+        "          if (isNativeInteractive) {\n"
+        "            try { target.click(); } catch(ce) { try { target.dispatchEvent(new MouseEvent('click', { clientX: x, clientY: y, button: button, bubbles: true, cancelable: true, view: window })); } catch(_) {} }\n"
+        "          } else {\n"
+        "            try { target.dispatchEvent(new MouseEvent('click', { clientX: x, clientY: y, button: button, bubbles: true, cancelable: true, view: window })); } catch(me) {}\n"
+        "          }\n"
+        "        } else {\n"
+        "          try { target.dispatchEvent(new MouseEvent(kind, { clientX: x, clientY: y, button: button, bubbles: true, cancelable: true, view: window })); } catch(me) {}\n"
         "        }\n"
         "      } else if (kind === 'touchstart' || kind === 'touchmove' || kind === 'touchend') {\n"
         "        var tx = typeof d.x === 'number' ? d.x : (window.innerWidth / 2);\n"
@@ -687,14 +695,134 @@ def build_sandbox_bridge_html(
             flags=re.IGNORECASE,
         )
 
-    # Auto-link omitted top-level .js files with defer AND strictly URL-quoted src (fixes BUG-10 & SEC-03)
+    # Live in-sandbox esbuild-wasm boot loader for TypeScript / React / JSX projects served from play.yulya.me!
+    # Ensures published Arcade games, New Tab previews, and 24h private preview links run .ts/.tsx/.jsx cleanly.
+    ts_files = sorted(p for p in known_paths if p.lower().endswith((".ts", ".tsx", ".jsx")))
+    ts_script_re = re.compile(
+        r'<script\b[^>]*\bsrc=["\']([^"\']+\.(?:tsx|ts|jsx))["\'][^>]*>\s*</script>',
+        re.IGNORECASE,
+    )
+    ts_script_match = ts_script_re.search(raw_html)
+    ts_entry = ""
+    if ts_script_match:
+        ts_entry = ts_script_match.group(1).lstrip("./")
+    elif ts_files:
+        for cand in ("main.tsx", "src/main.tsx", "index.tsx", "App.tsx", "app.ts", "main.ts", "src/index.tsx"):
+            if cand in known_paths:
+                ts_entry = cand
+                break
+        if not ts_entry:
+            ts_entry = ts_files[0]
+
+    if ts_entry and ts_entry in known_paths:
+        known_list_js = json.dumps(sorted(known_paths))
+        entry_js = json.dumps(ts_entry)
+        ts_boot_script = (
+            '<script type="module" data-yulya-ts-runtime="1">\n'
+            "import * as esbuild from 'https://esm.sh/esbuild-wasm@0.28.2';\n"
+            "(async function() {\n"
+            f"  const KNOWN = new Set({known_list_js});\n"
+            f"  const ENTRY = {entry_js};\n"
+            "  const cache = new Map();\n"
+            "  function showBuildErr(msg) {\n"
+            "    try {\n"
+            "      window.dispatchEvent(new ErrorEvent('error', { message: '[TS Runtime] ' + msg }));\n"
+            "      const box = document.createElement('pre');\n"
+            "      box.style.cssText = 'position:fixed;inset:16px;z-index:2147483646;overflow:auto;padding:18px;border-radius:12px;background:#11131a;color:#fda4af;border:1px solid rgba(244,63,94,0.45);font:13px/1.5 ui-monospace,monospace;white-space:pre-wrap;';\n"
+            "      box.textContent = 'TypeScript / JSX Compile Error:\\n\\n' + msg;\n"
+            "      (document.body || document.documentElement).appendChild(box);\n"
+            "    } catch (_) {}\n"
+            "  }\n"
+            "  function resolveRel(importer, spec) {\n"
+            "    const dir = importer && importer.includes('/') ? importer.slice(0, importer.lastIndexOf('/')) : '';\n"
+            "    const rawParts = (dir ? dir + '/' : '') + spec.replace(/^\\//, '');\n"
+            "    const out = [];\n"
+            "    for (const part of rawParts.split('/')) {\n"
+            "      if (!part || part === '.') continue;\n"
+            "      if (part === '..') out.pop();\n"
+            "      else out.push(part);\n"
+            "    }\n"
+            "    const base = out.join('/');\n"
+            "    const cands = [base, base + '.tsx', base + '.ts', base + '.jsx', base + '.js', base + '/index.tsx', base + '/index.ts', base + '/index.js'];\n"
+            "    for (const c of cands) { if (KNOWN.has(c)) return c; }\n"
+            "    return null;\n"
+            "  }\n"
+            "  function loaderFor(p) {\n"
+            "    if (p.endsWith('.tsx')) return 'tsx';\n"
+            "    if (p.endsWith('.ts')) return 'ts';\n"
+            "    if (p.endsWith('.jsx')) return 'jsx';\n"
+            "    if (p.endsWith('.css')) return 'css';\n"
+            "    if (p.endsWith('.json')) return 'json';\n"
+            "    return 'js';\n"
+            "  }\n"
+            "  async function fetchSrc(p) {\n"
+            "    if (cache.has(p)) return cache.get(p);\n"
+            "    const r = await fetch(new URL(p, document.baseURI));\n"
+            "    if (!r.ok) throw new Error('Could not load ' + p + ' (' + r.status + ')');\n"
+            "    const t = await r.text();\n"
+            "    cache.set(p, t);\n"
+            "    return t;\n"
+            "  }\n"
+            "  try {\n"
+            "    await esbuild.initialize({ wasmURL: 'https://cdn.jsdelivr.net/npm/esbuild-wasm@0.28.2/esbuild.wasm', worker: false });\n"
+            "    const vfsPlugin = {\n"
+            "      name: 'yulya-play-vfs',\n"
+            "      setup(build) {\n"
+            "        build.onResolve({ filter: /.*/ }, (args) => {\n"
+            "          if (args.kind === 'entry-point') return { path: args.path, namespace: 'yv' };\n"
+            "          if (/^https?:\\/\\//i.test(args.path)) return { path: args.path, external: true };\n"
+            "          if (args.path.startsWith('./') || args.path.startsWith('../') || args.path.startsWith('/')) {\n"
+            "            const found = resolveRel(args.importer, args.path);\n"
+            "            if (found) return { path: found, namespace: 'yv' };\n"
+            "            return { errors: [{ text: \"Cannot resolve '\" + args.path + \"' from '\" + args.importer + \"'\" }] };\n"
+            "          }\n"
+            "          const mapped = (args.path === 'react' || args.path.startsWith('react/') || args.path === 'react-dom' || args.path.startsWith('react-dom/'))\n"
+            "            ? 'https://esm.sh/' + args.path.replace(/^react(?=\\/|$)/, 'react@18.3.1').replace(/^react-dom(?=\\/|$)/, 'react-dom@18.3.1')\n"
+            "            : 'https://esm.sh/' + args.path;\n"
+            "          return { path: mapped, external: true };\n"
+            "        });\n"
+            "        build.onLoad({ filter: /.*/, namespace: 'yv' }, async (args) => ({\n"
+            "          contents: await fetchSrc(args.path),\n"
+            "          loader: loaderFor(args.path),\n"
+            "        }));\n"
+            "      },\n"
+            "    };\n"
+            "    const res = await esbuild.build({ entryPoints: [ENTRY], bundle: true, format: 'esm', jsx: 'automatic', target: ['es2020'], write: false, plugins: [vfsPlugin] });\n"
+            "    const cssFile = res.outputFiles.find((f) => f.path.endsWith('.css'));\n"
+            "    if (cssFile && cssFile.text) {\n"
+            "      const st = document.createElement('style');\n"
+            "      st.textContent = cssFile.text;\n"
+            "      document.head.appendChild(st);\n"
+            "    }\n"
+            "    const jsFile = res.outputFiles.find((f) => f.path.endsWith('.js') || !f.path.endsWith('.css'));\n"
+            "    if (jsFile && jsFile.text) {\n"
+            "      const blobUrl = URL.createObjectURL(new Blob([jsFile.text], { type: 'text/javascript' }));\n"
+            "      await import(blobUrl);\n"
+            "    }\n"
+            "  } catch (err) {\n"
+            "    showBuildErr(err && err.message ? err.message : String(err));\n"
+            "  }\n"
+            "})();\n"
+            "</script>"
+        )
+        if ts_script_match:
+            raw_html = raw_html[: ts_script_match.start()] + ts_boot_script + raw_html[ts_script_match.end() :]
+        elif re.search(r"</body>", raw_html, flags=re.IGNORECASE):
+            raw_html = re.sub(r"</body>", lambda _: f"{ts_boot_script}\n</body>", raw_html, count=1, flags=re.IGNORECASE)
+        else:
+            raw_html += "\n" + ts_boot_script
+
+    # Only auto-link omitted root .js files when index.html has NO local <script src=...> AND project isn't TS/JSX.
+    # Blindly auto-injecting root .js files as classic scripts crashes ES6 module imports (export/import) and Web Workers!
+    has_local_script = bool(re.search(r'<script\b[^>]*\bsrc=["\'](?!https?://|//)[^"\']+["\']', raw_html, flags=re.IGNORECASE))
     js_injections: list[str] = []
-    for pf in project_files:
-        p_name = str(pf.get("path") or "")
-        if p_name.endswith(".js") and p_name != "app.js" and "/" not in p_name:
-            if p_name not in raw_html:
-                safe_src = html_lib.escape(quote(p_name, safe=""), quote=True)
-                js_injections.append(f'<script src="{safe_src}" defer></script>')
+    if not has_local_script and not ts_files:
+        for pf in project_files:
+            p_name = str(pf.get("path") or "")
+            if p_name.endswith(".js") and p_name != "app.js" and "/" not in p_name and "worker" not in p_name.lower():
+                if p_name not in raw_html:
+                    safe_src = html_lib.escape(quote(p_name, safe=""), quote=True)
+                    js_injections.append(f'<script src="{safe_src}" defer></script>')
     if js_injections:
         bridge += "\n".join(js_injections) + "\n"
 

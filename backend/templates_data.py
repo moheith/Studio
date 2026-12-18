@@ -136,7 +136,8 @@ const scoreEl = document.getElementById('score');
 const bestEl = document.getElementById('best');
 const startBtn = document.getElementById('btn-start');
 
-let W = 0, H = 0, running = false, score = 0, best = Number(localStorage.getItem('yulya_best') || 0);
+let W = 0, H = 0, running = false, score = 0, best = 0;
+try { best = Number(localStorage.getItem('yulya_best') || 0) || 0; } catch (_) {}
 bestEl.textContent = best;
 const keys = {};
 let player = { x: 200, y: 200, r: 14 };
@@ -192,7 +193,7 @@ function startGame() {
 function endGame() {
   running = false;
   beep(150, 0.28, 'sawtooth');
-  if (score > best) { best = score; localStorage.setItem('yulya_best', String(best)); bestEl.textContent = best; }
+  if (score > best) { best = score; try { localStorage.setItem('yulya_best', String(best)); } catch (_) {} bestEl.textContent = best; }
   if (window.YulyaSDK) window.YulyaSDK.submitScore(score);
   overlay.querySelector('h1').textContent = 'GAME OVER — ' + score;
   startBtn.textContent = 'PLAY AGAIN';
