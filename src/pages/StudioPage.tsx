@@ -700,7 +700,7 @@ export default function StudioPage(p: StudioProps) {
         setPaletteOpen((prev) => !prev)
       } else if (e.shiftKey && e.altKey && e.key.toLowerCase() === 'f') {
         e.preventDefault()
-        void formatDocument()
+        void formatDocumentRef.current()
       }
     }
     window.addEventListener('keydown', onKey)
@@ -718,6 +718,24 @@ export default function StudioPage(p: StudioProps) {
       } catch {}
     }
   }, [p.currentProjectId])
+
+  // Dispose stale Monaco models when files are deleted or renamed out of the project tree
+  useEffect(() => {
+    try {
+      const models = monacoRef.current?.editor?.getModels?.()
+      if (!Array.isArray(models) || models.length === 0) return
+      const pidPrefix = `/${encodeURI(p.currentProjectId || 'local')}/`
+      const activeUris = new Set(
+        p.tree.map((f) => `/${encodeURI(`${p.currentProjectId || 'local'}/${f.name}`)}`)
+      )
+      for (const m of models) {
+        const uriPath = String(m?.uri?.path || '')
+        if (uriPath.startsWith(pidPrefix) && !activeUris.has(uriPath)) {
+          try { m.dispose() } catch {}
+        }
+      }
+    } catch {}
+  }, [p.tree, p.currentProjectId])
 
   // Jump to exact line in Monaco when navigating from Search in Files
   useEffect(() => {
@@ -1393,7 +1411,15 @@ export default function StudioPage(p: StudioProps) {
               postToPreview({ type: 'yulya:simulate-input', inputKind: 'mousemove', selector: action.selector, text: action.text, label: action.label, x: targetX, y: targetY })
               await sleep(160)
 
-              if (actKind !== 'move') {
+              if (actKind === 'down') {
+                setAiCursor(prev => ({ ...prev, clicking: true, label: action.label || 'Mouse down' }))
+                postToPreview({ type: 'yulya:simulate-input', inputKind: 'mousedown', selector: action.selector, text: action.text, label: action.label, x: targetX, y: targetY, button: btnCode })
+                await sleep(100)
+              } else if (actKind === 'up') {
+                postToPreview({ type: 'yulya:simulate-input', inputKind: 'mouseup', selector: action.selector, text: action.text, label: action.label, x: targetX, y: targetY, button: btnCode })
+                setAiCursor(prev => ({ ...prev, clicking: false }))
+                await sleep(80)
+              } else if (actKind !== 'move') {
                 setAiCursor(prev => ({ ...prev, clicking: true, label: action.label || 'Click' }))
                 postToPreview({ type: 'yulya:simulate-input', inputKind: 'mousedown', selector: action.selector, text: action.text, label: action.label, x: targetX, y: targetY, button: btnCode })
                 await sleep(110)
@@ -2056,15 +2082,16 @@ export default function StudioPage(p: StudioProps) {
     window.addEventListener('mouseup', up)
   }
 
-  // Format document action
+  // Format document action (reads live propsRef so Shift+Alt+F never captures a stale file!)
   const formatDocument = async () => {
+    const cur = propsRef.current
     const value = editorRef.current?.getValue() ?? ''
-    if (p.activeFile.toLowerCase().endsWith('.json')) {
+    if (cur.activeFile.toLowerCase().endsWith('.json')) {
       try {
-        p.handleEditor(JSON.stringify(JSON.parse(value), null, 2))
-        p.notify('JSON formatted')
+        cur.handleEditor(JSON.stringify(JSON.parse(value), null, 2))
+        cur.notify('JSON formatted')
       } catch {
-        p.notify('JSON syntax error: cannot format')
+        cur.notify('JSON syntax error: cannot format')
       }
       return
     }
@@ -2072,14 +2099,16 @@ export default function StudioPage(p: StudioProps) {
     if (formatter) {
       try {
         await formatter.run()
-        p.notify('Document formatted')
+        cur.notify('Document formatted')
       } catch {
-        p.notify('Formatting completed')
+        cur.notify('Formatting completed')
       }
     } else {
-      p.notify('Formatting completed')
+      cur.notify('Formatting completed')
     }
   }
+  const formatDocumentRef = useRef(formatDocument)
+  formatDocumentRef.current = formatDocument
 
   // Interactive Terminal Command Execution
   const handleTerminalSubmit = (e: React.FormEvent) => {
@@ -2789,7 +2818,13 @@ export default function StudioPage(p: StudioProps) {
                 </p>
                 <div className="vsc-assets-list">
                   {assetFiles.map(asset => (
-                    <div key={asset.name} className="vsc-asset-card">
+                    <div
+                      key={asset.name}
+                      className="vsc-asset-card"
+                      style={{ cursor: 'pointer' }}
+                      onClick={() => openFileTab(asset.name)}
+                      title={`Preview ${asset.name}`}
+                    >
                       <div className="asset-icon-preview">
                         <FileIcon name={asset.name} />
                       </div>
@@ -2801,7 +2836,8 @@ export default function StudioPage(p: StudioProps) {
                         <button
                           className="vsc-tool-btn"
                           title="Copy Asset Path"
-                          onClick={() => {
+                          onClick={(e) => {
+                            e.stopPropagation()
                             navigator.clipboard?.writeText(asset.name)
                             p.notify(`Copied "${asset.name}"`)
                           }}
@@ -2811,7 +2847,8 @@ export default function StudioPage(p: StudioProps) {
                         <button
                           className="vsc-tool-btn"
                           title="Delete Asset"
-                          onClick={() => {
+                          onClick={(e) => {
+                            e.stopPropagation()
                             if (window.confirm(`Delete ${asset.name}?`)) {
                               p.deleteProjectFile(asset.name)
                             }
@@ -2968,7 +3005,13 @@ export default function StudioPage(p: StudioProps) {
                   type="button"
                   className="vsc-tool-btn"
                   style={{ width: 'auto', height: 20, padding: '0 8px', marginRight: 8, fontSize: 11, whiteSpace: 'nowrap', flexShrink: 0, border: '1px solid rgba(148,163,184,0.25)', borderRadius: 5 }}
-                  onClick={() => setSvgCodeMode((v) => !v)}
+                  onClick={async () => {
+                    if (svgCodeMode && p.onFlushDirtyFiles && p.dirtyFiles && p.dirtyFiles.size > 0) {
+                      try { await p.onFlushDirtyFiles() } catch {}
+                      p.setPreviewKey((v) => v + 1)
+                    }
+                    setSvgCodeMode((v) => !v)
+                  }}
                   title={svgCodeMode ? 'Switch to Visual SVG Preview' : 'Edit SVG XML Code'}
                 >
                   {svgCodeMode ? 'Visual Preview' : 'Edit SVG'}
@@ -2989,7 +3032,8 @@ export default function StudioPage(p: StudioProps) {
                 />
               ) : p.activeFile ? (
                 <Editor
-                  path={`${p.currentProjectId || 'local'}/${p.activeFile}`}
+                  path={`file:///${encodeURI(`${p.currentProjectId || 'local'}/${p.activeFile}`)}`}
+                  keepCurrentModel={true}
                   height="100%"
                   language={p.language}
                   theme="vs-dark"

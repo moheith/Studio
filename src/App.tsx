@@ -28,7 +28,7 @@ import SetupProfilePage from './pages/SetupProfilePage'
 import StudioBootLoader from './components/StudioBootLoader'
 import StudioShowcase from './components/StudioShowcase'
 import ProfileMenu from './components/ProfileMenu'
-import type { Game, FileEntry, Page, User, ChatMessage } from './types'
+import type { Game, FileEntry, Page, User, ChatMessage, ChatToolAction } from './types'
 
 const Hero3DCanvas = lazy(() => import('./components/Hero3DCanvas'))
 function projectToGame(value: Record<string, unknown>): Game {
@@ -330,13 +330,22 @@ export default function App() {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
         event.preventDefault()
         if (!currentProjectId || !activeFile) { setToast('Open a project file before saving'); return }
+        // Never overwrite binary assets (PNG/WAV/GLB/fonts) with an empty string!
+        if (!TEXT_FILE_EXT_RE.test(activeFile) || code[activeFile] === undefined) {
+          if (dirtyFilesRef.current.size > 0) {
+            void flushDirtyFiles(currentProjectId).then(() => { setPreviewKey(value => value + 1); setToast('Project saved') })
+          } else {
+            setToast('Binary assets are already saved')
+          }
+          return
+        }
         const existingTimer = saveTimersRef.current.get(activeFile)
         if (existingTimer) {
           window.clearTimeout(existingTimer)
           saveTimersRef.current.delete(activeFile)
         }
         setSaveState('Saving…')
-        saveFile(currentProjectId, activeFile, code[activeFile] ?? '').then(() => { setSaveState('Saved'); setDirtyFiles(prev => { const next = new Set(prev); next.delete(activeFile); return next }); setPreviewKey(value => value + 1); setToast('Project saved') }).catch(error => { setSaveState('Save failed'); setToast(error instanceof Error ? error.message : 'Could not save project') })
+        saveFile(currentProjectId, activeFile, code[activeFile]).then(() => { setSaveState('Saved'); setDirtyFiles(prev => { const next = new Set(prev); next.delete(activeFile); return next }); setPreviewKey(value => value + 1); setToast('Project saved') }).catch(error => { setSaveState('Save failed'); setToast(error instanceof Error ? error.message : 'Could not save project') })
       }
       if (event.key === 'Escape') { setModal(null); setMobileNav(false) }
     }
@@ -462,6 +471,7 @@ export default function App() {
 
     try {
       let answer = ''
+      let anyFileMutated = false
       const toolsUsed: Array<{ name: string; path: string }> = []
       const syncChangedFiles = async (paths: string[], deleted: string[]) => {
         if (!currentProjectId) return
@@ -530,6 +540,7 @@ export default function App() {
           } : m))
         }
         if (event.type === 'files_changed') {
+          anyFileMutated = true
           const changedPaths: string[] = Array.isArray(event.data?.paths) ? event.data.paths : []
           const deletedPaths: string[] = Array.isArray(event.data?.deleted) ? event.data.deleted : []
           await syncChangedFiles(changedPaths, deletedPaths)
@@ -642,13 +653,15 @@ export default function App() {
           return
         }
       }
-      if (toolsUsed.length > 0) {
+      if (anyFileMutated) {
         const current = await api<{ files: Array<{ path: string }> }>(`/api/projects/${currentProjectId}/files`)
+        const textFiles = current.files.filter(f => TEXT_FILE_EXT_RE.test(f.path))
+        const fetched = await Promise.all(
+          textFiles.map(f => getFile(currentProjectId, f.path).then(res => ({ path: f.path, content: res.content })).catch(() => null))
+        )
         const nextCode: Record<string, string> = {}
-        for (const file of current.files) {
-          if (TEXT_FILE_EXT_RE.test(file.path)) {
-            nextCode[file.path] = (await getFile(currentProjectId, file.path)).content
-          }
+        for (const item of fetched) {
+          if (item) nextCode[item.path] = item.content
         }
         setCode(nextCode)
         setDirtyFiles(new Set())
@@ -849,6 +862,10 @@ export default function App() {
     const raw = typeof explicitName === 'string' ? explicitName : newFileName
     const name = raw.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim()
     if (!name || name.includes('..') || !SUPPORTED_FILE_EXT_RE.test(name)) { notify('Use a supported browser file name'); return }
+    if (!TEXT_FILE_EXT_RE.test(name)) {
+      notify('Use Upload Asset for binary images, audio, fonts, or 3D models')
+      return
+    }
     setTree((items) => items.some((file) => file.name === name) ? items : [...items, { name, kind: 'file', language: inferMonacoLanguage(name) }])
     setCode((files) => ({ ...files, [name]: files[name] ?? '' }))
     setActiveFile(name)
@@ -913,7 +930,7 @@ export default function App() {
       setOpenFiles((tabs) => tabs.map(t => movedMap.get(t) ?? t))
       setActiveFile((curr) => movedMap.get(curr) ?? curr)
       setPreviewKey((v) => v + 1)
-      notify(isFolder ? `Moved folder to ${clean}` : `Renamed to ${clean}`)
+      if (!isFolder) notify(`Renamed to ${clean}`)
     } catch (error) {
       notify(error instanceof Error ? error.message : 'Could not rename file')
       throw error
@@ -925,8 +942,21 @@ export default function App() {
       notify('index.html is required for every game project and cannot be deleted')
       return
     }
+    // Cancel any pending debounced autosave so deleting never resurrects the file 600ms later
+    const pendingTid = saveTimersRef.current.get(filePath)
+    if (pendingTid) {
+      window.clearTimeout(pendingTid)
+      saveTimersRef.current.delete(filePath)
+    }
     try {
       await deleteFile(currentProjectId, filePath)
+      setDirtyFiles((prev) => {
+        if (!prev.has(filePath)) return prev
+        const next = new Set(prev)
+        next.delete(filePath)
+        if (next.size === 0) setSaveState('Saved')
+        return next
+      })
       setTree((items) => items.filter((f) => f.name !== filePath))
       setCode((files) => {
         const copy = { ...files }
@@ -948,7 +978,15 @@ export default function App() {
     if (!currentProjectId) { notify('Open a saved project before uploading assets'); return }
     try {
       const result = await uploadAsset(currentProjectId, file)
-      setTree(items => items.some(item => item.name === result.path) ? items : [...items, { name: result.path, kind: 'file', language: 'javascript' }])
+      if (result.etag) seedFileEtag(currentProjectId, result.path, result.etag)
+      setTree(items => items.some(item => item.name === result.path) ? items : [...items, { name: result.path, kind: 'file', language: inferMonacoLanguage(result.path) }])
+      // If uploading a text-editable asset like .svg, refresh code cache so Edit SVG never shows stale content
+      if (TEXT_FILE_EXT_RE.test(result.path)) {
+        try {
+          const textRes = await getFile(currentProjectId, result.path)
+          setCode(prev => ({ ...prev, [result.path]: textRes.content }))
+        } catch {}
+      }
       setPreviewKey(value => value + 1); notify(`Uploaded ${result.path}`)
     } catch (error) { notify(error instanceof Error ? error.message : 'Could not upload asset') }
   }
@@ -964,7 +1002,7 @@ export default function App() {
       setSaveState('Saved')
 
       // 1. Concurrently fetch AI chat history in the background so it never stalls editor booting
-      const historyPromise = api<{ conversations: Array<{ id: string; prompt: string; response: string; error?: string; status?: string; thought?: string; model?: string; created_at: number; telemetry?: any; grounding?: any; media?: any[]; tools?: string[] }> }>(`/api/projects/${id}/ai/history`).catch(() => ({ conversations: [] }))
+      const historyPromise = api<{ conversations: Array<{ id: string; prompt: string; response: string; error?: string; status?: string; thought?: string; model?: string; created_at: number; telemetry?: any; grounding?: any; media?: any[]; tools?: ChatToolAction[] }> }>(`/api/projects/${id}/ai/history`).catch(() => ({ conversations: [] }))
 
       let loaded: Record<string, string> = {}
       let treeList: FileEntry[] = []
@@ -1008,14 +1046,17 @@ export default function App() {
       }
 
       // Immediately activate project state
+      const isSameProject = currentProjectIdRef.current === id
+      const treePathSet = new Set(treeList.map(f => f.name))
       setCurrentProjectId(id)
       setCurrentGame(meta)
       setCode(loaded)
       setTree(treeList)
-      const firstFile = Object.keys(loaded)[0] || 'index.html'
-      setActiveFile(prev => loaded[prev] !== undefined ? prev : firstFile)
+      const firstFile = Object.keys(loaded)[0] || treeList[0]?.name || 'index.html'
+      setActiveFile(prev => (isSameProject && treePathSet.has(prev)) ? prev : firstFile)
       setOpenFiles(prev => {
-        const valid = prev.filter(f => loaded[f] !== undefined)
+        if (!isSameProject) return Object.keys(loaded).slice(0, 5)
+        const valid = prev.filter(f => treePathSet.has(f))
         return valid.length ? valid : Object.keys(loaded).slice(0, 5)
       })
 

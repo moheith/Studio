@@ -60,6 +60,7 @@ from backend.ai_providers import (
     gemini_declarations_to_canonical,
     list_providers_summary,
     parse_provider_model,
+    resolve_user_provider_key,
 )
 from backend.security import (
     ALLOWED_EXTENSIONS,
@@ -1586,9 +1587,9 @@ async def ai_providers(user: dict[str, Any] = Depends(current_user)):
 async def ai_agents(user: dict[str, Any] = Depends(current_user)):
     """List available specialist sub-agents, connected providers, and live chat models for agent orchestration."""
     live_rows: list[dict[str, Any]] = []
-    if user.get("api_key_ciphertext"):
+    key = resolve_user_provider_key(user, "gemini", key_cipher.decrypt)
+    if key:
         try:
-            key = await gemini_key(user)
             async with httpx.AsyncClient(timeout=12.0) as client:
                 live_rows = await fetch_all_chat_models(key, GEMINI_API_BASE, client=client)
         except Exception as exc:
@@ -1915,8 +1916,9 @@ async def rename_project_path(
                 upsert=True,
             )
             moved_out.append({"old_path": row["path"], "new_path": target_p, "etag": etag})
+        new_targets = {target_p for _, target_p in plan}
         for row, target_p in plan:
-            if row["path"] != target_p:
+            if row["path"] not in new_targets:
                 await store.collection("files").delete_one({"project_id": pid, "path": row["path"]})
         if plan:
             await store.collection("projects").update_one({"id": pid}, {"$set": {"updated_at": now}})
@@ -3219,7 +3221,10 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                         await record_conversation_turn_complete(
                             user["id"], pid, turn_id, "".join(response_text) or f"Error: {final_err}",
                             thought_text="".join(thought_text), status="error", telemetry=telemetry_payload,
-                            grounding=turn_grounding if (turn_grounding["queries"] or turn_grounding["sources"]) else None, error=final_err,
+                            grounding=turn_grounding if (turn_grounding["queries"] or turn_grounding["sources"]) else None,
+                            media=turn_media or None,
+                            tools=turn_tools or None,
+                            error=final_err,
                         )
                         await record_user_token_usage(user["id"], total_turn_tokens, sum(m["input_tokens"] for m in telemetry_models), sum(m["output_tokens"] for m in telemetry_models))
                         yield "event: telemetry\ndata: " + json.dumps(telemetry_payload) + "\n\n"
@@ -3463,15 +3468,18 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 new_rel = files_store._relative(str(args.get("new_path") or ""))
                                 if old_rel == "index.html":
                                     raise HTTPException(400, "Cannot rename index.html")
-                                raw_bytes = await project_file_content(project, old_rel)
-                                new_etag = await persist_project_file(project, new_rel, raw_bytes, None, enforce_etag=False)
-                                await remove_project_file(project, old_rel, baseline_etags.get(old_rel), enforce_etag=bool(baseline_etags.get(old_rel)))
-                                baseline_etags.pop(old_rel, None)
-                                baseline_etags[new_rel] = new_etag
-                                result = {"renamed": old_rel, "to": new_rel}
-                                turn_tools.append({"name": "rename_file", "path": f"{old_rel} → {new_rel}"})
-                                yield "event: tool\ndata: " + json.dumps({"name": "rename_file", "path": new_rel, "old_path": old_rel}) + "\n\n"
-                                yield "event: files_changed\ndata: " + json.dumps({"paths": [new_rel], "deleted": [old_rel]}) + "\n\n"
+                                if old_rel == new_rel:
+                                    result = {"renamed": old_rel, "to": new_rel, "unchanged": True}
+                                else:
+                                    raw_bytes = await project_file_content(project, old_rel)
+                                    new_etag = await persist_project_file(project, new_rel, raw_bytes, None, enforce_etag=False)
+                                    await remove_project_file(project, old_rel, baseline_etags.get(old_rel), enforce_etag=bool(baseline_etags.get(old_rel)))
+                                    baseline_etags.pop(old_rel, None)
+                                    baseline_etags[new_rel] = new_etag
+                                    result = {"renamed": old_rel, "to": new_rel}
+                                    turn_tools.append({"name": "rename_file", "path": f"{old_rel} → {new_rel}"})
+                                    yield "event: tool\ndata: " + json.dumps({"name": "rename_file", "path": new_rel, "old_path": old_rel}) + "\n\n"
+                                    yield "event: files_changed\ndata: " + json.dumps({"paths": [new_rel], "deleted": [old_rel]}) + "\n\n"
                             elif name == "generate_image_asset":
                                 rel = files_store._relative(str(args.get("path") or "assets/generated.png"))
                                 if Path(rel).suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:

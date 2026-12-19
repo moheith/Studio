@@ -4,8 +4,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
+import io
 import json
 import tempfile
+import wave
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,6 +18,8 @@ from cryptography.fernet import Fernet
 
 from backend import app as service
 from backend.ai_tools import (
+    _ensure_wav_bytes,
+    _is_public_ip,
     analyze_project_diagnostics,
     apply_search_replace,
     build_thinking_config,
@@ -29,7 +33,7 @@ from backend.ai_providers import (
     format_tools_for_provider,
     parse_provider_model,
 )
-from backend.security import KeyCipher, safe_relative_path
+from backend.security import KeyCipher, build_sandbox_bridge_html, safe_relative_path
 
 
 class CapturingMockClient:
@@ -65,6 +69,19 @@ class CapturingMockClient:
 
     async def post(self, url, **kwargs):
         CapturingMockClient.last_requests.append({"url": url, "json": copy.deepcopy(kwargs.get("json"))})
+        if CapturingMockClient.mode == "tts_fallback_pcm":
+            if url.endswith("/interactions"):
+                return httpx.Response(404, json={"error": {"message": "Interactions TTS unavailable"}})
+            if url.endswith(":generateContent") and "tts" in url:
+                raw_pcm = b"\x00\x01\xff\x7f" * 120  # 480 bytes of raw 16-bit L16 PCM (no RIFF header)
+                pcm_b64 = base64.b64encode(raw_pcm).decode()
+                return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "audio/L16;codec=pcm;rate=24000", "data": pcm_b64}}]}}]})
+        if CapturingMockClient.mode == "image_fallback_gc":
+            if url.endswith("/interactions"):
+                return httpx.Response(404, json={"error": {"message": "Interactions endpoint unavailable"}})
+            if url.endswith(":generateContent"):
+                png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\ngc-fallback-png").decode()
+                return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": png_b64}}]}}]})
         if CapturingMockClient.mode == "tts_fallback_gc":
             if url.endswith("/interactions"):
                 return httpx.Response(400, json={"error": {"message": "Interactions TTS schema unsupported on key"}})
@@ -887,3 +904,86 @@ async def test_nano_banana_3_transparent_tts_fallback_max_tokens_and_files_chang
     # Must end with [..., 'model', 'user'] — never ['user', 'user']!
     assert roles[-2:] == ["model", "user"]
     assert "Part 1 of the game code..." in json.dumps(second_contents[-2])
+
+
+@pytest.mark.asyncio
+async def test_deep_audit_regressions_pcm_wav_image_gc_nested_move_and_diagnostics(clients):
+    app_client, _, _ = clients
+
+    # 1. Raw L16 PCM from Gemini TTS :generateContent is automatically wrapped in a real, playable 24kHz WAV RIFF header
+    CapturingMockClient.mode = "tts_fallback_pcm"
+    CapturingMockClient.last_requests = []
+    wav_bytes, wav_mime = await service.generate_tts_gemini("AIzaKey", service.GEMINI_API_BASE, "Ready!", "Kore", "bright")
+    assert wav_mime == "audio/wav"
+    assert wav_bytes[:4] == b"RIFF" and wav_bytes[8:12] == b"WAVE"
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 24000
+        assert wf.getnframes() == 240
+    # Already-valid RIFF WAV stays intact
+    unchanged_bytes, unchanged_mime = _ensure_wav_bytes(wav_bytes, "audio/wav")
+    assert unchanged_bytes == wav_bytes and unchanged_mime == "audio/wav"
+
+    # 2. Nano Banana image generation falls back to standard :generateContent when /interactions returns 404
+    CapturingMockClient.mode = "image_fallback_gc"
+    CapturingMockClient.last_requests = []
+    gc_img, gc_mime = await service.generate_image_nano_banana("AIzaKey", service.GEMINI_API_BASE, "space ship", transparent=True, aspect_ratio="1:1")
+    assert gc_img.startswith(b"\x89PNG") and b"gc-fallback-png" in gc_img and gc_mime == "image/png"
+    gc_reqs = [r for r in CapturingMockClient.last_requests if ":generateContent" in r["url"]]
+    assert len(gc_reqs) == 1
+    assert gc_reqs[0]["json"]["generationConfig"]["imageConfig"]["background"] == "transparent"
+    assert gc_reqs[0]["json"]["generationConfig"]["imageConfig"]["aspectRatio"] == "1:1"
+
+    # 3. Nested folder move into parent (assets/sub -> assets when assets/sub/a.png AND assets/sub/sub/a.png exist) MUST NOT delete inner file!
+    auth = await _signup_user(app_client, "nested_move@test.dev", username="nested_move")
+    proj = (await app_client.post("/api/projects", headers=auth["headers"], json={"title": "Nested Move", "visibility": "private"})).json()["project"]
+    pid = proj["id"]
+    outer_png = b"\x89PNG\r\n\x1a\nOUTER_FILE_BYTES"
+    inner_png = b"\x89PNG\r\n\x1a\nINNER_FILE_BYTES"
+    assert (await app_client.put(f"/api/projects/{pid}/assets/assets/sub/a.png", headers={**auth["headers"], "Content-Type": "image/png"}, content=outer_png)).status_code == 200
+    assert (await app_client.put(f"/api/projects/{pid}/assets/assets/sub/sub/a.png", headers={**auth["headers"], "Content-Type": "image/png"}, content=inner_png)).status_code == 200
+    mv = await app_client.post(
+        f"/api/projects/{pid}/files/rename",
+        headers=auth["headers"],
+        json={"old_path": "assets/sub", "new_path": "assets", "is_folder": True},
+    )
+    assert mv.status_code == 200
+    assert (await app_client.get(f"/api/projects/{pid}/files/assets/a.png")).content == outer_png
+    assert (await app_client.get(f"/api/projects/{pid}/files/assets/sub/a.png")).content == inner_png
+    assert (await app_client.get(f"/api/projects/{pid}/files/assets/sub/sub/a.png")).status_code == 404
+
+    # 4. Static diagnostics MUST NOT false-positive on comments/strings containing "from './...'"
+    clean_diag = analyze_project_diagnostics(
+        {
+            "index.html": '<script type="module" src="app.js"></script>',
+            "app.js": 'import React from "react";\n// copied from "./missing.png"\n/* from "./also-missing.js" */\nexport const msg = "back from \'./nowhere\'";\n',
+        },
+        ["index.html", "app.js"],
+    )
+    assert clean_diag["ok"] is True and clean_diag["error_count"] == 0
+
+    # Real broken dynamic import still caught cleanly
+    dyn_diag = analyze_project_diagnostics(
+        {"index.html": '<script type="module" src="app.js"></script>', "app.js": "async function load() { return import('./ghost.js'); }\n"},
+        ["index.html", "app.js"],
+    )
+    assert dyn_diag["ok"] is False and any("ghost.js" in i["message"] for i in dyn_diag["issues"])
+
+    # 5. SSRF _is_public_ip blocks CGNAT (100.64.0.1) & IPv4-mapped IPv6 loopback/metadata while allowing public IPs
+    assert _is_public_ip("100.64.0.1") is False
+    assert _is_public_ip("::ffff:127.0.0.1") is False
+    assert _is_public_ip("::ffff:169.254.169.254") is False
+    assert _is_public_ip("8.8.8.8") is True
+    assert _is_public_ip("2606:4700:4700::1111") is True
+
+    # 6. Plain JS project with a .d.ts or unused .ts helper alongside <script src="app.js"> is NOT hijacked by TS runtime
+    plain_html = build_sandbox_bridge_html(
+        {"title": "Plain JS", "description": "Test", "username": "dev"},
+        '<!doctype html><html><head></head><body><script src="app.js"></script></body></html>',
+        "https://play.yulya.me/dev/plain/",
+        "https://studio.yulya.me",
+        [{"path": "index.html"}, {"path": "app.js"}, {"path": "types.d.ts"}],
+    )
+    assert 'data-yulya-ts-runtime="1"' not in plain_html
+    assert '<script src="app.js"></script>' in plain_html

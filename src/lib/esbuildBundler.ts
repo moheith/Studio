@@ -8,17 +8,28 @@ import type * as EsbuildTypes from 'esbuild-wasm'
 
 let esbuildInitPromise: Promise<typeof EsbuildTypes> | null = null
 
-const ESBUILD_WASM_URL = 'https://cdn.jsdelivr.net/npm/esbuild-wasm@0.28.2/esbuild.wasm'
+const FALLBACK_ESBUILD_VERSION = '0.28.2'
 
 export function projectNeedsTranspile(files: Record<string, string>): boolean {
-  return Object.keys(files).some((name) => /\.(tsx|ts|jsx)$/i.test(name))
+  const tsPaths = Object.keys(files).filter((name) => /\.(tsx|ts|jsx)$/i.test(name) && !/\.d\.ts$/i.test(name))
+  if (tsPaths.length === 0) return false
+  const indexHtml = files['index.html'] || ''
+  if (/<script\b[^>]*\bsrc=["'][^"']+\.(?:tsx|ts|jsx)(?:\?[^"']*)?["']/i.test(indexHtml)) {
+    return true
+  }
+  // If index.html already loads a local .js file (and no .ts/.tsx/.jsx script), keep plain JS runtime
+  if (/<script\b[^>]*\bsrc=["'](?!https?:\/\/|\/\/)[^"']+\.m?js(?:\?[^"']*)?["']/i.test(indexHtml)) {
+    return false
+  }
+  return true
 }
 
 async function getEsbuild(): Promise<typeof EsbuildTypes> {
   if (!esbuildInitPromise) {
     esbuildInitPromise = (async () => {
       const mod = await import('esbuild-wasm')
-      await mod.initialize({ wasmURL: ESBUILD_WASM_URL, worker: true })
+      const ver = mod.version || FALLBACK_ESBUILD_VERSION
+      await mod.initialize({ wasmURL: `https://cdn.jsdelivr.net/npm/esbuild-wasm@${ver}/esbuild.wasm`, worker: true })
       return mod
     })().catch((err) => {
       esbuildInitPromise = null
@@ -29,8 +40,9 @@ async function getEsbuild(): Promise<typeof EsbuildTypes> {
 }
 
 function resolveVirtualPath(fromFile: string, specifier: string, files: Record<string, string>): string | null {
-  const baseDir = fromFile.includes('/') ? fromFile.slice(0, fromFile.lastIndexOf('/')) : ''
-  const rawParts = `${baseDir ? baseDir + '/' : ''}${specifier}`.split('/')
+  const isRootRel = specifier.startsWith('/')
+  const baseDir = !isRootRel && fromFile.includes('/') ? fromFile.slice(0, fromFile.lastIndexOf('/')) : ''
+  const rawParts = `${baseDir ? baseDir + '/' : ''}${specifier.replace(/^\//, '')}`.split('/')
   const resolved: string[] = []
   for (const part of rawParts) {
     if (!part || part === '.') continue
@@ -455,13 +467,15 @@ export async function bundleProjectToHtml(files: Record<string, string>, parentO
   const start = performance.now()
   const indexHtml = files['index.html'] || '<!doctype html><html><head><meta charset="UTF-8"></head><body><div id="root"></div></body></html>'
 
-  const scriptTagMatch = indexHtml.match(/<script\b[^>]*src=["']([^"']+\.(?:tsx|ts|jsx))["'][^>]*><\/script>/i)
+  const scriptTagMatch = indexHtml.match(/<script\b[^>]*src=["']([^"']+\.(?:tsx|ts|jsx))(?:\?[^"']*)?["'][^>]*>\s*<\/script>/i)
+  const tsCandidates = Object.keys(files).filter((k) => /\.(tsx|ts|jsx)$/i.test(k) && !/\.d\.ts$/i.test(k)).sort()
   const entryPath =
-    (scriptTagMatch && scriptTagMatch[1].replace(/^\.\//, '')) ||
-    ['main.tsx', 'src/main.tsx', 'index.tsx', 'App.tsx', 'app.ts', 'main.ts'].find((k) => k in files)
+    (scriptTagMatch && scriptTagMatch[1].replace(/^\.?\//, '')) ||
+    ['main.tsx', 'src/main.tsx', 'index.tsx', 'src/index.tsx', 'App.tsx', 'src/App.tsx', 'app.ts', 'main.ts', 'src/main.ts', 'index.ts'].find((k) => k in files) ||
+    tsCandidates[0]
 
   if (!entryPath || !(entryPath in files)) {
-    return { ok: true, html: indexHtml, buildMs: 0 }
+    return { ok: true, html: buildLocalPreviewFallbackHtml(files, parentOrigin, assetBaseUrl), buildMs: 0 }
   }
 
   try {
@@ -477,7 +491,7 @@ export async function bundleProjectToHtml(files: Record<string, string>, parentO
             return { path: args.path, external: true }
           }
           if (args.path.startsWith('./') || args.path.startsWith('../') || args.path.startsWith('/')) {
-            const found = resolveVirtualPath(args.importer, args.path.replace(/^\//, ''), files)
+            const found = resolveVirtualPath(args.importer, args.path, files)
             if (found) return { path: found, namespace: 'yulya-vfs' }
             return { errors: [{ text: `Cannot resolve relative import '${args.path}' from '${args.importer}'` }] }
           }

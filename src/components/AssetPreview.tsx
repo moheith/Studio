@@ -1,14 +1,16 @@
-import { useState } from 'react'
-import { Check, Code2, Copy, FileAudio, FileImage, FileVideo, ZoomIn, ZoomOut } from 'lucide-react'
+import { useEffect, useId, useState } from 'react'
+import { Box, Check, Code2, Copy, Download, FileAudio, FileImage, FileVideo, Type, ZoomIn, ZoomOut } from 'lucide-react'
 import { getFileRawUrl } from '../api'
 
 const IMAGE_EXTS = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.ico']
 const AUDIO_EXTS = ['.mp3', '.wav', '.ogg', '.m4a']
 const VIDEO_EXTS = ['.mp4', '.webm']
+const FONT_EXTS = ['.woff', '.woff2', '.ttf', '.otf']
+const MODEL_EXTS = ['.glb', '.gltf']
 
 export function isPreviewableBinaryAsset(path: string): boolean {
   const lower = path.toLowerCase()
-  return [...IMAGE_EXTS, ...AUDIO_EXTS, ...VIDEO_EXTS].some((e) => lower.endsWith(e))
+  return [...IMAGE_EXTS, ...AUDIO_EXTS, ...VIDEO_EXTS, ...FONT_EXTS, ...MODEL_EXTS].some((e) => lower.endsWith(e))
 }
 
 type AssetPreviewProps = {
@@ -22,13 +24,35 @@ type AssetPreviewProps = {
 export default function AssetPreview({ projectId, path, cacheKey, onEditCode, onNotify }: AssetPreviewProps) {
   const [zoom, setZoom] = useState(1)
   const [copied, setCopied] = useState(false)
+  const fontId = useId().replace(/[^a-zA-Z0-9]/g, '')
   const lower = path.toLowerCase()
   const baseUrl = getFileRawUrl(projectId, path)
   const rawUrl = cacheKey !== undefined ? `${baseUrl}?v=${encodeURIComponent(String(cacheKey))}` : baseUrl
   const isImage = IMAGE_EXTS.some((e) => lower.endsWith(e))
   const isAudio = AUDIO_EXTS.some((e) => lower.endsWith(e))
   const isVideo = VIDEO_EXTS.some((e) => lower.endsWith(e))
+  const isFont = FONT_EXTS.some((e) => lower.endsWith(e))
+  const isModel = MODEL_EXTS.some((e) => lower.endsWith(e))
   const isSvg = lower.endsWith('.svg')
+  const fontFamilyName = `YulyaPreviewFont_${fontId}`
+
+  useEffect(() => {
+    if (!isFont) return
+    let active = true
+    let face: FontFace | null = null
+    try {
+      face = new FontFace(fontFamilyName, `url(${JSON.stringify(rawUrl)})`)
+      face.load().then((loaded) => {
+        if (active) document.fonts.add(loaded)
+      }).catch(() => {})
+    } catch {}
+    return () => {
+      active = false
+      if (face) {
+        try { document.fonts.delete(face) } catch {}
+      }
+    }
+  }, [isFont, fontFamilyName, rawUrl])
 
   const copyPath = () => {
     navigator.clipboard?.writeText(path)
@@ -41,7 +65,7 @@ export default function AssetPreview({ projectId, path, cacheKey, onEditCode, on
     <div style={{ flex: 1, display: 'flex', flexDirection: 'column', height: '100%', background: '#0b0d14', color: '#e2e8f0' }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 16px', borderBottom: '1px solid rgba(148,163,184,0.14)', background: '#11131b' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600 }}>
-          {isImage ? <FileImage size={15} color="#38bdf8" /> : isAudio ? <FileAudio size={15} color="#a78bfa" /> : <FileVideo size={15} color="#f472b6" />}
+          {isImage ? <FileImage size={15} color="#38bdf8" /> : isAudio ? <FileAudio size={15} color="#a78bfa" /> : isVideo ? <FileVideo size={15} color="#f472b6" /> : isFont ? <Type size={15} color="#fbbf24" /> : <Box size={15} color="#34d399" />}
           <span>{path}</span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -57,6 +81,15 @@ export default function AssetPreview({ projectId, path, cacheKey, onEditCode, on
               <button type="button" className="button button-outline button-small" onClick={() => setZoom((z) => Math.min(4, +(z + 0.25).toFixed(2)))} title="Zoom In"><ZoomIn size={13} /></button>
             </>
           )}
+          <a
+            href={rawUrl}
+            download={path.split('/').pop() || 'asset'}
+            className="button button-outline button-small"
+            style={{ textDecoration: 'none' }}
+            title="Download asset"
+          >
+            <Download size={13} /> <span>Download</span>
+          </a>
           <button type="button" className="button button-outline button-small" onClick={copyPath}>
             {copied ? <Check size={13} /> : <Copy size={13} />} <span>Copy path</span>
           </button>
@@ -89,6 +122,31 @@ export default function AssetPreview({ projectId, path, cacheKey, onEditCode, on
         )}
         {isVideo && (
           <video controls src={rawUrl} style={{ maxWidth: '90%', maxHeight: '75vh', borderRadius: 12, boxShadow: '0 16px 48px rgba(0,0,0,0.5)' }} />
+        )}
+        {isFont && (
+          <div style={{ background: '#111522', border: '1px solid rgba(148,163,184,0.2)', borderRadius: 16, padding: 28, width: 'min(560px, 92%)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 16, color: '#fbbf24', fontSize: 12, fontWeight: 600, letterSpacing: '0.06em', textTransform: 'uppercase' }}>
+              <Type size={16} /> Web Font Specimen ({lower.split('.').pop()?.toUpperCase()})
+            </div>
+            <div style={{ fontFamily: `"${fontFamilyName}", system-ui, sans-serif`, fontSize: 32, lineHeight: 1.25, color: '#f8fafc', marginBottom: 14 }}>
+              The quick brown fox jumps over 0123456789!
+            </div>
+            <div style={{ fontFamily: `"${fontFamilyName}", system-ui, sans-serif`, fontSize: 16, lineHeight: 1.6, color: '#94a3b8' }}>
+              ABCDEFGHIJKLMNOPQRSTUVWXYZ · abcdefghijklmnopqrstuvwxyz · SCORE 99,450 · PRESS START
+            </div>
+          </div>
+        )}
+        {isModel && (
+          <div style={{ background: '#111522', border: '1px solid rgba(148,163,184,0.2)', borderRadius: 16, padding: 28, textAlign: 'center', width: 'min(440px, 90%)' }}>
+            <Box size={42} color="#34d399" style={{ marginBottom: 12 }} />
+            <p style={{ marginBottom: 8, fontSize: 15, fontWeight: 600, color: '#f8fafc' }}>{path}</p>
+            <p style={{ marginBottom: 18, fontSize: 13, color: '#94a3b8', lineHeight: 1.5 }}>
+              Binary 3D model ({lower.split('.').pop()?.toUpperCase()}). Load it inside your Three.js or Babylon.js scene via relative path <code style={{ color: '#38bdf8' }}>"{path}"</code>.
+            </p>
+            <button type="button" className="button button-primary button-small" onClick={copyPath}>
+              {copied ? <Check size={13} /> : <Copy size={13} />} <span>Copy Relative Path</span>
+            </button>
+          </div>
         )}
       </div>
     </div>

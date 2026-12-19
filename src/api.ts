@@ -100,6 +100,9 @@ export async function uploadAsset(projectId: string, file: File) {
     const errMessage = payload?.detail || payload?.error?.message || payload?.message || `Could not upload asset (${response.status}: ${response.statusText})`
     throw new Error(errMessage)
   }
+  if (payload?.path && payload?.etag) {
+    fileEtags.set(`${projectId}:${payload.path}`, payload.etag)
+  }
   return payload as { path: string; etag: string; size: number }
 }
 

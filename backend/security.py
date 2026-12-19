@@ -700,17 +700,23 @@ def build_sandbox_bridge_html(
 
     # Live in-sandbox esbuild-wasm boot loader for TypeScript / React / JSX projects served from play.yulya.me!
     # Ensures published Arcade games, New Tab previews, and 24h private preview links run .ts/.tsx/.jsx cleanly.
-    ts_files = sorted(p for p in known_paths if p.lower().endswith((".ts", ".tsx", ".jsx")))
+    ts_files = sorted(
+        p for p in known_paths
+        if p.lower().endswith((".ts", ".tsx", ".jsx")) and not p.lower().endswith(".d.ts")
+    )
     ts_script_re = re.compile(
-        r'<script\b[^>]*\bsrc=["\']([^"\']+\.(?:tsx|ts|jsx))["\'][^>]*>\s*</script>',
+        r'<script\b[^>]*\bsrc=["\']([^"\']+\.(?:tsx|ts|jsx))(?:\?[^"\']*)?["\'][^>]*>\s*</script>',
         re.IGNORECASE,
     )
     ts_script_match = ts_script_re.search(raw_html)
+    has_local_js_script = bool(
+        re.search(r'<script\b[^>]*\bsrc=["\'](?!https?://|//)[^"\']+\.(?:m?js)(?:\?[^"\']*)?["\']', raw_html, flags=re.IGNORECASE)
+    )
     ts_entry = ""
     if ts_script_match:
         ts_entry = ts_script_match.group(1).lstrip("./")
-    elif ts_files:
-        for cand in ("main.tsx", "src/main.tsx", "index.tsx", "App.tsx", "app.ts", "main.ts", "src/index.tsx"):
+    elif ts_files and not has_local_js_script:
+        for cand in ("main.tsx", "src/main.tsx", "index.tsx", "src/index.tsx", "App.tsx", "src/App.tsx", "app.ts", "main.ts", "src/main.ts"):
             if cand in known_paths:
                 ts_entry = cand
                 break
@@ -738,7 +744,8 @@ def build_sandbox_bridge_html(
             "    } catch (_) {}\n"
             "  }\n"
             "  function resolveRel(importer, spec) {\n"
-            "    const dir = importer && importer.includes('/') ? importer.slice(0, importer.lastIndexOf('/')) : '';\n"
+            "    const isRootRel = spec.startsWith('/');\n"
+            "    const dir = (!isRootRel && importer && importer.includes('/')) ? importer.slice(0, importer.lastIndexOf('/')) : '';\n"
             "    const rawParts = (dir ? dir + '/' : '') + spec.replace(/^\\//, '');\n"
             "    const out = [];\n"
             "    for (const part of rawParts.split('/')) {\n"

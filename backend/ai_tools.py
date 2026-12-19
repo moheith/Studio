@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import ipaddress
 import json
 import logging
@@ -10,6 +11,7 @@ import re
 import socket
 import time
 import uuid
+import wave
 from typing import Any
 from urllib.parse import urlparse
 
@@ -267,6 +269,27 @@ def analyze_project_diagnostics(file_texts: dict[str, str], all_paths: list[str]
     # Validate local references & script module compatibility in HTML files
     ref_re = re.compile(r'''<(?:script|link|img|audio|video|source)\b[^>]*\b(?:src|href)=["']([^"']+)["']''', re.IGNORECASE)
     classic_script_re = re.compile(r'''<script(?![^>]*\btype=["']module["'])[^>]*\bsrc=["']([^"']+)["']''', re.IGNORECASE)
+
+    def _resolve_rel_path(base_file: str, ref_spec: str) -> str:
+        raw = ref_spec.split("?", 1)[0].split("#", 1)[0].strip()
+        if not raw:
+            return ""
+        if raw.startswith("/"):
+            raw_parts = raw.lstrip("/").split("/")
+        else:
+            bdir = base_file.rsplit("/", 1)[0] if "/" in base_file else ""
+            raw_parts = (f"{bdir}/{raw}" if bdir else raw).split("/")
+        resolved: list[str] = []
+        for seg in raw_parts:
+            if not seg or seg == ".":
+                continue
+            if seg == "..":
+                if resolved:
+                    resolved.pop()
+            else:
+                resolved.append(seg)
+        return "/".join(resolved)
+
     for p, txt in file_texts.items():
         if not p.lower().endswith((".html", ".htm")):
             continue
@@ -274,12 +297,12 @@ def analyze_project_diagnostics(file_texts: dict[str, str], all_paths: list[str]
             raw_ref = match.group(1).strip()
             if not raw_ref or raw_ref.startswith(("http://", "https://", "//", "data:", "blob:", "#", "mailto:", "javascript:")):
                 continue
-            clean_ref = raw_ref.split("?", 1)[0].split("#", 1)[0].lstrip("./")
+            clean_ref = _resolve_rel_path(p, raw_ref)
             if clean_ref and clean_ref not in path_set:
                 line_no = txt[: match.start()].count("\n") + 1
                 issues.append({"severity": "warning", "path": p, "line": line_no, "message": f"Referenced local asset '{raw_ref}' does not exist in project files."})
         for match in classic_script_re.finditer(txt):
-            ref = match.group(1).strip().split("?", 1)[0].lstrip("./")
+            ref = _resolve_rel_path(p, match.group(1).strip())
             if ref in file_texts:
                 js_body = file_texts[ref]
                 if re.search(r"^\s*(?:import|export)\s+", js_body, re.MULTILINE):
@@ -293,48 +316,51 @@ def analyze_project_diagnostics(file_texts: dict[str, str], all_paths: list[str]
         if open_scripts != close_scripts:
             issues.append({"severity": "error", "path": p, "message": f"Mismatched <script> tags ({open_scripts} open vs {close_scripts} closed)."})
 
-    # Check common JS/TS pitfalls & broken relative ES imports
-    rel_import_re = re.compile(
-        r'''(?:import\s+(?:[\s\S]*?\s+from\s+)?|export\s+[\s\S]*?\s+from\s+|import\s*\(\s*)["'](\.\.?/[^"']+)["']''',
+    # Check common JS/TS pitfalls & broken relative ES imports (line-anchored & comment-stripped to avoid false positives/ReDoS)
+    block_comment_re = re.compile(r"/\*[\s\S]*?\*/")
+    line_comment_re = re.compile(r"(^|[\s;{(])//[^\n]*", re.MULTILINE)
+    static_import_re = re.compile(
+        r'''^\s*(?:import|export)\s+(?:type\s+)?(?:[^;"'\n]{1,320}\s+from\s+)?["'](\.\.?/[^"'\n]+)["']''',
         re.MULTILINE,
+    )
+    dynamic_import_re = re.compile(
+        r'''\bimport\s*\(\s*["'](\.\.?/[^"'\n]+)["']\s*\)''',
     )
     for p, txt in file_texts.items():
         if p.lower().endswith((".js", ".mjs", ".ts", ".tsx", ".jsx")):
             if "document.write(" in txt:
                 issues.append({"severity": "warning", "path": p, "message": "Avoid document.write(); update DOM nodes directly instead."})
-            base_dir = p.rsplit("/", 1)[0] if "/" in p else ""
-            for im in rel_import_re.finditer(txt):
-                spec = im.group(1).split("?", 1)[0].split("#", 1)[0]
-                raw_parts = (f"{base_dir}/{spec}" if base_dir else spec).split("/")
-                resolved_parts: list[str] = []
-                for seg in raw_parts:
-                    if not seg or seg == ".":
+            # Strip comments while preserving newlines so line numbers stay accurate
+            stripped = block_comment_re.sub(lambda m: "\n" * m.group(0).count("\n"), txt)
+            stripped = line_comment_re.sub(lambda m: m.group(1), stripped)
+            seen_imports: set[tuple[int, str]] = set()
+            for regex in (static_import_re, dynamic_import_re):
+                for im in regex.finditer(stripped):
+                    spec = im.group(1).split("?", 1)[0].split("#", 1)[0]
+                    line_no = stripped[: im.start()].count("\n") + 1
+                    key = (line_no, spec)
+                    if key in seen_imports:
                         continue
-                    if seg == "..":
-                        if resolved_parts:
-                            resolved_parts.pop()
-                    else:
-                        resolved_parts.append(seg)
-                cand_base = "/".join(resolved_parts)
-                candidates = [
-                    cand_base,
-                    f"{cand_base}.ts",
-                    f"{cand_base}.tsx",
-                    f"{cand_base}.jsx",
-                    f"{cand_base}.js",
-                    f"{cand_base}.mjs",
-                    f"{cand_base}/index.ts",
-                    f"{cand_base}/index.tsx",
-                    f"{cand_base}/index.js",
-                ]
-                if not any(c in path_set for c in candidates):
-                    line_no = txt[: im.start()].count("\n") + 1
-                    issues.append({
-                        "severity": "error",
-                        "path": p,
-                        "line": line_no,
-                        "message": f"Broken relative import '{spec}' — target file does not exist in project.",
-                    })
+                    seen_imports.add(key)
+                    cand_base = _resolve_rel_path(p, spec)
+                    candidates = [
+                        cand_base,
+                        f"{cand_base}.ts",
+                        f"{cand_base}.tsx",
+                        f"{cand_base}.jsx",
+                        f"{cand_base}.js",
+                        f"{cand_base}.mjs",
+                        f"{cand_base}/index.ts",
+                        f"{cand_base}/index.tsx",
+                        f"{cand_base}/index.js",
+                    ]
+                    if not any(c in path_set for c in candidates):
+                        issues.append({
+                            "severity": "error",
+                            "path": p,
+                            "line": line_no,
+                            "message": f"Broken relative import '{spec}' — target file does not exist in project.",
+                        })
 
     return {
         "ok": not any(i["severity"] == "error" for i in issues),
@@ -390,13 +416,16 @@ def extract_project_outline(file_texts: dict[str, str]) -> dict[str, Any]:
 def _is_public_ip(ip_str: str) -> bool:
     try:
         addr = ipaddress.ip_address(ip_str)
-        return not (
-            addr.is_private
-            or addr.is_loopback
-            or addr.is_link_local
-            or addr.is_multicast
-            or addr.is_reserved
-            or addr.is_unspecified
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+        return bool(
+            addr.is_global
+            and not addr.is_private
+            and not addr.is_loopback
+            and not addr.is_link_local
+            and not addr.is_multicast
+            and not addr.is_reserved
+            and not addr.is_unspecified
         )
     except ValueError:
         return False
@@ -571,6 +600,33 @@ def _extract_interaction_media(data: dict[str, Any], media_kind: str, default_mi
     return None
 
 
+def _ensure_wav_bytes(raw: bytes, mime: str) -> tuple[bytes, str]:
+    """Wrap raw L16 PCM bytes returned by Gemini TTS (:generateContent) in a valid 44-byte RIFF WAV header."""
+    if not raw:
+        return raw, "audio/wav"
+    # Already a real WAV / OGG / MP3 / FLAC container
+    if raw[:4] in (b"RIFF", b"OggS", b"fLaC") or raw[:3] == b"ID3" or raw[:2] == b"\xff\xfb":
+        clean_mime = mime.split(";", 1)[0].strip() if mime else "audio/wav"
+        return raw, (clean_mime if clean_mime.startswith("audio/") else "audio/wav")
+    low_mime = (mime or "").lower()
+    # Gemini REST TTS natively returns raw signed 16-bit little-endian mono PCM (e.g. audio/L16;codec=pcm;rate=24000)
+    rate = 24000
+    rate_match = re.search(r"rate\s*=\s*(\d{4,6})", low_mime)
+    if rate_match:
+        parsed_rate = int(rate_match.group(1))
+        if 8000 <= parsed_rate <= 96000:
+            rate = parsed_rate
+    # Ensure even byte count for 16-bit PCM frames
+    pcm_data = raw if len(raw) % 2 == 0 else raw[:-1]
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(pcm_data)
+    return buf.getvalue(), "audio/wav"
+
+
 async def generate_image_nano_banana(
     api_key: str,
     gemini_api_base: str,
@@ -580,7 +636,7 @@ async def generate_image_nano_banana(
     reference_images: list[tuple[str, bytes]] | None = None,
     transparent: bool = False,
 ) -> tuple[bytes, str]:
-    """Generate or edit PNG/JPEG/WebP sprites (with native Nano Banana 3 transparent alpha support & fallback)."""
+    """Generate or edit PNG/JPEG/WebP sprites (Nano Banana 3 transparent alpha + Interactions & generateContent fallback)."""
     clean_model = normalize_model_id(model) or "gemini-nano-banana-3"
     candidates = list(
         dict.fromkeys(
@@ -588,15 +644,18 @@ async def generate_image_nano_banana(
         )
     )
     input_blocks: list[dict[str, Any]] = []
+    gc_parts: list[dict[str, Any]] = []
     if reference_images:
         for ref_mime, ref_bytes in reference_images[:4]:
+            b64_ref = base64.b64encode(ref_bytes).decode("ascii")
             input_blocks.append(
                 {
                     "type": "image",
                     "mime_type": ref_mime,
-                    "data": base64.b64encode(ref_bytes).decode("ascii"),
+                    "data": b64_ref,
                 }
             )
+            gc_parts.append({"inlineData": {"mimeType": ref_mime, "data": b64_ref}})
     prompt_text = prompt.strip()
     valid_ratio = aspect_ratio.strip() if (aspect_ratio and aspect_ratio.strip() in ALLOWED_IMAGE_ASPECT_RATIOS) else None
     if valid_ratio:
@@ -604,10 +663,12 @@ async def generate_image_nano_banana(
     if transparent:
         prompt_text = f"{prompt_text} (Isolated game sprite on a clean transparent alpha background)"
     input_blocks.append({"type": "text", "text": prompt_text})
+    gc_parts.append({"text": prompt_text})
 
     last_err = "Try again later"
     last_status = 502
     async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=20.0)) as client:
+        # Path A: Interactions REST API
         for idx, cand_model in enumerate(candidates):
             body: dict[str, Any] = {
                 "model": cand_model,
@@ -646,11 +707,46 @@ async def generate_image_nano_banana(
                 last_err = resp.json().get("error", {}).get("message", "") or f"HTTP {resp.status_code}"
             except Exception:
                 last_err = f"HTTP {resp.status_code}"
-            # Cascade on model-not-found / unsupported schema / server error
             if resp.status_code in {400, 404, 422, 500, 503} and idx + 1 < len(candidates):
                 logger.info("Nano Banana fallback from %s (%s) -> %s", cand_model, resp.status_code, candidates[idx + 1])
                 continue
             break
+
+        # Path B: Standard :generateContent native image fallback (supports Nano Banana 3/2.1, 3.1-flash-image, 2.5-flash-image)
+        if last_status in {400, 404, 422, 500, 502, 503}:
+            gc_candidates = list(
+                dict.fromkeys([*candidates, "gemini-3.1-flash-image", "gemini-2.5-flash-image"])
+            )
+            for gc_model in gc_candidates:
+                gen_cfg: dict[str, Any] = {"responseModalities": ["TEXT", "IMAGE"]}
+                img_cfg: dict[str, Any] = {}
+                if valid_ratio:
+                    img_cfg["aspectRatio"] = valid_ratio
+                if transparent and gc_model == "gemini-nano-banana-3":
+                    img_cfg["background"] = "transparent"
+                if img_cfg:
+                    gen_cfg["imageConfig"] = img_cfg
+                gc_body = {
+                    "contents": [{"role": "user", "parts": gc_parts}],
+                    "generationConfig": gen_cfg,
+                }
+                fb_resp = await client.post(
+                    f"{gemini_api_base}/models/{gc_model}:generateContent",
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json=gc_body,
+                )
+                if fb_resp.status_code == 429:
+                    raise HTTPException(429, "Gemini API rate limit reached while generating image")
+                if fb_resp.status_code < 400:
+                    extracted = _extract_interaction_media(fb_resp.json(), "image", "image/png")
+                    if extracted:
+                        return extracted
+                else:
+                    last_status = fb_resp.status_code
+                    try:
+                        last_err = fb_resp.json().get("error", {}).get("message", "") or f"HTTP {fb_resp.status_code}"
+                    except Exception:
+                        last_err = f"HTTP {fb_resp.status_code}"
 
     raise HTTPException(502, f"Image generation failed ({last_status}): {last_err}")
 
@@ -663,7 +759,7 @@ async def generate_tts_gemini(
     style: str = "clear and expressive",
     model: str = "gemini-3.8-flash-tts",
 ) -> tuple[bytes, str]:
-    """Generate WAV voice audio via Gemini TTS Interactions REST API with automatic :generateContent fallback."""
+    """Generate playable WAV voice audio via Gemini TTS Interactions REST API with :generateContent + PCM-to-WAV fallback."""
     clean_model = normalize_model_id(model) or "gemini-3.8-flash-tts"
     safe_voice = re.sub(r"[^A-Za-z0-9_-]", "", voice or "Kore") or "Kore"
     clean_style = (style or "clear and expressive").strip()[:120]
@@ -712,7 +808,7 @@ async def generate_tts_gemini(
         if resp.status_code < 400:
             extracted = _extract_interaction_media(resp.json(), "audio", "audio/wav")
             if extracted:
-                return extracted
+                return _ensure_wav_bytes(extracted[0], extracted[1])
         else:
             last_status = resp.status_code
             try:
@@ -720,8 +816,8 @@ async def generate_tts_gemini(
             except Exception:
                 last_err = f"HTTP {resp.status_code}"
 
-        # Path B: Standard :generateContent AUDIO fallback across TTS models (eliminates schema/model mismatch failures)
-        tts_fallback_models = list(dict.fromkeys([clean_model, "gemini-3.8-flash-tts", "gemini-2.5-flash-preview-tts"]))
+        # Path B: Standard :generateContent AUDIO fallback across TTS models (auto-wraps raw L16 PCM in a valid WAV header!)
+        tts_fallback_models = list(dict.fromkeys([clean_model, "gemini-3.8-flash-tts", "gemini-3.1-flash-tts", "gemini-2.5-flash-preview-tts"]))
         for tts_mod in tts_fallback_models:
             gc_body = {
                 "contents": [
@@ -753,7 +849,7 @@ async def generate_tts_gemini(
             if fb_resp.status_code < 400:
                 extracted = _extract_interaction_media(fb_resp.json(), "audio", "audio/wav")
                 if extracted:
-                    return extracted
+                    return _ensure_wav_bytes(extracted[0], extracted[1])
             else:
                 last_status = fb_resp.status_code
                 try:
