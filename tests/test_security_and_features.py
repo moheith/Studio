@@ -48,6 +48,26 @@ class CapturingMockClient:
 
     async def get(self, url, **kwargs):
         params = kwargs.get("params") or {}
+        if "anthropic.com" in url:
+            if params.get("after_id") == "claude-sonnet-5-5":
+                return httpx.Response(200, json={
+                    "data": [
+                        {"type": "model", "id": "claude-haiku-5-5", "display_name": "Claude Haiku 5.5", "created_at": "2026-09-22T00:00:00Z"},
+                        {"type": "model", "id": "claude-3-7-sonnet-20250219", "display_name": "Claude 3.7 Sonnet", "created_at": "2025-02-19T00:00:00Z"},
+                    ],
+                    "has_more": False,
+                    "first_id": "claude-haiku-5-5",
+                    "last_id": "claude-3-7-sonnet-20250219",
+                })
+            return httpx.Response(200, json={
+                "data": [
+                    {"type": "model", "id": "claude-opus-5-5", "display_name": "Claude Opus 5.5", "created_at": "2026-09-22T00:00:00Z"},
+                    {"type": "model", "id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5", "created_at": "2026-09-22T00:00:00Z"},
+                ],
+                "has_more": True,
+                "first_id": "claude-opus-5-5",
+                "last_id": "claude-sonnet-5-5",
+            })
         if params.get("pageToken") == "page-2":
             return httpx.Response(200, json={
                 "models": [
@@ -69,6 +89,18 @@ class CapturingMockClient:
 
     async def post(self, url, **kwargs):
         CapturingMockClient.last_requests.append({"url": url, "json": copy.deepcopy(kwargs.get("json"))})
+        if "anthropic.com" in url and url.endswith("/messages"):
+            body = kwargs.get("json") or {}
+            model = body.get("model", "claude-sonnet-5-5")
+            return httpx.Response(200, json={
+                "id": "msg_mock_01",
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": [{"type": "text", "text": f"Claude ({model}) specialist review: use fixed-timestep accumulator and clean module split."}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 120, "output_tokens": 45},
+            })
         if CapturingMockClient.mode == "tts_fallback_pcm":
             if url.endswith("/interactions"):
                 return httpx.Response(404, json={"error": {"message": "Interactions TTS unavailable"}})
@@ -107,17 +139,92 @@ class CapturingMockClient:
         CapturingMockClient.last_requests.append({"url": url, "json": copy.deepcopy(kwargs.get("json"))})
         idx = CapturingMockClient.call_index
         CapturingMockClient.call_index += 1
-        return _MockStream(CapturingMockClient.mode, idx)
+        return _MockStream(CapturingMockClient.mode, idx, url=url)
 
 
 class _MockStream:
-    status_code = 200
-    def __init__(self, mode: str, idx: int):
+    def __init__(self, mode: str, idx: int, url: str = ""):
         self.mode = mode
         self.idx = idx
+        self.url = url
+        self.status_code = 529 if (mode == "claude_529_to_gemini_waterfall" and "anthropic.com" in url) else 200
     async def __aenter__(self): return self
     async def __aexit__(self, *args): return None
+    async def aread(self):
+        if self.status_code == 529:
+            return json.dumps({"error": {"type": "overloaded_error", "message": "Anthropic overloaded"}}).encode()
+        return b""
     async def aiter_lines(self):
+        if "anthropic.com" in self.url:
+            if self.mode == "claude_only_antigravity_vision" and self.idx == 0:
+                events = [
+                    {"type": "message_start", "message": {"id": "msg_c0", "role": "assistant", "usage": {"input_tokens": 210, "cache_creation_input_tokens": 50, "output_tokens": 1}}},
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Checking app.js and inspecting live canvas."}},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "CLAUDE_SIG_XYZ789"}},
+                    {"type": "content_block_stop", "index": 0},
+                    {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_edit_1", "name": "edit_file", "input": {}}},
+                    {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": json.dumps({"path": "app.js", "search": "Yulya Studio project ready!", "replace": "Claude Antigravity Active!"})}},
+                    {"type": "content_block_stop", "index": 1},
+                    {"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_vis_2", "name": "inspect_game_screen", "input": {}}},
+                    {"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": '{"device_mode":"desktop"}'}},
+                    {"type": "content_block_stop", "index": 2},
+                    {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 95}},
+                    {"type": "message_stop"},
+                ]
+                for ev in events:
+                    yield f"event: {ev['type']}"
+                    yield "data: " + json.dumps(ev)
+                return
+            if self.mode == "claude_cross_ai_with_gemini" and self.idx == 0:
+                events = [
+                    {"type": "message_start", "message": {"id": "msg_c1", "role": "assistant", "usage": {"input_tokens": 300, "output_tokens": 1}}},
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_nb_1", "name": "generate_image_asset", "input": {}}},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": json.dumps({"path": "assets/claude_sprite.png", "prompt": "cyber cat hero", "transparent": True})}},
+                    {"type": "content_block_stop", "index": 0},
+                    {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_tts_2", "name": "generate_audio_asset", "input": {}}},
+                    {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": json.dumps({"path": "assets/audio/claude_voice.wav", "text": "Mission started!", "voice": "Kore"})}},
+                    {"type": "content_block_stop", "index": 1},
+                    {"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_srch_3", "name": "search_grounding", "input": {}}},
+                    {"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": json.dumps({"query": "WebGL2 instanced rendering"})}},
+                    {"type": "content_block_stop", "index": 2},
+                    {"type": "content_block_start", "index": 3, "content_block": {"type": "tool_use", "id": "toolu_del_4", "name": "delegate_agent_task", "input": {}}},
+                    {"type": "content_block_delta", "index": 3, "delta": {"type": "input_json_delta", "partial_json": json.dumps({"agent_id": "gameplay_engineer", "task": "Verify jump gravity math", "target_model": "gemini"})}},
+                    {"type": "content_block_stop", "index": 3},
+                    {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 110}},
+                    {"type": "message_stop"},
+                ]
+                for ev in events:
+                    yield f"event: {ev['type']}"
+                    yield "data: " + json.dumps(ev)
+                return
+            # Final Claude text reply
+            events = [
+                {"type": "message_start", "message": {"id": "msg_done", "role": "assistant", "usage": {"input_tokens": 180, "output_tokens": 1}}},
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Claude finished and verified everything cleanly!"}},
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 22}},
+                {"type": "message_stop"},
+            ]
+            for ev in events:
+                yield f"event: {ev['type']}"
+                yield "data: " + json.dumps(ev)
+            return
+        if self.mode == "gemini_consults_claude" and self.idx == 0:
+            payload = {
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            {"functionCall": {"name": "list_available_agents", "args": {}}},
+                            {"functionCall": {"name": "delegate_agent_task", "args": {"agent_id": "architect", "task": "Review module layout", "target_model": "anthropic"}}},
+                        ]
+                    }
+                }]
+            }
+            yield "data: " + json.dumps(payload)
+            yield "data: [DONE]"
+            return
         if self.mode == "edit_with_thought_sig" and self.idx == 0:
             payload = {
                 "candidates": [{
@@ -209,7 +316,7 @@ async def clients():
     app_client = httpx.AsyncClient(transport=transport, base_url="http://testserver")
     app_client2 = httpx.AsyncClient(transport=transport, base_url="http://testserver")
     play_client = httpx.AsyncClient(transport=transport, base_url="http://play.testserver")
-    with patch.object(service.httpx, "AsyncClient", CapturingMockClient), patch("backend.ai_tools.httpx.AsyncClient", CapturingMockClient):
+    with patch.object(service.httpx, "AsyncClient", CapturingMockClient), patch("backend.ai_tools.httpx.AsyncClient", CapturingMockClient), patch("backend.ai_providers.httpx.AsyncClient", CapturingMockClient):
         yield app_client, app_client2, play_client
     await app_client.aclose()
     await app_client2.aclose()
@@ -987,3 +1094,218 @@ async def test_deep_audit_regressions_pcm_wav_image_gc_nested_move_and_diagnosti
     )
     assert 'data-yulya-ts-runtime="1"' not in plain_html
     assert '<script src="app.js"></script>' in plain_html
+
+
+@pytest.mark.asyncio
+async def test_claude_only_onboarding_models_streaming_thinking_vision_and_remix(clients):
+    app_client, app_client2, _ = clients
+
+    # 1. Signup WITHOUT Gemini key, connect ONLY Anthropic Claude key
+    claude_auth = await _signup_user(app_client, "claude_solo@test.dev", username="claude_solo", connect_key=False)
+    me_before = (await app_client.get("/api/auth/me")).json()["user"]
+    assert me_before["has_api_key"] is False
+    assert me_before["connected_providers"] == {"gemini": False, "anthropic": False, "openai": False}
+
+    conn = await app_client.post(
+        "/api/keys/anthropic",
+        headers=claude_auth["headers"],
+        json={"api_key": "sk-ant-api03-solo-secret-key-999999"},
+    )
+    assert conn.status_code == 200
+    assert conn.json()["connected"] is True and conn.json()["provider"] == "anthropic"
+    assert conn.json()["total_models"] == 4
+    assert conn.json()["connected_providers"] == {"gemini": False, "anthropic": True, "openai": False}
+
+    # Duplicate Claude key on a second account MUST be rejected with 409!
+    other_auth = await _signup_user(app_client2, "other_claude@test.dev", username="other_claude", connect_key=False)
+    dup = await app_client2.post(
+        "/api/keys/anthropic",
+        headers=other_auth["headers"],
+        json={"api_key": "sk-ant-api03-solo-secret-key-999999"},
+    )
+    assert dup.status_code == 409
+
+    # /api/auth/me & /api/models work 100% natively in Claude-only mode!
+    me_after = (await app_client.get("/api/auth/me")).json()["user"]
+    assert me_after["has_api_key"] is True
+    assert me_after["connected_providers"]["anthropic"] is True and me_after["connected_providers"]["gemini"] is False
+
+    models_res = (await app_client.get("/api/models")).json()
+    assert models_res["connected"] is True
+    assert models_res["models"][0]["id"] == "antigravity-auto"
+    assert models_res["models"][0]["resolved_model"] == "claude-opus-5-5"
+    model_ids = [m["id"] for m in models_res["models"]]
+    assert {"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-3-7-sonnet-20250219"}.issubset(set(model_ids))
+
+    # Claude-only user CAN remix a public remixable game (no longer blocked by Gemini-only check!)
+    pub_proj = (await app_client2.post("/api/projects", headers=other_auth["headers"], json={"title": "Remix Target", "visibility": "public"})).json()["project"]
+    det = await app_client2.patch(
+        f"/api/projects/{pub_proj['id']}/details",
+        headers=other_auth["headers"],
+        json={"title": "Remix Target", "description": "Remixable game", "genre": "ARCADE", "allow_remix": True},
+    )
+    assert det.status_code == 200
+    rmx = await app_client.post(f"/api/games/other_claude/{pub_proj['slug']}/remix", headers=claude_auth["headers"], json={})
+    assert rmx.status_code == 200
+
+    # 2. Claude-only Antigravity stream: adaptive thinking, signature preservation, edit_file, AND live vision inside tool_result!
+    proj = (await app_client.post("/api/projects", headers=claude_auth["headers"], json={"title": "Claude Arcade", "visibility": "private"})).json()["project"]
+    pid = proj["id"]
+    CapturingMockClient.mode = "claude_only_antigravity_vision"
+    CapturingMockClient.call_index = 0
+    CapturingMockClient.last_requests = []
+
+    async def _feed_vision():
+        for _ in range(40):
+            await asyncio.sleep(0.03)
+            if service.vision_broker._pending:
+                cid = next(iter(service.vision_broker._pending.keys()))
+                tiny_jpg = "data:image/jpeg;base64," + base64.b64encode(b"\xff\xd8\xff\xe0" + b"\x00" * 64).decode()
+                await app_client.post(
+                    f"/api/projects/{pid}/ai/tool-result/{cid}",
+                    headers=claude_auth["headers"],
+                    json={"dataUrl": tiny_jpg, "width": 1280, "height": 720, "consoleErrors": [], "domElements": [{"tag": "canvas"}]},
+                )
+                return
+
+    feeder = asyncio.create_task(_feed_vision())
+    stream_res = await app_client.post(
+        f"/api/projects/{pid}/ai/stream",
+        headers=claude_auth["headers"],
+        json={"prompt": "Update app.js and inspect my live game preview", "model": "antigravity-auto", "antigravity": True},
+    )
+    await feeder
+    assert stream_res.status_code == 200
+    assert "event: thought" in stream_res.text and "Checking app.js" in stream_res.text
+    assert "Claude finished and verified everything cleanly!" in stream_res.text
+    assert "Claude Antigravity Active!" in (await app_client.get(f"/api/projects/{pid}/files/app.js")).text
+
+    ant_reqs = [r for r in CapturingMockClient.last_requests if "anthropic.com" in r["url"] and r["url"].endswith("/messages")]
+    assert len(ant_reqs) == 2
+    first_req = ant_reqs[0]["json"]
+    # Adaptive thinking on Claude 5.5, prompt caching active, NEVER sends temperature/top_p/top_k!
+    assert first_req["model"] == "claude-opus-5-5"
+    assert first_req["thinking"] == {"type": "adaptive"}
+    assert first_req["output_config"] == {"effort": "high"}
+    assert "temperature" not in first_req and "top_p" not in first_req and "top_k" not in first_req
+    assert first_req["system"][0]["cache_control"] == {"type": "ephemeral"}
+    # System prompt clearly explains Yulya Studio + Claude-Only Mode!
+    sys_txt = first_req["system"][0]["text"]
+    assert "YULYA STUDIO ARCHITECTURE" in sys_txt and "Claude-Only Mode" in sys_txt
+    # Gemini-only tools are cleanly omitted in Claude-only mode
+    declared_names = {t["name"] for t in first_req["tools"]}
+    assert "edit_file" in declared_names and "inspect_game_screen" in declared_names and "delegate_agent_task" in declared_names
+    assert "generate_image_asset" not in declared_names and "generate_audio_asset" not in declared_names and "search_grounding" not in declared_names
+
+    # Second Claude request MUST preserve thinking signature verbatim AND embed live screenshot inside tool_result!
+    second_msgs = ant_reqs[1]["json"]["messages"]
+    asst_msg = next(m for m in second_msgs if m["role"] == "assistant")
+    assert any(b.get("type") == "thinking" and b.get("signature") == "CLAUDE_SIG_XYZ789" for b in asst_msg["content"])
+    tool_res_msg = second_msgs[-1]
+    assert tool_res_msg["role"] == "user"
+    vis_result = next(b for b in tool_res_msg["content"] if b.get("tool_use_id") == "toolu_vis_2")
+    assert isinstance(vis_result["content"], list)
+    assert any(c.get("type") == "image" and c["source"]["media_type"] == "image/jpeg" for c in vis_result["content"])
+
+    # Disconnect Claude cleanly (no null-index collisions so user 2 can now link it!)
+    del_res = await app_client.delete("/api/keys/anthropic", headers=claude_auth["headers"])
+    assert del_res.status_code == 200 and del_res.json()["connected"] is False
+    relink = await app_client2.post(
+        "/api/keys/anthropic",
+        headers=other_auth["headers"],
+        json={"api_key": "sk-ant-api03-solo-secret-key-999999"},
+    )
+    assert relink.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_dual_provider_gemini_and_claude_cross_ai_delegation_shared_tools_and_waterfall(clients):
+    app_client, _, _ = clients
+    auth = await _signup_user(app_client, "multi_ai@test.dev", username="multi_ai", connect_key=True)
+    # Connect Anthropic Claude alongside Gemini!
+    c_conn = await app_client.post(
+        "/api/keys/anthropic",
+        headers=auth["headers"],
+        json={"api_key": "sk-ant-api03-multi-secret-key-888888"},
+    )
+    assert c_conn.status_code == 200
+    assert c_conn.json()["connected_providers"] == {"gemini": True, "anthropic": True, "openai": False}
+
+    # /api/models & /api/ai/agents expose BOTH Gemini and Claude live models
+    m_res = (await app_client.get("/api/models")).json()
+    providers_in_models = {m.get("provider") for m in m_res["models"] if not m.get("dynamic")}
+    assert providers_in_models == {"gemini", "anthropic"}
+    ag_res = (await app_client.get("/api/ai/agents")).json()
+    assert set(ag_res["connected_providers"]) == {"gemini", "anthropic"}
+
+    proj = (await app_client.post("/api/projects", headers=auth["headers"], json={"title": "Cross AI Arena", "visibility": "private"})).json()["project"]
+    pid = proj["id"]
+
+    # 1. CLAUDE LEADING -> uses Gemini Nano Banana sprite + Gemini TTS voice + Google Search + Gemini sub-agent delegation!
+    CapturingMockClient.mode = "claude_cross_ai_with_gemini"
+    CapturingMockClient.call_index = 0
+    CapturingMockClient.last_requests = []
+    res1 = await app_client.post(
+        f"/api/projects/{pid}/ai/stream",
+        headers=auth["headers"],
+        json={"prompt": "Make sprite, voice, search WebGL2, and consult Gemini engineer", "model": "claude-opus-5-5", "antigravity": True},
+    )
+    assert res1.status_code == 200
+    assert (await app_client.get(f"/api/projects/{pid}/files/assets/claude_sprite.png")).status_code == 200
+    assert (await app_client.get(f"/api/projects/{pid}/files/assets/audio/claude_voice.wav")).status_code == 200
+    # Verify Claude's system prompt advertised BOTH connected providers AND Gemini media tools were declared!
+    ant_stream_reqs = [r for r in CapturingMockClient.last_requests if "anthropic.com" in r["url"] and r["url"].endswith("/messages")]
+    assert "BOTH CLAUDE & GEMINI ARE CONNECTED" in ant_stream_reqs[0]["json"]["system"][0]["text"]
+    assert {"generate_image_asset", "generate_audio_asset", "search_grounding"}.issubset({t["name"] for t in ant_stream_reqs[0]["json"]["tools"]})
+    # Verify Gemini search grounding used a Gemini model (never claude-opus-5-5!) and Gemini delegation hit Gemini!
+    gem_gc_urls = [r["url"] for r in CapturingMockClient.last_requests if ":generateContent" in r["url"]]
+    assert gem_gc_urls and all("claude-" not in u for u in gem_gc_urls)
+    assert any("gemini-9.9-ultra:generateContent" in u or "gemini-3.8-flash:generateContent" in u for u in gem_gc_urls)
+    # Verify generated Nano Banana sprite was attached right inside Claude's tool_result!
+    nb_result = next(b for b in ant_stream_reqs[1]["json"]["messages"][-1]["content"] if b.get("tool_use_id") == "toolu_nb_1")
+    assert isinstance(nb_result["content"], list) and any(c.get("type") == "image" for c in nb_result["content"])
+
+    # 2. GEMINI LEADING -> discovers Claude models & delegates architecture review to Anthropic Claude!
+    CapturingMockClient.mode = "gemini_consults_claude"
+    CapturingMockClient.call_index = 0
+    CapturingMockClient.last_requests = []
+    res2 = await app_client.post(
+        f"/api/projects/{pid}/ai/stream",
+        headers=auth["headers"],
+        json={"prompt": "Ask Claude architect for module layout review", "model": "gemini-3.8-flash", "antigravity": True},
+    )
+    assert res2.status_code == 200
+    ant_deleg_reqs = [r for r in CapturingMockClient.last_requests if "anthropic.com" in r["url"] and r["url"].endswith("/messages")]
+    assert len(ant_deleg_reqs) == 1
+    assert ant_deleg_reqs[0]["json"]["model"].startswith("claude-")
+    gem_followup = json.dumps(CapturingMockClient.last_requests[-1]["json"])
+    assert "fixed-timestep accumulator" in gem_followup
+
+    # 3. Cross-Provider Waterfall Failover: Claude 529 Overloaded -> seamlessly cascades to Gemini!
+    wf_save = await app_client.put(
+        "/api/profile/waterfall",
+        headers=auth["headers"],
+        json={"models": ["claude-sonnet-5-5", "gemini-3.8-flash"]},
+    )
+    assert wf_save.status_code == 200
+    CapturingMockClient.mode = "claude_529_to_gemini_waterfall"
+    CapturingMockClient.call_index = 0
+    CapturingMockClient.last_requests = []
+    res3 = await app_client.post(
+        f"/api/projects/{pid}/ai/stream",
+        headers=auth["headers"],
+        json={"prompt": "Help even if Claude is overloaded", "model": "claude-sonnet-5-5", "waterfall": True},
+    )
+    assert res3.status_code == 200
+    assert "event: waterfall_transition" in res3.text
+    assert '"to_provider": "gemini"' in res3.text and '"to_model": "gemini-3.8-flash"' in res3.text
+    assert "All done!" in res3.text
+
+    # 4. Disconnecting Gemini leaves Claude active & working seamlessly!
+    del_gem = await app_client.delete("/api/keys/gemini", headers=auth["headers"])
+    assert del_gem.status_code == 200
+    assert del_gem.json()["connected_providers"] == {"gemini": False, "anthropic": True, "openai": False}
+    me_still = (await app_client.get("/api/auth/me")).json()["user"]
+    assert me_still["has_api_key"] is True
+    m_still = (await app_client.get("/api/models")).json()
+    assert m_still["connected"] is True and all(m["provider"] == "anthropic" for m in m_still["models"])
