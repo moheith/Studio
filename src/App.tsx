@@ -1907,15 +1907,17 @@ function KeyModal({
   )
   const [claudeValue, setClaudeValue] = useState('')
   const [checking, setChecking] = useState(false)
+  const [removing, setRemoving] = useState(false)
   const [error, setError] = useState('')
 
   const isGemini = activeTab === 'gemini'
   const currentValue = isGemini ? geminiValue : claudeValue
   const isConnected = isGemini ? connectedProviders.gemini : connectedProviders.anthropic
   const bothConnected = connectedProviders.gemini && connectedProviders.anthropic
+  const busy = checking || removing
 
   const verify = async () => {
-    if (checking) return
+    if (busy) return
     setChecking(true)
     setError('')
     try {
@@ -1929,6 +1931,17 @@ function KeyModal({
     }
   }
 
+  const handleRemove = async () => {
+    if (busy) return
+    setRemoving(true)
+    setError('')
+    try {
+      await removeProviderKey(activeTab)
+    } finally {
+      setRemoving(false)
+    }
+  }
+
   return (
     <Modal close={close}>
       <div className="modal-icon key-modal-icon"><Zap size={18} /></div>
@@ -1939,31 +1952,44 @@ function KeyModal({
       </p>
 
       {/* Provider Switcher Tabs */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginTop: 12, marginBottom: 14 }}>
+      <div
+        role="tablist"
+        aria-label="AI Providers"
+        style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginTop: 12, marginBottom: 14 }}
+      >
         <button
           type="button"
+          role="tab"
+          aria-selected={isGemini}
           onClick={() => { setActiveTab('gemini'); setError('') }}
-          disabled={checking}
+          disabled={busy}
           style={{
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
-            padding: '10px 12px',
+            gap: 6,
+            padding: '9px 11px',
             borderRadius: 10,
             border: isGemini ? '1px solid rgba(167,139,250,0.75)' : '1px solid rgba(148,163,184,0.2)',
             background: isGemini ? 'rgba(139,92,246,0.16)' : 'rgba(15,23,42,0.55)',
             color: '#f8fafc',
-            cursor: 'pointer',
-            fontSize: 13,
-            fontWeight: 600,
+            cursor: busy ? 'not-allowed' : 'pointer',
+            textAlign: 'left',
+            minWidth: 0,
           }}
         >
-          <span>Google Gemini</span>
+          <span style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
+            <span style={{ fontSize: 13, fontWeight: 700, lineHeight: 1.2, whiteSpace: 'nowrap' }}>Gemini</span>
+            <span style={{ fontSize: 10.5, color: '#94a3b8', lineHeight: 1.2, whiteSpace: 'nowrap' }}>Google AI</span>
+          </span>
           <span
             style={{
               fontSize: 10,
+              fontWeight: 600,
               padding: '2px 7px',
               borderRadius: 999,
+              flexShrink: 0,
+              whiteSpace: 'nowrap',
               background: connectedProviders.gemini ? 'rgba(16,185,129,0.2)' : 'rgba(148,163,184,0.14)',
               color: connectedProviders.gemini ? '#34d399' : '#94a3b8',
             }}
@@ -1974,28 +2000,37 @@ function KeyModal({
 
         <button
           type="button"
+          role="tab"
+          aria-selected={!isGemini}
           onClick={() => { setActiveTab('anthropic'); setError('') }}
-          disabled={checking}
+          disabled={busy}
           style={{
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
-            padding: '10px 12px',
+            gap: 6,
+            padding: '9px 11px',
             borderRadius: 10,
             border: !isGemini ? '1px solid rgba(251,191,36,0.75)' : '1px solid rgba(148,163,184,0.2)',
             background: !isGemini ? 'rgba(245,158,11,0.15)' : 'rgba(15,23,42,0.55)',
             color: '#f8fafc',
-            cursor: 'pointer',
-            fontSize: 13,
-            fontWeight: 600,
+            cursor: busy ? 'not-allowed' : 'pointer',
+            textAlign: 'left',
+            minWidth: 0,
           }}
         >
-          <span>Anthropic Claude</span>
+          <span style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
+            <span style={{ fontSize: 13, fontWeight: 700, lineHeight: 1.2, whiteSpace: 'nowrap' }}>Claude</span>
+            <span style={{ fontSize: 10.5, color: '#94a3b8', lineHeight: 1.2, whiteSpace: 'nowrap' }}>Anthropic</span>
+          </span>
           <span
             style={{
               fontSize: 10,
+              fontWeight: 600,
               padding: '2px 7px',
               borderRadius: 999,
+              flexShrink: 0,
+              whiteSpace: 'nowrap',
               background: connectedProviders.anthropic ? 'rgba(16,185,129,0.2)' : 'rgba(148,163,184,0.14)',
               color: connectedProviders.anthropic ? '#34d399' : '#94a3b8',
             }}
@@ -2027,56 +2062,66 @@ function KeyModal({
         )}
       </div>
 
-      <label>
-        {isGemini ? 'Google AI Studio API key' : 'Anthropic Claude API key'}
-        <input
-          autoFocus
-          type="password"
-          value={currentValue}
-          onChange={(e) => {
-            if (isGemini) setGeminiValue(e.target.value)
-            else setClaudeValue(e.target.value)
-            setError('')
-          }}
-          placeholder={isGemini ? 'AIza...' : 'sk-ant-...'}
-          autoComplete="off"
-          disabled={checking}
-        />
-      </label>
-
-      <a
-        className="key-help"
-        href={isGemini ? 'https://aistudio.google.com/apikey' : 'https://console.anthropic.com/settings/keys'}
-        target="_blank"
-        rel="noreferrer"
+      <form
+        onSubmit={(e) => {
+          e.preventDefault()
+          void verify()
+        }}
       >
-        {isGemini ? 'Get a key from Google AI Studio' : 'Get a key from Anthropic Console'} <ArrowUpRight size={12} />
-      </a>
+        <label htmlFor="byok-provider-api-key">
+          {isGemini ? 'Google AI Studio API key' : 'Anthropic Claude API key'}
+          <input
+            id="byok-provider-api-key"
+            name="api_key"
+            autoFocus
+            type="password"
+            value={currentValue}
+            onChange={(e) => {
+              if (isGemini) setGeminiValue(e.target.value)
+              else setClaudeValue(e.target.value)
+              setError('')
+            }}
+            placeholder={isGemini ? 'AIza...' : 'sk-ant-...'}
+            autoComplete="off"
+            disabled={busy}
+          />
+        </label>
 
-      {checking && (
-        <div className="key-status" role="status" aria-live="polite">
-          <span className="key-spinner" />
-          {isGemini ? 'Verifying your key with Google…' : 'Verifying your key with Anthropic…'}
-        </div>
-      )}
-      {error && <div className="key-error" role="alert">{error}</div>}
+        <a
+          className="key-help"
+          href={isGemini ? 'https://aistudio.google.com/apikey' : 'https://console.anthropic.com/settings/keys'}
+          target="_blank"
+          rel="noreferrer"
+        >
+          {isGemini ? 'Get a key from Google AI Studio' : 'Get a key from Anthropic Console'} <ArrowUpRight size={12} />
+        </a>
 
-      <button
-        className="button button-primary modal-submit"
-        onClick={verify}
-        disabled={checking || !currentValue.trim()}
-      >
-        {checking ? 'Verifying key…' : isConnected ? `Replace ${isGemini ? 'Gemini' : 'Claude'} key` : `Verify and connect ${isGemini ? 'Gemini' : 'Claude'}`}{' '}
-        {!checking && <ArrowRight size={15} />}
-      </button>
+        {checking && (
+          <div className="key-status" role="status" aria-live="polite">
+            <span className="key-spinner" />
+            {isGemini ? 'Verifying your key with Google…' : 'Verifying your key with Anthropic…'}
+          </div>
+        )}
+        {error && <div className="key-error" role="alert">{error}</div>}
+
+        <button
+          type="submit"
+          className="button button-primary modal-submit"
+          disabled={busy || !currentValue.trim()}
+        >
+          {checking ? 'Verifying key…' : isConnected ? `Replace ${isGemini ? 'Gemini' : 'Claude'} key` : `Verify and connect ${isGemini ? 'Gemini' : 'Claude'}`}{' '}
+          {!checking && <ArrowRight size={15} />}
+        </button>
+      </form>
 
       {isConnected && (
         <button
+          type="button"
           className="quiet-button"
-          onClick={() => void removeProviderKey(activeTab)}
-          disabled={checking}
+          onClick={handleRemove}
+          disabled={busy}
         >
-          Remove connected {isGemini ? 'Gemini' : 'Claude'} key
+          {removing ? 'Removing key…' : `Remove connected ${isGemini ? 'Gemini' : 'Claude'} key`}
         </button>
       )}
     </Modal>

@@ -271,7 +271,7 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
             <span>Danger Zone — Delete Account (GDPR Art. 17)</span>
           </h2>
           <p className="st-danger-desc">
-            Permanently deletes your account, encrypted Gemini API key, all projects, files, AI conversations, comments, and sessions. This cannot be undone.
+            Permanently deletes your account, encrypted AI provider keys (Gemini &amp; Claude), all projects, files, AI conversations, comments, and sessions. This cannot be undone.
           </p>
           <form onSubmit={handleDeleteAccount} className="st-delete-form">
             <input
@@ -301,7 +301,7 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
                 <span>yulya<span className="lp-brand-light">studio</span></span>
               </a>
               <p className="lp-footer-tagline">
-                Browser-native game IDE, multimodal Gemini copilot, and isolated online arcade.
+                Browser-native game IDE, multi-AI Gemini &amp; Claude copilot, and isolated online arcade.
               </p>
               <div className="lp-footer-pills">
                 <a href="mailto:support@yulya.me" className="lp-footer-pill">
