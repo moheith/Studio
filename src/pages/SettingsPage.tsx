@@ -159,26 +159,30 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
           </div>
           <h1 className="ar-h1">Keep your studio secure.</h1>
           <p className="ar-sub">
-            Manage your encrypted Gemini BYOK key, password credentials, active browser sessions, and GDPR data controls.
+            Manage your encrypted AI provider keys (Google Gemini &amp; Anthropic Claude), password credentials, active browser sessions, and GDPR data controls.
           </p>
         </div>
 
-        {/* BYOK Gemini Key */}
+        {/* BYOK AI Provider Keys */}
         <section className="st-card">
           <div className="st-card-row">
             <div>
               <h2 className="st-card-title">
                 <span className="st-icon st-icon-amber"><KeyRound size={16} /></span>
-                <span>Gemini API Key (AES-256-GCM Encrypted)</span>
+                <span>AI Provider Keys — Gemini &amp; Claude (AES-256-GCM Encrypted)</span>
               </h2>
               <p className="st-card-desc">
-                {hasKey
-                  ? 'Connected and encrypted at rest using AES-256-GCM bound to your user ID.'
-                  : 'No Gemini API key connected yet. Bring your free Google AI Studio key anytime.'}
+                {user?.connected_providers?.gemini && user?.connected_providers?.anthropic
+                  ? 'Google Gemini + Anthropic Claude connected! Cross-AI teamwork, shared Nano Banana/TTS tools, and cross-provider Waterfall are active.'
+                  : user?.connected_providers?.anthropic
+                  ? 'Anthropic Claude connected and encrypted with AES-256-GCM. Optionally add a Gemini key for Nano Banana sprites, TTS voices, and cross-AI delegation.'
+                  : hasKey
+                  ? 'Google Gemini connected and encrypted with AES-256-GCM. Optionally add an Anthropic Claude key for Claude models and cross-AI teamwork.'
+                  : 'No AI provider key connected yet. Bring a Google AI Studio (Gemini) key, an Anthropic (Claude) key, or both!'}
               </p>
             </div>
             <button type="button" className="lp-btn lp-btn-amber lp-btn-sm" onClick={onOpenKeyModal}>
-              {hasKey ? 'Manage Key' : 'Connect Key'}
+              {hasKey ? 'Manage Keys' : 'Connect AI Key'}
             </button>
           </div>
         </section>

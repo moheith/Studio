@@ -357,7 +357,7 @@ export default function ProfilePage({
                   <span>{(displayName[0] || 'C').toUpperCase()}</span>
                 )}
               </div>
-              <span className={`pf-status-dot ${hasKey ? 'is-active' : ''}`} title={hasKey ? 'Gemini Copilot Connected' : 'Offline AI Key'} />
+              <span className={`pf-status-dot ${hasKey ? 'is-active' : ''}`} title={hasKey ? 'AI Providers Connected' : 'No AI Key Connected'} />
             </div>
 
             <div className="pf-identity-main">
@@ -366,7 +366,12 @@ export default function ProfilePage({
                 <span className="pf-handle-chip">@{user?.username || 'claim-handle'}</span>
                 {hasKey && (
                   <span className="pf-ai-chip">
-                    <Sparkles size={11} /> Gemini Ready
+                    <Sparkles size={11} />{' '}
+                    {user?.connected_providers?.gemini && user?.connected_providers?.anthropic
+                      ? 'Gemini + Claude'
+                      : user?.connected_providers?.anthropic
+                      ? 'Claude Ready'
+                      : 'Gemini Ready'}
                   </span>
                 )}
               </div>
@@ -397,7 +402,7 @@ export default function ProfilePage({
                 onClick={onKey}
               >
                 <KeyRound size={13} />
-                <span>{hasKey ? 'Gemini Key' : 'Connect AI Key'}</span>
+                <span>{hasKey ? 'AI Keys' : 'Connect AI Key'}</span>
               </button>
             </div>
           </div>
@@ -510,8 +515,16 @@ export default function ProfilePage({
                 >
                   <span className="pf-badge-icon"><KeyRound size={13} /></span>
                   <div>
-                    <strong>Gemini AI Copilot</strong>
-                    <small>{hasKey ? 'AES-256-GCM key active' : 'Click to connect BYOK key'}</small>
+                    <strong>Multi-AI Copilot</strong>
+                    <small>
+                      {user?.connected_providers?.gemini && user?.connected_providers?.anthropic
+                        ? 'Gemini + Claude active'
+                        : user?.connected_providers?.anthropic
+                        ? 'Anthropic Claude active'
+                        : hasKey
+                        ? 'Google Gemini active'
+                        : 'Click to connect BYOK key'}
+                    </small>
                   </div>
                 </button>
                 <div className={`pf-badge-item ${hasRemixable ? 'is-earned' : ''}`}>
@@ -524,11 +537,19 @@ export default function ProfilePage({
               </div>
             </div>
 
-            {/* Gemini AI Compute Card */}
+            {/* AI Provider Compute Card */}
             <div className="pf-side-card">
               <div className="pf-side-heading-row">
-                <span className="pf-side-heading"><ShieldCheck size={13} /> <span>Gemini BYOK</span></span>
-                <span className={`pf-key-pill ${hasKey ? 'is-on' : ''}`}>{hasKey ? 'Active' : 'Unset'}</span>
+                <span className="pf-side-heading"><ShieldCheck size={13} /> <span>AI BYOK Keys</span></span>
+                <span className={`pf-key-pill ${hasKey ? 'is-on' : ''}`}>
+                  {user?.connected_providers?.gemini && user?.connected_providers?.anthropic
+                    ? 'Gemini + Claude'
+                    : user?.connected_providers?.anthropic
+                    ? 'Claude'
+                    : hasKey
+                    ? 'Gemini'
+                    : 'Unset'}
+                </span>
               </div>
               {totalTokens > 0 ? (
                 <div className="pf-token-summary">
@@ -547,13 +568,17 @@ export default function ProfilePage({
                 </div>
               ) : (
                 <p className="pf-side-muted">
-                  {hasKey
+                  {user?.connected_providers?.gemini && user?.connected_providers?.anthropic
+                    ? 'Google Gemini + Anthropic Claude are encrypted and ready for cross-AI teamwork, Nano Banana art, TTS voice, and headless playtesting.'
+                    : user?.connected_providers?.anthropic
+                    ? 'Your encrypted Anthropic Claude key is ready for Antigravity coding, live thinking, and headless vision playtesting.'
+                    : hasKey
                     ? 'Your encrypted Gemini key is ready for coding, Nano Banana art, TTS audio, and headless playtesting.'
-                    : 'Connect your free Google AI Studio key to unlock Gemini multimodal tools in Studio.'}
+                    : 'Connect a Google Gemini key, an Anthropic Claude key, or both to unlock Antigravity AI in Studio.'}
                 </p>
               )}
               <button type="button" className="lp-btn lp-btn-ghost lp-btn-sm pf-side-full-btn" onClick={onKey}>
-                <KeyRound size={13} /> {hasKey ? 'Manage API Key' : 'Connect Gemini Key'}
+                <KeyRound size={13} /> {hasKey ? 'Manage AI Keys' : 'Connect AI Key'}
               </button>
             </div>
           </aside>

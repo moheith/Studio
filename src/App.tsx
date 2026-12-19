@@ -28,7 +28,7 @@ import SetupProfilePage from './pages/SetupProfilePage'
 import StudioBootLoader from './components/StudioBootLoader'
 import StudioShowcase from './components/StudioShowcase'
 import ProfileMenu from './components/ProfileMenu'
-import type { Game, FileEntry, Page, User, ChatMessage, ChatToolAction } from './types'
+import type { AiModelOption, ChatMessage, ChatToolAction, ConnectedProviders, FileEntry, Game, Page, User } from './types'
 
 const Hero3DCanvas = lazy(() => import('./components/Hero3DCanvas'))
 function projectToGame(value: Record<string, unknown>): Game {
@@ -169,7 +169,8 @@ export default function App() {
   const [toast, setToast] = useState('')
   const [apiKey, setApiKey] = useState('')
   const [hasKey, setHasKey] = useState(false)
-  const [models, setModels] = useState<Array<{ id: string; display_name: string; input_token_limit?: number | null; dynamic?: boolean; resolved_model?: string | null }>>([
+  const [connectedProviders, setConnectedProviders] = useState<ConnectedProviders>({ gemini: false, anthropic: false })
+  const [models, setModels] = useState<AiModelOption[]>([
     { id: 'antigravity-auto', display_name: '✦ Antigravity Auto (Best Model)', dynamic: true },
   ])
   const [selectedModel, setSelectedModel] = useState<string>(() => localStorage.getItem('yulya:selected-model') || 'antigravity-auto')
@@ -284,18 +285,38 @@ export default function App() {
     if (nextId && nextId !== 'connect-key') localStorage.setItem('yulya:selected-model', nextId)
   }
 
+  const syncConnectedProvidersState = (nextMap: ConnectedProviders) => {
+    const anyOn = Boolean(nextMap.gemini || nextMap.anthropic || nextMap.openai)
+    setConnectedProviders(nextMap)
+    setHasKey(anyOn)
+    setUser((curr) => (curr ? { ...curr, has_api_key: anyOn, connected_providers: nextMap } : curr))
+  }
+
   const refreshModels = async (silent = true, preferredModel?: string) => {
     try {
-      const result = await api<{ models: Array<{ id: string; display_name: string; input_token_limit?: number | null; dynamic?: boolean; resolved_model?: string | null }>; total_chat_models?: number }>('/api/models')
+      const result = await api<{
+        models: AiModelOption[]
+        total_chat_models?: number
+        connected_providers?: ConnectedProviders
+      }>('/api/models')
+      if (result.connected_providers) {
+        syncConnectedProvidersState(result.connected_providers)
+      }
       setModels(result.models)
       setSelectedModel((curr) => {
         const saved = preferredModel || curr || localStorage.getItem('yulya:selected-model') || ''
         if (saved && result.models.some((m) => m.id === saved)) return saved
         return result.models[0]?.id ?? ''
       })
-      if (!silent) notify(`Synced ${result.total_chat_models ?? Math.max(0, result.models.length - 1)} live chat models from Google AI`)
+      if (!silent) {
+        const provs: string[] = []
+        if (result.connected_providers?.gemini) provs.push('Gemini')
+        if (result.connected_providers?.anthropic) provs.push('Claude')
+        const provLabel = provs.length ? provs.join(' + ') : 'connected AI'
+        notify(`Synced ${result.total_chat_models ?? Math.max(0, result.models.length - 1)} live chat models from ${provLabel}`)
+      }
     } catch (err) {
-      if (!silent) notify(err instanceof Error ? err.message : 'Could not refresh Gemini models')
+      if (!silent) notify(err instanceof Error ? err.message : 'Could not refresh AI models')
     }
   }
 
@@ -303,8 +324,15 @@ export default function App() {
     api<{ play_origin?: string }>('/api/health').then((h) => { if (h.play_origin) setPlayOrigin(h.play_origin) }).catch(() => {})
     api<{ user: User; csrf_token: string; needs_username: boolean; play_origin?: string }>('/api/auth/me').then(async (session) => {
       if (session.play_origin) setPlayOrigin(session.play_origin)
-      setCsrfToken(session.csrf_token); setUser(session.user); setHasKey(Boolean((session.user as User & { has_api_key?: boolean }).has_api_key))
-      if ((session.user as User & { has_api_key?: boolean }).has_api_key) void refreshModels(true)
+      setCsrfToken(session.csrf_token); setUser(session.user)
+      const cp: ConnectedProviders = session.user?.connected_providers || {
+        gemini: Boolean(session.user?.has_api_key),
+        anthropic: false,
+      }
+      setConnectedProviders(cp)
+      const anyKey = Boolean(session.user?.has_api_key || cp.gemini || cp.anthropic)
+      setHasKey(anyKey)
+      if (anyKey) void refreshModels(true)
       if (session.needs_username || !session.user?.username) setPage('setup-profile')
       else { const data = await api<{ projects: Array<Record<string, unknown>> }>('/api/projects').catch(() => ({ projects: [] })); setProjects(data.projects.map(projectToGame)) }
     }).catch(() => {}).finally(() => setSessionReady(true))
@@ -430,8 +458,8 @@ export default function App() {
   const submitPrompt = async (attachedImages?: string[]) => {
     const cleanImgs = (attachedImages || []).filter((u) => typeof u === 'string' && u.startsWith('data:image/')).slice(0, 4)
     if (!chat.trim() && cleanImgs.length === 0) return
-    if (!hasKey) { setModal('api-key'); notify('Connect your Google Gemini API key to use AI Copilot'); return }
-    if (!selectedModel) { notify('Choose an available Gemini model first'); return }
+    if (!hasKey) { setModal('api-key'); notify('Connect a Google Gemini or Anthropic Claude API key to use AI Copilot'); return }
+    if (!selectedModel) { notify('Choose an available AI model first'); return }
     const prompt = chat.trim() || 'Inspect the attached image(s) and help me with this.'
     setChat('')
     const userMsgId = Date.now().toString()
@@ -828,31 +856,72 @@ export default function App() {
       throw err
     }
   }
-  const saveKey = async () => {
-    if (apiKey.trim().length < 12) throw new Error('Enter a valid Gemini API key')
-    // The POST validates and stores the key, returning the model that passed.
-    const verified = await api<{ verified_model?: string; fallback_used?: boolean }>('/api/keys/gemini', { method: 'POST', body: JSON.stringify({ api_key: apiKey.trim() }) })
-    setHasKey(true); setApiKey(''); setModal(null); notify(verified.fallback_used ? `Key connected with ${verified.verified_model ?? 'Gemma'} fallback` : 'Gemini key verified and connected')
+  const saveProviderKey = async (provider: 'gemini' | 'anthropic', rawKey: string) => {
+    const clean = rawKey.trim()
+    if (provider === 'anthropic') {
+      if (clean.length < 16) throw new Error('Enter a valid Anthropic Claude API key')
+      const verified = await api<{ verified_model?: string; total_models?: number; connected_providers?: ConnectedProviders }>(
+        '/api/keys/anthropic',
+        { method: 'POST', body: JSON.stringify({ api_key: clean }) },
+      )
+      const nextMap = verified.connected_providers || { ...connectedProviders, anthropic: true }
+      syncConnectedProvidersState(nextMap)
+      notify(`Anthropic Claude connected (${verified.total_models ?? 'live'} models verified via ${verified.verified_model ?? 'Claude'})`)
+      try {
+        await refreshModels(true, 'antigravity-auto')
+      } catch {
+        notify('Claude key connected. Models could not be loaded yet; try again shortly.')
+      }
+      return
+    }
+    if (clean.length < 12) throw new Error('Enter a valid Gemini API key')
+    const verified = await api<{ verified_model?: string; fallback_used?: boolean }>(
+      '/api/keys/gemini',
+      { method: 'POST', body: JSON.stringify({ api_key: clean }) },
+    )
+    const nextMap = { ...connectedProviders, gemini: true }
+    syncConnectedProvidersState(nextMap)
+    setApiKey('')
+    notify(verified.fallback_used ? `Gemini key connected with ${verified.verified_model ?? 'Gemma'} fallback` : 'Gemini key verified and connected')
     try {
       await refreshModels(true, verified.verified_model || 'antigravity-auto')
     } catch {
       notify('Key connected. Models could not be loaded yet; try again shortly.')
     }
   }
-  const removeKey = async () => {
-    try { await api('/api/keys/gemini', { method: 'DELETE' }); setHasKey(false); setModels([]); setSelectedModel(''); setModal(null); notify('Gemini key removed') }
-    catch (error) { notify(error instanceof Error ? error.message : 'Could not remove key') }
+  const removeProviderKey = async (provider: 'gemini' | 'anthropic') => {
+    try {
+      const res = await api<{ connected_providers?: ConnectedProviders }>(`/api/keys/${provider}`, { method: 'DELETE' })
+      const nextMap = res.connected_providers || { ...connectedProviders, [provider]: false }
+      syncConnectedProvidersState(nextMap)
+      const stillHasAny = Boolean(nextMap.gemini || nextMap.anthropic || nextMap.openai)
+      if (stillHasAny) {
+        await refreshModels(true, 'antigravity-auto')
+      } else {
+        setModels([])
+        setSelectedModel('')
+      }
+      notify(provider === 'anthropic' ? 'Anthropic Claude key removed' : 'Gemini key removed')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Could not remove key')
+    }
   }
   const logout = async () => {
     try { await api('/api/auth/logout', { method: 'POST', body: '{}' }) } catch { /* clear the local view even if the API is offline */ }
-    setCsrfToken(''); setUser(null); setProjects([]); setHasKey(false); setModels([]); setSelectedModel(''); setPage('home'); notify('Signed out')
+    setCsrfToken(''); setUser(null); setProjects([]); setHasKey(false); setConnectedProviders({ gemini: false, anthropic: false }); setModels([]); setSelectedModel(''); setPage('home'); notify('Signed out')
   }
   const completeLogin = (nextUser: User, csrf: string, needsUsername?: boolean) => {
     setCsrfToken(csrf)
     setUser(nextUser)
-    setHasKey(Boolean((nextUser as User & { has_api_key?: boolean }).has_api_key))
+    const cp: ConnectedProviders = nextUser?.connected_providers || {
+      gemini: Boolean(nextUser?.has_api_key),
+      anthropic: false,
+    }
+    setConnectedProviders(cp)
+    const anyKey = Boolean(nextUser?.has_api_key || cp.gemini || cp.anthropic)
+    setHasKey(anyKey)
     api<{ projects: Array<Record<string, unknown>> }>('/api/projects').then(result => setProjects(result.projects.map(projectToGame))).catch(() => {})
-    if ((nextUser as User & { has_api_key?: boolean }).has_api_key) void refreshModels(true)
+    if (anyKey) void refreshModels(true)
     if (needsUsername || !nextUser.username) { setPage('setup-profile'); return }
     const returnTo = sessionStorage.getItem('yulya:return-to')
     if (returnTo) { sessionStorage.removeItem('yulya:return-to'); setPage('studio', returnTo) }
@@ -1213,7 +1282,7 @@ export default function App() {
           }}
           notify={notify}
         />
-        {modal === 'api-key' && <KeyModal value={apiKey} setValue={setApiKey} close={() => setModal(null)} save={saveKey} remove={removeKey} hasKey={hasKey}/>}
+        {modal === 'api-key' && <KeyModal geminiValue={apiKey} setGeminiValue={setApiKey} close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />}
         {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}
       </>
     )
@@ -1231,7 +1300,7 @@ export default function App() {
           }}
           notify={notify}
         />
-        {modal === 'api-key' && <KeyModal value={apiKey} setValue={setApiKey} close={() => setModal(null)} save={saveKey} remove={removeKey} hasKey={hasKey}/>}
+        {modal === 'api-key' && <KeyModal geminiValue={apiKey} setGeminiValue={setApiKey} close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />}
         {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}
       </>
     )
@@ -1279,7 +1348,7 @@ export default function App() {
     notify={notify}
     />
     {modal === 'new-project' && <NewProjectModal name={projectName} setName={setProjectName} visibility={visibility} setVisibility={setVisibility} templateId={projectTemplate} setTemplateId={setProjectTemplate} close={() => setModal(null)} create={handleNewProject}/>}
-    {modal === 'api-key' && <KeyModal value={apiKey} setValue={setApiKey} close={() => setModal(null)} save={saveKey} remove={removeKey} hasKey={hasKey}/>}
+    {modal === 'api-key' && <KeyModal geminiValue={apiKey} setGeminiValue={setApiKey} close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />}
     {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}
     </>
   }
@@ -1360,7 +1429,7 @@ export default function App() {
           />
         )}
         {modal === 'new-project' && <NewProjectModal name={projectName} setName={setProjectName} visibility={visibility} setVisibility={setVisibility} templateId={projectTemplate} setTemplateId={setProjectTemplate} close={() => setModal(null)} create={handleNewProject}/>}
-        {modal === 'api-key' && <KeyModal value={apiKey} setValue={setApiKey} close={() => setModal(null)} save={saveKey} remove={removeKey} hasKey={hasKey}/>}
+        {modal === 'api-key' && <KeyModal geminiValue={apiKey} setGeminiValue={setApiKey} close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />}
         {toast && <div className="toast"><Check size={15}/>{toast}</div>}
       </>
     )
@@ -1380,7 +1449,7 @@ export default function App() {
     onUpdateProjectDetails: handleUpdateProjectDetails,
     onRefreshPreviewToken: refreshPreviewToken,
     onFlushDirtyFiles: () => flushDirtyFiles(),
-  }} />{modal === 'new-file' && <Modal close={() => setModal(null)}><div className="eyebrow">PROJECT FILE</div><h2>Create a browser asset</h2><label>File path<input autoFocus value={newFileName} onChange={e => setNewFileName(e.target.value)} placeholder="assets/scene.js" /></label><button className="button button-primary modal-submit" onClick={() => addFile()}>Create file</button></Modal>}{modal === 'api-key' && <KeyModal value={apiKey} setValue={setApiKey} close={() => setModal(null)} save={saveKey} remove={removeKey} hasKey={hasKey}/>} {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}</>
+  }} />{modal === 'new-file' && <Modal close={() => setModal(null)}><div className="eyebrow">PROJECT FILE</div><h2>Create a browser asset</h2><label>File path<input autoFocus value={newFileName} onChange={e => setNewFileName(e.target.value)} placeholder="assets/scene.js" /></label><button className="button button-primary modal-submit" onClick={() => addFile()}>Create file</button></Modal>}{modal === 'api-key' && <KeyModal geminiValue={apiKey} setGeminiValue={setApiKey} close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />} {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}</>
 
   const filteredGames = selectedGenre === 'ALL' ? games : games.filter(g => g.genre.toUpperCase() === selectedGenre.toUpperCase())
   const engineStarters = [
@@ -1784,7 +1853,7 @@ export default function App() {
       />
     )}
     {modal === 'new-project' && <NewProjectModal name={projectName} setName={setProjectName} visibility={visibility} setVisibility={setVisibility} templateId={projectTemplate} setTemplateId={setProjectTemplate} close={() => setModal(null)} create={handleNewProject}/>}
-    {modal === 'api-key' && <KeyModal value={apiKey} setValue={setApiKey} close={() => setModal(null)} save={saveKey} remove={removeKey} hasKey={hasKey}/>}
+    {modal === 'api-key' && <KeyModal geminiValue={apiKey} setGeminiValue={setApiKey} close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />}
     {toast && <div className="toast"><Check size={15}/>{toast}</div>}
   </div>
 }
@@ -1818,17 +1887,200 @@ function NewProjectModal({ name, setName, visibility, setVisibility, templateId,
     </Modal>
   )
 }
-function KeyModal({ value, setValue, close, save, remove, hasKey }: { value: string; setValue: (s: string) => void; close: () => void; save: () => Promise<void>; remove: () => void; hasKey: boolean }) {
+function KeyModal({
+  geminiValue,
+  setGeminiValue,
+  close,
+  saveProviderKey,
+  removeProviderKey,
+  connectedProviders,
+}: {
+  geminiValue: string
+  setGeminiValue: (s: string) => void
+  close: () => void
+  saveProviderKey: (provider: 'gemini' | 'anthropic', key: string) => Promise<void>
+  removeProviderKey: (provider: 'gemini' | 'anthropic') => Promise<void>
+  connectedProviders: ConnectedProviders
+}) {
+  const [activeTab, setActiveTab] = useState<'gemini' | 'anthropic'>(
+    connectedProviders.anthropic && !connectedProviders.gemini ? 'anthropic' : 'gemini',
+  )
+  const [claudeValue, setClaudeValue] = useState('')
   const [checking, setChecking] = useState(false)
   const [error, setError] = useState('')
+
+  const isGemini = activeTab === 'gemini'
+  const currentValue = isGemini ? geminiValue : claudeValue
+  const isConnected = isGemini ? connectedProviders.gemini : connectedProviders.anthropic
+  const bothConnected = connectedProviders.gemini && connectedProviders.anthropic
+
   const verify = async () => {
     if (checking) return
-    setChecking(true); setError('')
-    try { await save() }
-    catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not verify this key. Please try again.') }
-    finally { setChecking(false) }
+    setChecking(true)
+    setError('')
+    try {
+      await saveProviderKey(activeTab, currentValue)
+      if (!isGemini) setClaudeValue('')
+      close()
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not verify this key. Please try again.')
+    } finally {
+      setChecking(false)
+    }
   }
-  return <Modal close={close}><div className="modal-icon key-modal-icon"><Zap size={18}/></div><div className="eyebrow">BRING YOUR OWN KEY</div><h2>{hasKey ? 'Replace your Gemini key.' : 'Connect your Gemini key.'}</h2><p>Your key lets the coding assistant work for you. It’s encrypted and never shown again.</p><label>Google AI Studio API key<input autoFocus type="password" value={value} onChange={(e) => { setValue(e.target.value); setError('') }} placeholder="Paste your API key" autoComplete="off" disabled={checking}/></label><a className="key-help" href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">Get a key from Google AI Studio <ArrowUpRight size={12}/></a>{checking && <div className="key-status" role="status" aria-live="polite"><span className="key-spinner"/>Checking your key with Google…</div>}{error && <div className="key-error" role="alert">{error}</div>}<button className="button button-primary modal-submit" onClick={verify} disabled={checking || !value.trim()}>{checking ? 'Verifying key…' : 'Verify and connect'} {!checking && <ArrowRight size={15}/>}</button>{hasKey && <button className="quiet-button" onClick={remove} disabled={checking}>Remove connected key</button>}</Modal>
+
+  return (
+    <Modal close={close}>
+      <div className="modal-icon key-modal-icon"><Zap size={18} /></div>
+      <div className="eyebrow">MULTI-AI BYOK (AES-256-GCM ENCRYPTED)</div>
+      <h2>Connect Gemini, Claude, or both.</h2>
+      <p>
+        Use Google AI Studio, Anthropic Claude, or connect both so Antigravity can run cross-AI delegation, shared tools, and multi-provider Waterfall failover.
+      </p>
+
+      {/* Provider Switcher Tabs */}
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginTop: 12, marginBottom: 14 }}>
+        <button
+          type="button"
+          onClick={() => { setActiveTab('gemini'); setError('') }}
+          disabled={checking}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            padding: '10px 12px',
+            borderRadius: 10,
+            border: isGemini ? '1px solid rgba(167,139,250,0.75)' : '1px solid rgba(148,163,184,0.2)',
+            background: isGemini ? 'rgba(139,92,246,0.16)' : 'rgba(15,23,42,0.55)',
+            color: '#f8fafc',
+            cursor: 'pointer',
+            fontSize: 13,
+            fontWeight: 600,
+          }}
+        >
+          <span>Google Gemini</span>
+          <span
+            style={{
+              fontSize: 10,
+              padding: '2px 7px',
+              borderRadius: 999,
+              background: connectedProviders.gemini ? 'rgba(16,185,129,0.2)' : 'rgba(148,163,184,0.14)',
+              color: connectedProviders.gemini ? '#34d399' : '#94a3b8',
+            }}
+          >
+            {connectedProviders.gemini ? 'Connected' : 'Unset'}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => { setActiveTab('anthropic'); setError('') }}
+          disabled={checking}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            padding: '10px 12px',
+            borderRadius: 10,
+            border: !isGemini ? '1px solid rgba(251,191,36,0.75)' : '1px solid rgba(148,163,184,0.2)',
+            background: !isGemini ? 'rgba(245,158,11,0.15)' : 'rgba(15,23,42,0.55)',
+            color: '#f8fafc',
+            cursor: 'pointer',
+            fontSize: 13,
+            fontWeight: 600,
+          }}
+        >
+          <span>Anthropic Claude</span>
+          <span
+            style={{
+              fontSize: 10,
+              padding: '2px 7px',
+              borderRadius: 999,
+              background: connectedProviders.anthropic ? 'rgba(16,185,129,0.2)' : 'rgba(148,163,184,0.14)',
+              color: connectedProviders.anthropic ? '#34d399' : '#94a3b8',
+            }}
+          >
+            {connectedProviders.anthropic ? 'Connected' : 'Unset'}
+          </span>
+        </button>
+      </div>
+
+      {/* Live Cross-AI Capability Banner */}
+      <div
+        style={{
+          fontSize: 12,
+          lineHeight: 1.5,
+          padding: '10px 12px',
+          borderRadius: 10,
+          marginBottom: 14,
+          background: bothConnected ? 'rgba(16,185,129,0.1)' : 'rgba(148,163,184,0.08)',
+          border: bothConnected ? '1px solid rgba(16,185,129,0.3)' : '1px solid rgba(148,163,184,0.16)',
+          color: '#cbd5e1',
+        }}
+      >
+        {bothConnected ? (
+          <span><strong style={{ color: '#34d399' }}>Multi-AI Teamwork Active:</strong> Gemini and Claude can discover &amp; consult each other, share Nano Banana sprites, TTS voices, &amp; Google Search, and failover across providers in Waterfall.</span>
+        ) : isGemini ? (
+          <span>Unlocks all live Google Gemini chat models, Antigravity coding, Nano Banana 3 transparent sprites, Gemini TTS voices, Google Search Grounding, and headless game vision.</span>
+        ) : (
+          <span>Unlocks all live Anthropic Claude models (Opus, Sonnet, Haiku) with live thinking, full Antigravity coding, and headless game vision/playtesting — works standalone even without a Gemini key!</span>
+        )}
+      </div>
+
+      <label>
+        {isGemini ? 'Google AI Studio API key' : 'Anthropic Claude API key'}
+        <input
+          autoFocus
+          type="password"
+          value={currentValue}
+          onChange={(e) => {
+            if (isGemini) setGeminiValue(e.target.value)
+            else setClaudeValue(e.target.value)
+            setError('')
+          }}
+          placeholder={isGemini ? 'AIza...' : 'sk-ant-...'}
+          autoComplete="off"
+          disabled={checking}
+        />
+      </label>
+
+      <a
+        className="key-help"
+        href={isGemini ? 'https://aistudio.google.com/apikey' : 'https://console.anthropic.com/settings/keys'}
+        target="_blank"
+        rel="noreferrer"
+      >
+        {isGemini ? 'Get a key from Google AI Studio' : 'Get a key from Anthropic Console'} <ArrowUpRight size={12} />
+      </a>
+
+      {checking && (
+        <div className="key-status" role="status" aria-live="polite">
+          <span className="key-spinner" />
+          {isGemini ? 'Verifying your key with Google…' : 'Verifying your key with Anthropic…'}
+        </div>
+      )}
+      {error && <div className="key-error" role="alert">{error}</div>}
+
+      <button
+        className="button button-primary modal-submit"
+        onClick={verify}
+        disabled={checking || !currentValue.trim()}
+      >
+        {checking ? 'Verifying key…' : isConnected ? `Replace ${isGemini ? 'Gemini' : 'Claude'} key` : `Verify and connect ${isGemini ? 'Gemini' : 'Claude'}`}{' '}
+        {!checking && <ArrowRight size={15} />}
+      </button>
+
+      {isConnected && (
+        <button
+          className="quiet-button"
+          onClick={() => void removeProviderKey(activeTab)}
+          disabled={checking}
+        >
+          Remove connected {isGemini ? 'Gemini' : 'Claude'} key
+        </button>
+      )}
+    </Modal>
+  )
 }
 function GameModal({ game, close, play }: { game: Game; close: () => void; play: () => void }) {
   return (

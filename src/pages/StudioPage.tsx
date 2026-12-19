@@ -14,7 +14,7 @@ import { api, getFileRawUrl, saveFile, submitAiToolResult } from '../api'
 import AssetPreview, { isPreviewableBinaryAsset } from '../components/AssetPreview'
 import CommandPalette from '../components/CommandPalette'
 import { bundleProjectToHtml, buildLocalPreviewFallbackHtml, projectNeedsTranspile } from '../lib/esbuildBundler'
-import type { ChatMessage, FileEntry, Game, Page, User } from '../types'
+import type { AiModelOption, ChatMessage, FileEntry, Game, Page, User } from '../types'
 
 type StudioProps = {
   user: User | null
@@ -35,7 +35,7 @@ type StudioProps = {
   previewUrl: string
   newFileName: string
   modal: 'new-project' | 'api-key' | 'new-file' | 'game' | null
-  models: Array<{ id: string; display_name: string; input_token_limit?: number | null; dynamic?: boolean; resolved_model?: string | null }>
+  models: AiModelOption[]
   selectedModel: string
   dirtyFiles?: Set<string>
   setDirtyFiles?: React.Dispatch<React.SetStateAction<Set<string>>>
@@ -605,7 +605,7 @@ export default function StudioPage(p: StudioProps) {
     if (!previewOpen) setPreviewOpen(true)
     setScreenShareActive(true)
     setAiChatOpen(true)
-    p.notify('Headless game screen share ON — streaming ONLY your game preview to Gemini')
+    p.notify('Headless game screen share ON — streaming ONLY your live game preview to AI')
     window.setTimeout(() => requestHeadlessGameFrame(), previewOpen ? 80 : 450)
   }
 
@@ -2252,19 +2252,29 @@ export default function StudioPage(p: StudioProps) {
     p.notify(issues.length > 0 ? `Diagnostics found ${issues.length} issue(s)` : 'Project diagnostics passed with 0 errors')
   }
 
-  // Inspect connected AI providers & specialist sub-agents in Terminal
+  // Inspect connected AI providers, live models & specialist sub-agents in Terminal
   const inspectProvidersAndAgents = async () => {
     try {
-      const data = await api<{ providers: Array<{ id: string; display_name: string; status: string; connected: boolean }> }>('/api/ai/providers')
+      const data = await api<{
+        providers: Array<{ id: string; display_name: string; status: string; connected: boolean }>
+        available_models?: Array<{ provider: string; id: string }>
+        specialists?: Array<{ agent_id: string; default_provider: string; default_model: string; available: boolean }>
+      }>('/api/ai/agents')
       const summary = (data.providers || [])
-        .map((pr) => `  • ${pr.display_name} [${pr.id}]: ${pr.connected ? 'CONNECTED' : pr.status === 'planned' ? 'Extensible BYOK slot (ready)' : 'Not connected'}`)
+        .map((pr) => {
+          const count = (data.available_models || []).filter((m) => m.provider === pr.id).length
+          return `  • ${pr.display_name} [${pr.id}]: ${pr.connected ? `CONNECTED (${count} live models)` : pr.status === 'planned' ? 'Extensible BYOK slot (planned)' : 'Not connected'}`
+        })
+        .join('\n')
+      const specLines = (data.specialists || [])
+        .map((s) => `  • ${s.agent_id}: ${s.available ? `${s.default_provider}:${s.default_model}` : 'unavailable'}`)
         .join('\n')
       setTermHistory((prev) => [
         ...prev,
         {
           id: `prov-${Date.now()}`,
           type: 'output',
-          text: `AI Providers & Agent Orchestration Registry:\n${summary}\n  Specialists: architect · gameplay_engineer · shader_graphics · ui_ux_designer · qa_debugger`,
+          text: `AI Providers & Agent Orchestration Registry:\n${summary}\nSpecialists:\n${specLines || '  architect · gameplay_engineer · shader_graphics · ui_ux_designer · qa_debugger'}`,
           time: new Date().toLocaleTimeString(),
         },
       ])
@@ -2368,7 +2378,7 @@ export default function StudioPage(p: StudioProps) {
                 </button>
                 <button onClick={() => { p.setModal('api-key'); setTopMenuOpen(false) }}>
                   <Settings2 size={13} />
-                  <span>Configure Gemini API Key</span>
+                  <span>Configure AI Keys (Gemini &amp; Claude)</span>
                 </button>
                 <button onClick={() => { void formatDocument(); setTopMenuOpen(false) }}>
                   <Braces size={13} />
@@ -2518,7 +2528,7 @@ export default function StudioPage(p: StudioProps) {
           <div className="activity-bottom">
             <button
               className="activity-icon-btn"
-              title="Gemini API Key Settings"
+              title="AI API Keys (Gemini & Claude)"
               onClick={() => p.setModal('api-key')}
             >
               <Settings2 size={18} />
@@ -3438,7 +3448,7 @@ export default function StudioPage(p: StudioProps) {
                             p.setChat(`Fix this runtime error in the live preview and verify it renders cleanly:\n${previewCrashError}`)
                           }}
                         >
-                          Fix with Gemini
+                          Fix with AI
                         </button>
                         <button type="button" className="preview-crash-close" onClick={() => setPreviewCrashError(null)} aria-label="Dismiss error">
                           <X size={12} />
@@ -4299,8 +4309,8 @@ export default function StudioPage(p: StudioProps) {
                       <button
                         type="button"
                         className={`vsc-composer-icon-btn ${screenShareActive ? 'is-sharing' : ''}`}
-                        title={screenShareActive ? 'Stop headless game stream' : 'Headless share ONLY your live game screen to Gemini (no popup)'}
-                        aria-label={screenShareActive ? 'Stop headless game stream' : 'Share live game screen with Gemini'}
+                        title={screenShareActive ? 'Stop headless game stream' : 'Headless share ONLY your live game screen to AI (no popup)'}
+                        aria-label={screenShareActive ? 'Stop headless game stream' : 'Share live game screen with AI'}
                         onClick={() => (screenShareActive ? stopScreenShare() : startScreenShare())}
                       >
                         {screenShareActive ? <ScreenShareOff size={12} /> : <ScreenShare size={12} />}
@@ -4312,7 +4322,7 @@ export default function StudioPage(p: StudioProps) {
                           type="button"
                           className={`vsc-chat-pill-btn ${p.aiMode === 'plan' ? 'is-active' : ''}`}
                           onClick={() => p.setAiMode?.(p.aiMode === 'plan' ? 'build' : 'plan')}
-                          title={p.aiMode === 'plan' ? 'Plan Mode (Read-only analysis). Click to switch to Build Mode.' : 'Build Mode (Edits code + Nano Banana art + Gemini TTS voice). Click for Plan Mode.'}
+                          title={p.aiMode === 'plan' ? 'Plan Mode (Read-only analysis). Click to switch to Build Mode.' : 'Build Mode (Edits code + media/vision tools). Click for Plan Mode.'}
                         >
                           <span>{p.aiMode === 'plan' ? 'Plan' : 'Build'}</span>
                         </button>
@@ -4323,7 +4333,7 @@ export default function StudioPage(p: StudioProps) {
                         type="button"
                         className={`vsc-chat-pill-btn ${p.isAntigravityMode ? 'is-active' : ''}`}
                         onClick={() => p.setIsAntigravityMode?.(!p.isAntigravityMode)}
-                        title={p.isAntigravityMode ? "Antigravity Mode active (Tools & Google Grounding). Click to turn OFF" : "Click to activate Antigravity Mode"}
+                        title={p.isAntigravityMode ? "Antigravity Mode active (Full Autonomous Tools & Multi-AI Delegation). Click to turn OFF" : "Click to activate Antigravity Mode"}
                       >
                         <Code2 size={11} className="pill-agent-icon" />
                         <span>Antigravity</span>
@@ -4332,8 +4342,8 @@ export default function StudioPage(p: StudioProps) {
                   </div>
 
                   <div className="vsc-toolbar-row vsc-toolbar-row-model">
-                    {/* AI Model Selector (Automatically displays ALL live chat models from Google AI Studio) */}
-                    <div className="vsc-chat-model-wrapper" title="Select any live Gemini or Gemma chat model">
+                    {/* AI Model Selector (Automatically displays ALL live Gemini & Anthropic Claude chat models) */}
+                    <div className="vsc-chat-model-wrapper" title="Select any live Google Gemini or Anthropic Claude model">
                       <Sparkles size={10} className="vsc-model-icon" />
                       <select
                         className="vsc-chat-model-select"
@@ -4353,13 +4363,47 @@ export default function StudioPage(p: StudioProps) {
                         aria-label="AI Model"
                       >
                         {p.models.length ? (
-                          p.models.map(m => (
-                            <option key={m.id} value={m.id}>
-                              {m.dynamic ? m.display_name : `${m.display_name || m.id} (${m.id})`}
-                            </option>
-                          ))
+                          (() => {
+                            const dynamicModels = p.models.filter((m) => m.dynamic)
+                            const geminiModels = p.models.filter((m) => !m.dynamic && (m.provider === 'gemini' || (!m.provider && !m.id.toLowerCase().startsWith('claude-'))))
+                            const claudeModels = p.models.filter((m) => !m.dynamic && (m.provider === 'anthropic' || m.id.toLowerCase().startsWith('claude-')))
+                            const hasMultipleGroups = geminiModels.length > 0 && claudeModels.length > 0
+                            return (
+                              <>
+                                {dynamicModels.map((m) => (
+                                  <option key={m.id} value={m.id}>
+                                    {m.display_name}
+                                  </option>
+                                ))}
+                                {hasMultipleGroups ? (
+                                  <>
+                                    <optgroup label="Google Gemini">
+                                      {geminiModels.map((m) => (
+                                        <option key={m.id} value={m.id}>
+                                          {m.display_name || m.id} ({m.id})
+                                        </option>
+                                      ))}
+                                    </optgroup>
+                                    <optgroup label="Anthropic Claude">
+                                      {claudeModels.map((m) => (
+                                        <option key={m.id} value={m.id}>
+                                          {m.display_name || m.id} ({m.id})
+                                        </option>
+                                      ))}
+                                    </optgroup>
+                                  </>
+                                ) : (
+                                  [...geminiModels, ...claudeModels].map((m) => (
+                                    <option key={m.id} value={m.id}>
+                                      {m.display_name || m.id} ({m.id})
+                                    </option>
+                                  ))
+                                )}
+                              </>
+                            )
+                          })()
                         ) : (
-                          <option value="connect-key">Connect Gemini Key</option>
+                          <option value="connect-key">Connect AI Key (Gemini / Claude)</option>
                         )}
                       </select>
                       <ChevronDown size={9} className="vsc-model-chevron" />
@@ -4506,7 +4550,7 @@ export default function StudioPage(p: StudioProps) {
             className={`vsc-footer-item vsc-footer-ai-item ${p.isAiGenerating ? 'pulse-ai' : ''} ${aiChatOpen ? 'active' : ''}`}
             title={p.user?.has_api_key
               ? `AI Assistant (${p.isAntigravityMode ? 'Antigravity Agent' : 'Standard Copilot'}): ${p.selectedModel || 'Auto'}. Click to toggle chat.`
-              : 'No Gemini API key connected — click to connect'}
+              : 'No AI API key connected — click to connect Gemini or Claude'}
             onClick={() => (p.user?.has_api_key ? setAiChatOpen(!aiChatOpen) : p.setModal('api-key'))}
           >
             <Sparkles size={13} />
@@ -4760,7 +4804,7 @@ export default function StudioPage(p: StudioProps) {
             <div className="eyebrow">AI ARCHITECTURE & FAILOVER</div>
             <h2>Configure Model Waterfall</h2>
             <p className="modal-subtitle">
-              When your chosen starting model encounters rate limits (429), server load (503), or output token caps, execution automatically cascades down this list from first to last without dropping progress.
+              When your chosen model hits rate limits (429), overload (529/503), or output token caps, execution automatically cascades down this list—including cross-provider failovers between Gemini and Claude—without losing progress.
             </p>
 
             <div className="waterfall-list-container">
@@ -4772,7 +4816,12 @@ export default function StudioPage(p: StudioProps) {
                 {customWaterfall.map((modName, idx) => (
                   <div key={`${modName}-${idx}`} className="waterfall-item-row">
                     <span className="waterfall-alias-tag">M{idx + 1}</span>
-                    <span className="waterfall-model-name">{modName}</span>
+                    <span className="waterfall-model-name">
+                      {modName}{' '}
+                      <small style={{ opacity: 0.65, fontSize: 10 }}>
+                        ({modName.toLowerCase().startsWith('claude-') || modName.toLowerCase().startsWith('anthropic:') ? 'Claude' : 'Gemini'})
+                      </small>
+                    </span>
                     <div className="waterfall-item-actions">
                       <button
                         type="button"
@@ -4849,11 +4898,15 @@ export default function StudioPage(p: StudioProps) {
                   <option value="">-- Select model to add --</option>
                   {p.models
                     .filter(m => !m.dynamic && !customWaterfall.includes(m.id.replace('models/', '')))
-                    .map(m => (
-                      <option key={m.id} value={m.id.replace('models/', '')}>
-                        {m.display_name} ({m.id.replace('models/', '')})
-                      </option>
-                    ))
+                    .map(m => {
+                      const provTag = m.provider === 'anthropic' || m.id.toLowerCase().startsWith('claude-') ? 'Claude' : 'Gemini'
+                      const cleanId = m.id.replace('models/', '')
+                      return (
+                        <option key={m.id} value={cleanId}>
+                          [{provTag}] {m.display_name} ({cleanId})
+                        </option>
+                      )
+                    })
                   }
                 </select>
                 <button
@@ -4953,7 +5006,7 @@ export default function StudioPage(p: StudioProps) {
         files={p.tree.map((f) => f.name)}
         onOpenFile={(path) => openFileTab(path)}
         actions={[
-          { id: 'cmd-screenshare', label: screenShareActive ? 'Stop Live Screen Share' : 'Share Screen Live with Gemini', hint: 'Vision', icon: 'preview', run: () => (screenShareActive ? stopScreenShare() : void startScreenShare()) },
+          { id: 'cmd-screenshare', label: screenShareActive ? 'Stop Live Screen Share' : 'Share Screen Live with AI', hint: 'Vision', icon: 'preview', run: () => (screenShareActive ? stopScreenShare() : void startScreenShare()) },
           { id: 'cmd-picker', label: pickerActive ? 'Disable Element Picker' : 'Enable Click-to-Edit Element Picker', hint: 'Preview', icon: 'picker', run: () => { const n = !pickerActive; setPickerActive(n); postToPreview({ type: 'yulya:set-picker', active: n }) } },
           { id: 'cmd-diagnostics', label: 'Run Static Project Diagnostics', hint: 'Audit', icon: 'terminal', run: () => runQuickDiagnostics() },
           { id: 'cmd-providers', label: 'Inspect AI Providers & Specialist Agents', hint: 'Multi-Agent', icon: 'ai', run: () => void inspectProvidersAndAgents() },
@@ -5033,7 +5086,13 @@ function IdeProfileMenu({
           <div className="vsc-popover-username">{username}</div>
           <div className={`vsc-popover-badge ${hasKey ? 'badge-active' : 'badge-idle'}`}>
             <span className="vsc-popover-badge-dot" />
-            {hasKey ? 'Gemini AI Ready' : 'No Gemini Key'}
+            {user?.connected_providers?.gemini && user?.connected_providers?.anthropic
+              ? 'Gemini + Claude Ready'
+              : user?.connected_providers?.anthropic
+              ? 'Claude AI Ready'
+              : hasKey
+              ? 'Gemini AI Ready'
+              : 'No AI Key'}
           </div>
         </div>
       </div>
@@ -5066,8 +5125,8 @@ function IdeProfileMenu({
         >
           <Settings2 size={15} />
           <div className="vsc-popover-item-text">
-            <span>AI Key & Models</span>
-            <small>Configure Gemini token & waterfall cascade</small>
+            <span>AI Keys &amp; Models</span>
+            <small>Configure Gemini / Claude keys &amp; waterfall</small>
           </div>
         </button>
 

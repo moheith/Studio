@@ -88,6 +88,23 @@ export type UserTokens = {
   turns_count: number
 }
 
+export type ConnectedProviders = {
+  gemini: boolean
+  anthropic: boolean
+  openai?: boolean
+}
+
+export type AiModelOption = {
+  id: string
+  provider?: 'gemini' | 'anthropic' | 'openai' | string
+  display_name: string
+  input_token_limit?: number | null
+  output_token_limit?: number | null
+  thinking?: boolean
+  dynamic?: boolean
+  resolved_model?: string | null
+}
+
 export type User = {
   id?: string
   username: string
@@ -97,6 +114,7 @@ export type User = {
   avatar?: string
   auth_provider?: string
   has_api_key?: boolean
+  connected_providers?: ConnectedProviders
   waterfall?: string[]
   tokens?: UserTokens
   created_at?: number
