@@ -7,6 +7,7 @@ and mixed-provider Waterfall failover)—with OpenAI GPT cleanly slotted for fut
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -68,7 +69,7 @@ PROVIDER_CATALOG: dict[str, ProviderSpec] = {
         default_base_url="https://api.anthropic.com/v1",
         supports_image_gen=False,
         supports_tts=False,
-        supports_web_search=True,
+        supports_web_search=False,
     ),
     "openai": ProviderSpec(
         id="openai",
@@ -181,14 +182,14 @@ def parse_provider_model(raw_model: str) -> tuple[str, str]:
 def _claude_version_tuple(model_id: str) -> tuple[int, int]:
     """Parse version numbers from Claude IDs (e.g. claude-opus-5-5 -> (5, 5), claude-3-7-sonnet -> (3, 7))."""
     mid = (model_id or "").lower()
-    # Pattern 1: claude-<tier>-<major>[-.<minor>] (e.g. claude-opus-5-5, claude-sonnet-4-6, claude-fable-5-2)
-    m1 = re.search(r"claude-(?:fable|opus|sonnet|haiku)-(\d+)(?:[-.](\d+))?", mid)
+    # Pattern 1: claude-<tier>-<major>[-.<minor>] (e.g. claude-opus-5-5, claude-sonnet-4-6, claude-fable-5-2, claude-mythos-5-2)
+    m1 = re.search(r"claude-[a-z]+-(\d+)(?:[-.](\d+))?", mid)
     if m1:
         major = int(m1.group(1))
         minor_raw = m1.group(2)
         minor = int(minor_raw) if (minor_raw and len(minor_raw) <= 2) else 0
         return major, minor
-    # Pattern 2: claude-<major>[-.<minor>]-<tier> (e.g. claude-3-7-sonnet-20250219, claude-3-5-haiku)
+    # Pattern 2: claude-<major>[-.<minor>]-<tier> (e.g. claude-3-7-sonnet-20250219, claude-3-5-haiku, claude-3-haiku-20240307)
     m2 = re.search(r"claude-(\d+)(?:[-.](\d+))?-", mid)
     if m2:
         major = int(m2.group(1))
@@ -199,10 +200,10 @@ def _claude_version_tuple(model_id: str) -> tuple[int, int]:
 
 
 def rank_anthropic_model(model_row: dict[str, Any]) -> tuple[Any, ...]:
-    """Sort newest flagship Claude models first (Fable/Opus -> Sonnet -> Haiku; aliases before dated snapshots)."""
+    """Sort newest flagship Claude models first (Fable/Mythos/Opus -> Sonnet -> Haiku; aliases before dated snapshots)."""
     mid = str(model_row.get("id") or "").lower()
     major, minor = _claude_version_tuple(mid)
-    if "fable" in mid:
+    if "fable" in mid or "mythos" in mid:
         tier_rank = 0
     elif "opus" in mid:
         tier_rank = 1
@@ -217,11 +218,11 @@ def rank_anthropic_model(model_row: dict[str, Any]) -> tuple[Any, ...]:
 
 
 def is_claude_thinking_model(model_id: str) -> bool:
-    """Return True for Claude 3.7+, 4.x, 5.x, and Fable models supporting extended or adaptive thinking."""
+    """Return True for Claude 3.7+, 4.x, 5.x, and Fable/Mythos models supporting extended or adaptive thinking."""
     mid = (model_id or "").lower()
     if not mid.startswith("claude-"):
         return False
-    if "fable" in mid:
+    if "fable" in mid or "mythos" in mid:
         return True
     major, minor = _claude_version_tuple(mid)
     if major >= 4:
@@ -231,30 +232,45 @@ def is_claude_thinking_model(model_id: str) -> bool:
     return False
 
 
+def claude_safe_max_tokens(model_id: str, desired: int = 8192, model_output_limit: int | None = None) -> int:
+    """Respect legacy Claude 3.0's strict 4096 max_tokens ceiling and optional live model output limits."""
+    major, minor = _claude_version_tuple(model_id)
+    cap = 4096 if (major == 3 and minor == 0) else desired
+    if model_output_limit and isinstance(model_output_limit, int) and model_output_limit >= 1024:
+        cap = min(cap, model_output_limit)
+    return max(1024, min(cap, desired))
+
+
 def build_claude_thinking_config(
     model_id: str,
     is_antigravity: bool,
     is_plan_mode: bool,
+    model_output_limit: int | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, int]:
-    """Return (thinking_param, output_config_param, max_tokens) compatible with BOTH Claude 3.7–4.6 and 4.7+/5.x+."""
+    """Return (thinking_param, output_config_param, max_tokens) compatible with Claude 3.0, 3.5, 3.7–4.6, and 4.7+/5.x+."""
     if not is_claude_thinking_model(model_id):
-        return None, None, 8192
+        return None, None, claude_safe_max_tokens(model_id, 8192, model_output_limit)
     mid = model_id.lower()
     major, minor = _claude_version_tuple(mid)
-    # Claude 4.7+, 5.x+, and Fable use adaptive thinking + effort (manual budget_tokens returns HTTP 400 on 4.7+/5.x!)
-    uses_adaptive = major >= 5 or (major == 4 and minor >= 7) or "fable" in mid
+    # Claude 4.7+, 5.x+, Fable & Mythos use adaptive thinking + effort (manual budget_tokens returns HTTP 400!)
+    # Include display="summarized" so Claude 4.7+/5.x+ actually stream visible reasoning into the Thinking panel.
+    uses_adaptive = major >= 5 or (major == 4 and minor >= 7) or "fable" in mid or "mythos" in mid
     if uses_adaptive:
         if is_antigravity:
-            return {"type": "adaptive"}, {"effort": "high"}, 16384
+            return {"type": "adaptive", "display": "summarized"}, {"effort": "high"}, claude_safe_max_tokens(model_id, 16384, model_output_limit)
         if is_plan_mode:
-            return {"type": "adaptive"}, {"effort": "medium"}, 12288
-        return {"type": "adaptive"}, None, 8192
+            return {"type": "adaptive", "display": "summarized"}, {"effort": "medium"}, claude_safe_max_tokens(model_id, 12288, model_output_limit)
+        return {"type": "adaptive", "display": "summarized"}, None, claude_safe_max_tokens(model_id, 8192, model_output_limit)
     # Claude 3.7 / 4.0–4.6 use manual extended thinking (max_tokens must strictly exceed budget_tokens)
     if is_antigravity:
-        return {"type": "enabled", "budget_tokens": 4096}, None, 16384
+        max_t = claude_safe_max_tokens(model_id, 16384, model_output_limit)
+        budget = min(4096, max(1024, max_t - 2048))
+        return {"type": "enabled", "budget_tokens": budget}, None, max_t
     if is_plan_mode:
-        return {"type": "enabled", "budget_tokens": 2048}, None, 12288
-    return None, None, 8192
+        max_t = claude_safe_max_tokens(model_id, 12288, model_output_limit)
+        budget = min(2048, max(1024, max_t - 2048))
+        return {"type": "enabled", "budget_tokens": budget}, None, max_t
+    return None, None, claude_safe_max_tokens(model_id, 8192, model_output_limit)
 
 
 def anthropic_headers(api_key: str, api_version: str = DEFAULT_ANTHROPIC_API_VERSION) -> dict[str, str]:
@@ -358,8 +374,13 @@ async def fetch_all_connected_models(
         client = httpx.AsyncClient(timeout=15.0)
     assert client is not None
 
+    connected = get_connected_providers_map(user)
     gem_key = resolve_user_provider_key(user, "gemini", decrypt_fn)
     ant_key = resolve_user_provider_key(user, "anthropic", decrypt_fn)
+    if any(connected.values()) and not gem_key and not ant_key:
+        if owns_client:
+            await client.aclose()
+        raise HTTPException(428, "Stored API key could not be decrypted. Please reconnect your key.")
 
     async def _get_gemini() -> list[dict[str, Any]]:
         if not gem_key:
@@ -546,10 +567,30 @@ def prune_canonical_images(canonical_history: list[dict[str, Any]], keep_recent:
     return pruned
 
 
+def _sniff_image_mime(b64_data: str, declared_mime: str = "image/jpeg") -> str:
+    """Match actual image magic bytes against Anthropic's strict media_type allowlist to avoid HTTP 400 mismatches."""
+    try:
+        head = base64.b64decode(b64_data[:32] + "===")
+        if head.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if head.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if head.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif"
+        if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
+            return "image/webp"
+    except Exception:
+        pass
+    clean = (declared_mime or "").split(";", 1)[0].strip().lower()
+    if clean == "image/jpg":
+        return "image/jpeg"
+    return clean if clean in {"image/jpeg", "image/png", "image/gif", "image/webp"} else "image/jpeg"
+
+
 def canonical_history_to_gemini(canonical_history: list[dict[str, Any]], keep_recent_images: int = 2) -> list[dict[str, Any]]:
     """Serialize canonical multi-provider conversation history into Gemini `contents` (preserving Gemini thoughtSignature)."""
     pruned = prune_canonical_images(canonical_history, keep_recent=keep_recent_images)
-    out: list[dict[str, Any]] = []
+    raw_out: list[dict[str, Any]] = []
     for msg in pruned:
         role = msg.get("role", "user")
         if role == "assistant":
@@ -558,15 +599,21 @@ def canonical_history_to_gemini(canonical_history: list[dict[str, Any]], keep_re
                 parts = list(msg["raw_parts"])
             else:
                 parts = []
+                attached_skip_sig = False
                 for blk in msg.get("blocks") or []:
                     btype = blk.get("type")
                     if btype == "text" and blk.get("text"):
                         parts.append({"text": str(blk["text"])})
                     elif btype == "tool_call":
-                        parts.append({"functionCall": {"name": blk["name"], "args": blk.get("args") or {}}})
+                        fc_part: dict[str, Any] = {"functionCall": {"name": blk["name"], "args": blk.get("args") or {}}}
+                        # Official Google sentinel for cross-provider/non-Gemini functionCall turns on Gemini 3+/4+
+                        if not attached_skip_sig:
+                            fc_part["thoughtSignature"] = "skip_thought_signature_validator"
+                            attached_skip_sig = True
+                        parts.append(fc_part)
                 if not parts:
                     parts = [{"text": "..."}]
-            out.append({"role": "model", "parts": parts})
+            raw_out.append({"role": "model", "parts": parts})
         else:
             parts = []
             for blk in msg.get("blocks") or []:
@@ -574,31 +621,87 @@ def canonical_history_to_gemini(canonical_history: list[dict[str, Any]], keep_re
                 if btype == "text" and blk.get("text"):
                     parts.append({"text": str(blk["text"])})
                 elif btype == "image" and blk.get("data"):
-                    parts.append({"inlineData": {"mimeType": blk.get("mime_type", "image/jpeg"), "data": blk["data"]}})
+                    parts.append({"inlineData": {"mimeType": _sniff_image_mime(blk["data"], blk.get("mime_type", "image/jpeg")), "data": blk["data"]}})
                 elif btype == "tool_result":
-                    parts.append({"functionResponse": {"name": blk["name"], "response": blk.get("result") or {}}})
+                    fr_obj: dict[str, Any] = {"name": blk["name"], "response": blk.get("result") or {}}
+                    if blk.get("gemini_call_id"):
+                        fr_obj["id"] = str(blk["gemini_call_id"])
+                    parts.append({"functionResponse": fr_obj})
                     for img_mime, img_b64 in blk.get("images") or []:
-                        parts.append({"inlineData": {"mimeType": img_mime, "data": img_b64}})
+                        parts.append({"inlineData": {"mimeType": _sniff_image_mime(img_b64, img_mime), "data": img_b64}})
                     if blk.get("omitted_images_note"):
                         parts.append({"text": blk["omitted_images_note"]})
             if not parts:
                 parts = [{"text": "Continue."}]
-            out.append({"role": "user", "parts": parts})
-    return out
+            raw_out.append({"role": "user", "parts": parts})
+
+    # Enforce alternating user/model turns (merge consecutive same-role messages, ensure starts with user)
+    merged: list[dict[str, Any]] = []
+    for m in raw_out:
+        if not merged and m["role"] != "user":
+            merged.append({"role": "user", "parts": [{"text": "Begin session."}]})
+        if merged and merged[-1]["role"] == m["role"]:
+            merged[-1] = {"role": m["role"], "parts": list(merged[-1]["parts"]) + list(m["parts"])}
+        else:
+            merged.append({"role": m["role"], "parts": list(m["parts"])})
+    return merged
 
 
-def canonical_history_to_anthropic(canonical_history: list[dict[str, Any]], keep_recent_images: int = 2) -> list[dict[str, Any]]:
+def anthropic_history_supports_thinking(canonical_history: list[dict[str, Any]], active_model: str) -> bool:
+    """Return True if the latest assistant tool-call chain is safe to send with Anthropic thinking enabled."""
+    for msg in reversed(canonical_history):
+        if msg.get("role") != "assistant":
+            continue
+        has_tool_call = any(b.get("type") == "tool_call" for b in (msg.get("blocks") or []))
+        if not has_tool_call:
+            return True
+        # An active tool_use turn in history MUST originate from this same Anthropic model with a signed thinking/redacted_thinking block
+        if msg.get("provider") != "anthropic":
+            return False
+        if active_model and msg.get("model") and msg.get("model") != active_model:
+            return False
+        raw = msg.get("raw_parts") or []
+        return any(
+            (b.get("type") == "thinking" and bool(b.get("signature"))) or b.get("type") == "redacted_thinking"
+            for b in raw
+        )
+    return True
+
+
+def canonical_history_to_anthropic(
+    canonical_history: list[dict[str, Any]],
+    keep_recent_images: int = 2,
+    *,
+    active_model: str = "",
+    thinking_enabled: bool = False,
+    enable_context_cache: bool = False,
+) -> list[dict[str, Any]]:
     """Serialize canonical history into strict Anthropic `messages` (preserving Claude thinking+signatures & tool_result images)."""
     pruned = prune_canonical_images(canonical_history, keep_recent=keep_recent_images)
     raw_msgs: list[dict[str, Any]] = []
+    # Cap base64 image length strictly below Anthropic's 5 MB hard image block limit
+    max_ant_img_b64 = 4_850_000
     for msg in pruned:
         role = msg.get("role", "user")
         if role == "assistant":
-            if msg.get("provider") == "anthropic" and msg.get("raw_parts"):
-                content: list[dict[str, Any]] = [
-                    b for b in msg["raw_parts"]
-                    if not (b.get("type") == "text" and not str(b.get("text") or "").strip())
-                ]
+            same_ant_model = (
+                msg.get("provider") == "anthropic"
+                and bool(msg.get("raw_parts"))
+                and (not active_model or not msg.get("model") or msg.get("model") == active_model)
+            )
+            if same_ant_model:
+                content = []
+                for b in msg["raw_parts"]:
+                    bt = b.get("type")
+                    if bt == "text" and not str(b.get("text") or "").strip():
+                        continue
+                    if bt == "thinking":
+                        # Anthropic strictly rejects thinking blocks missing signature or when thinking is disabled
+                        if not thinking_enabled or not b.get("signature"):
+                            continue
+                    if bt == "redacted_thinking" and not thinking_enabled:
+                        continue
+                    content.append(dict(b))
             else:
                 content = []
                 for blk in msg.get("blocks") or []:
@@ -625,10 +728,11 @@ def canonical_history_to_anthropic(canonical_history: list[dict[str, Any]], keep
                 if btype == "tool_result":
                     res_json = json.dumps(blk.get("result") or {}, ensure_ascii=False)
                     imgs = blk.get("images") or []
-                    if imgs or blk.get("omitted_images_note"):
+                    valid_imgs = [(m, d) for m, d in imgs if isinstance(d, str) and 0 < len(d) <= max_ant_img_b64]
+                    if valid_imgs or blk.get("omitted_images_note") or (imgs and not valid_imgs):
                         tr_content: list[dict[str, Any]] = [{"type": "text", "text": res_json}]
-                        for img_mime, img_b64 in imgs:
-                            safe_mime = img_mime if img_mime in {"image/jpeg", "image/png", "image/gif", "image/webp"} else "image/jpeg"
+                        for img_mime, img_b64 in valid_imgs:
+                            safe_mime = _sniff_image_mime(img_b64, img_mime)
                             tr_content.append(
                                 {
                                     "type": "image",
@@ -637,6 +741,8 @@ def canonical_history_to_anthropic(canonical_history: list[dict[str, Any]], keep
                             )
                         if blk.get("omitted_images_note"):
                             tr_content.append({"type": "text", "text": blk["omitted_images_note"]})
+                        elif imgs and not valid_imgs:
+                            tr_content.append({"type": "text", "text": "[Image exceeded 5MB inline vision cap; file was saved to project]"})
                         tool_result_blocks.append(
                             {
                                 "type": "tool_result",
@@ -653,14 +759,15 @@ def canonical_history_to_anthropic(canonical_history: list[dict[str, Any]], keep
                             }
                         )
                 elif btype == "image" and blk.get("data"):
-                    raw_mime = str(blk.get("mime_type") or "image/jpeg")
-                    safe_mime = raw_mime if raw_mime in {"image/jpeg", "image/png", "image/gif", "image/webp"} else "image/jpeg"
-                    other_blocks.append(
-                        {
-                            "type": "image",
-                            "source": {"type": "base64", "media_type": safe_mime, "data": blk["data"]},
-                        }
-                    )
+                    img_b64 = str(blk["data"])
+                    if len(img_b64) <= max_ant_img_b64:
+                        safe_mime = _sniff_image_mime(img_b64, str(blk.get("mime_type") or "image/jpeg"))
+                        other_blocks.append(
+                            {
+                                "type": "image",
+                                "source": {"type": "base64", "media_type": safe_mime, "data": img_b64},
+                            }
+                        )
                 elif btype == "text" and str(blk.get("text") or "").strip():
                     other_blocks.append({"type": "text", "text": str(blk["text"])})
             # Anthropic requires tool_result blocks FIRST inside a user message following tool_use!
@@ -669,15 +776,31 @@ def canonical_history_to_anthropic(canonical_history: list[dict[str, Any]], keep
                 content = [{"type": "text", "text": "Continue."}]
             raw_msgs.append({"role": "user", "content": content})
 
-    # Enforce strict Anthropic alternating role rule (merge consecutive same-role messages, ensure starts with user)
+    # Enforce strict Anthropic alternating role rule (never mutate original lists; keep tool_result blocks FIRST when merging user turns)
     merged: list[dict[str, Any]] = []
     for m in raw_msgs:
         if not merged and m["role"] != "user":
             merged.append({"role": "user", "content": [{"type": "text", "text": "Begin session."}]})
         if merged and merged[-1]["role"] == m["role"]:
-            merged[-1]["content"].extend(m["content"])
+            combined = list(merged[-1]["content"]) + list(m["content"])
+            if m["role"] == "user":
+                trs = [b for b in combined if b.get("type") == "tool_result"]
+                non_trs = [b for b in combined if b.get("type") != "tool_result"]
+                combined = trs + non_trs
+            merged[-1] = {"role": m["role"], "content": combined}
         else:
-            merged.append(m)
+            merged.append({"role": m["role"], "content": list(m["content"])})
+
+    # Add 3rd prompt-cache breakpoint on the initial user context snapshot (up to 220 KB project files!) for multi-step loops
+    if enable_context_cache and len(merged) >= 2:
+        for idx_m in range(len(merged) - 1, -1, -1):
+            if merged[idx_m]["role"] == "user" and merged[idx_m]["content"]:
+                # Cache the prompt turn containing the inline project files snapshot (before tool loops)
+                if idx_m < len(merged) - 1:
+                    last_blk = merged[idx_m]["content"][-1]
+                    if isinstance(last_blk, dict) and last_blk.get("type") in {"text", "tool_result"}:
+                        merged[idx_m]["content"][-1] = {**last_blk, "cache_control": {"type": "ephemeral"}}
+                    break
     return merged
 
 
@@ -700,9 +823,10 @@ def resolve_user_provider_key(
     p = (provider or "gemini").lower()
     provider_keys = user.get("provider_keys") if isinstance(user.get("provider_keys"), dict) else {}
     slot = provider_keys.get(p) if isinstance(provider_keys.get(p), dict) else None
-    ciphertext = (slot or {}).get("ciphertext")
-    if not ciphertext and p == "gemini":
-        ciphertext = user.get("api_key_ciphertext")
+    if p == "gemini":
+        ciphertext = user.get("api_key_ciphertext") or (slot or {}).get("ciphertext")
+    else:
+        ciphertext = (slot or {}).get("ciphertext")
     if not ciphertext:
         return None
     try:
@@ -746,21 +870,21 @@ def pick_model_for_tier(
     candidates = [m for m in models if not m.get("dynamic") and m.get("id")]
     if provider_filter:
         pf = provider_filter.lower()
-        scoped = [m for m in candidates if (m.get("provider") or parse_provider_model(str(m["id"]))[0]) == pf]
-        if scoped:
-            candidates = scoped
+        candidates = [m for m in candidates if (m.get("provider") or parse_provider_model(str(m["id"]))[0]) == pf]
+        if not candidates:
+            return None
     if not candidates:
         return None
     t = (tier or "any").lower()
     if t == "pro":
         for m in candidates:
             mid = str(m.get("id") or "").lower()
-            if any(k in mid for k in ("fable", "opus", "ultra", "argon", "pro", "sonnet")) and "lite" not in mid:
+            if any(k in mid for k in ("fable", "mythos", "opus", "carbon", "neon", "ultra", "argon", "pro", "sonnet")) and "lite" not in mid:
                 return str(m["id"])
     elif t == "flash":
         for m in candidates:
             mid = str(m.get("id") or "").lower()
-            if any(k in mid for k in ("flash", "haiku", "mini", "sonnet")) and "lite" not in mid:
+            if any(k in mid for k in ("flash", "hydrogen", "haiku", "mini", "sonnet")) and "lite" not in mid:
                 return str(m["id"])
     return pick_best_multi_provider_model(candidates, preferred_provider=provider_filter) or str(candidates[0]["id"])
 
@@ -769,21 +893,30 @@ def build_available_agents_catalog(
     user: dict[str, Any],
     live_models: list[dict[str, Any]],
     active_model: str = "",
+    *,
+    allow_delegation: bool = True,
 ) -> dict[str, Any]:
     """Build the live multi-provider agent/model discovery payload returned by /api/ai/agents and list_available_agents."""
     providers = list_providers_summary(user)
     connected_providers = [p["id"] for p in providers if p["connected"]]
     non_dyn = [m for m in live_models if not m.get("dynamic") and m.get("id")]
-    compact_models = [
-        {
-            "provider": m.get("provider") or parse_provider_model(str(m.get("id") or ""))[0],
-            "id": m.get("id"),
-            "display_name": m.get("display_name") or m.get("id"),
-            "thinking": bool(m.get("thinking")),
-            "input_token_limit": m.get("input_token_limit"),
-        }
-        for m in non_dyn[:40]
-    ]
+    # Cap per provider (top 20 each) so a large Gemini catalog never truncates Claude models out of discovery!
+    per_provider_counts: dict[str, int] = {}
+    compact_models: list[dict[str, Any]] = []
+    for m in non_dyn:
+        prov = str(m.get("provider") or parse_provider_model(str(m.get("id") or ""))[0])
+        if per_provider_counts.get(prov, 0) >= 20:
+            continue
+        per_provider_counts[prov] = per_provider_counts.get(prov, 0) + 1
+        compact_models.append(
+            {
+                "provider": prov,
+                "id": m.get("id"),
+                "display_name": m.get("display_name") or m.get("id"),
+                "thinking": bool(m.get("thinking")),
+                "input_token_limit": m.get("input_token_limit"),
+            }
+        )
     specialists: list[dict[str, Any]] = []
     for prof in DEFAULT_SPECIALIST_AGENTS.values():
         chosen = pick_model_for_tier(compact_models, prof.recommended_tier) or active_model
@@ -796,18 +929,21 @@ def build_available_agents_catalog(
                 "recommended_tier": prof.recommended_tier,
                 "default_provider": chosen_provider,
                 "default_model": chosen_id,
-                "available": chosen_provider in connected_providers and bool(chosen_id),
+                "available": allow_delegation and chosen_provider in connected_providers and bool(chosen_id),
             }
         )
-    cross_hint = (
-        "Both Gemini and Anthropic Claude are connected! Pass target_model='anthropic' or 'gemini' "
-        "(or any exact model ID listed in available_models) to delegate_agent_task for cross-AI collaboration."
-        if ("gemini" in connected_providers and "anthropic" in connected_providers)
-        else (
+    if not allow_delegation:
+        cross_hint = "Enable Antigravity mode to delegate tasks across specialist sub-agents and connected AI providers."
+    elif "gemini" in connected_providers and "anthropic" in connected_providers:
+        cross_hint = (
+            "Both Gemini and Anthropic Claude are connected! Pass target_model='anthropic' or 'gemini' "
+            "(or any exact model ID listed in available_models) to delegate_agent_task for cross-AI collaboration."
+        )
+    else:
+        cross_hint = (
             "Call delegate_agent_task(agent_id, task, target_model?, context_snippets?) to consult "
             "a specialist or another connected model/provider."
         )
-    )
     return {
         "providers": providers,
         "connected_providers": connected_providers,
@@ -895,6 +1031,7 @@ async def execute_delegated_agent_task(
         client = httpx.AsyncClient(timeout=httpx.Timeout(75.0, connect=15.0))
     assert client is not None
 
+    delegate_timeout = httpx.Timeout(75.0, connect=15.0)
     try:
         if provider == "anthropic":
             think_param, effort_param, max_tok = build_claude_thinking_config(model_id, is_antigravity=False, is_plan_mode=True)
@@ -912,6 +1049,7 @@ async def execute_delegated_agent_task(
                 f"{anthropic_api_base}/messages",
                 headers=anthropic_headers(api_key, anthropic_version),
                 json=ant_body,
+                timeout=delegate_timeout,
             )
             if resp.status_code == 400 and (think_param or effort_param):
                 ant_body.pop("thinking", None)
@@ -920,20 +1058,23 @@ async def execute_delegated_agent_task(
                     f"{anthropic_api_base}/messages",
                     headers=anthropic_headers(api_key, anthropic_version),
                     json=ant_body,
+                    timeout=delegate_timeout,
                 )
         else:
             req_body: dict[str, Any] = {
                 "systemInstruction": {"parts": [{"text": prof.system_prompt}]},
                 "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
-                "generationConfig": {"maxOutputTokens": 4096},
+                "generationConfig": {"maxOutputTokens": 12288},
             }
-            think_cfg = build_thinking_config(model_id, is_antigravity=True, is_plan_mode=True)
+            # Use medium thinking level for delegated Gemini calls so high thinking never starves output text
+            think_cfg = build_thinking_config(model_id, is_antigravity=False, is_plan_mode=True)
             if think_cfg:
                 req_body["generationConfig"]["thinkingConfig"] = think_cfg
             resp = await client.post(
                 f"{gemini_api_base}/models/{model_id}:generateContent",
                 headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
                 json=req_body,
+                timeout=delegate_timeout,
             )
             if resp.status_code == 400 and think_cfg:
                 req_body["generationConfig"].pop("thinkingConfig", None)
@@ -941,6 +1082,7 @@ async def execute_delegated_agent_task(
                     f"{gemini_api_base}/models/{model_id}:generateContent",
                     headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
                     json=req_body,
+                    timeout=delegate_timeout,
                 )
     except httpx.TimeoutException:
         return {"error": f"Delegated agent '{prof.id}' ({provider}:{model_id}) timed out.", "provider": provider, "model": model_id}

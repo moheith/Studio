@@ -103,11 +103,11 @@ def rank_chat_model(model_row: dict[str, Any]) -> tuple[Any, ...]:
     else:
         family_rank = 3
 
-    if any(k in mid for k in ("argon", "ultra")):
+    if any(k in mid for k in ("carbon", "argon", "ultra")):
         tier_rank = 0
-    elif "pro" in mid and "lite" not in mid:
+    elif any(k in mid for k in ("pro", "neon")) and "lite" not in mid:
         tier_rank = 1
-    elif "flash" in mid and "lite" not in mid:
+    elif any(k in mid for k in ("flash", "hydrogen")) and "lite" not in mid:
         tier_rank = 2
     elif "lite" in mid:
         tier_rank = 3
@@ -437,61 +437,88 @@ async def safe_url_fetch(url: str, max_chars: int = 16000) -> dict[str, Any]:
     parsed = urlparse(clean_url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise HTTPException(400, "url_fetch requires a valid public http:// or https:// URL")
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        raise HTTPException(400, "url_fetch URL contains an invalid port")
     host = parsed.hostname.lower()
     if host in {"localhost", "127.0.0.1", "0.0.0.0", "::1"} or host.endswith((".local", ".internal", ".localhost")):
         raise HTTPException(403, "Blocked private or local hostname")
 
     loop = asyncio.get_running_loop()
     try:
-        infos = await loop.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except Exception:
         raise HTTPException(400, f"Could not resolve hostname '{host}'")
     if not infos:
         raise HTTPException(400, f"Could not resolve hostname '{host}'")
+    pinned_ip = ""
     for info in infos:
-        ip_str = info[4][0]
+        ip_str = str(info[4][0])
         if not _is_public_ip(ip_str):
             raise HTTPException(403, "Access to private, loopback, or metadata IP addresses is blocked")
+        if not pinned_ip:
+            pinned_ip = ip_str
+
+    # Pin the resolved public IP into the request URL to eliminate DNS-rebinding TOCTOU while keeping Host + TLS SNI
+    pinned_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    default_port = 443 if parsed.scheme == "https" else 80
+    pinned_netloc = f"{pinned_host}:{port}" if port != default_port else pinned_host
+    orig_netloc = f"{host}:{port}" if port != default_port else host
+    path_and_query = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    pinned_url = f"{parsed.scheme}://{pinned_netloc}{path_and_query}"
 
     max_download_bytes = 262_144  # Hard 256 KiB streaming cap prevents OOM on Render Free 512 MB workers
     buf = bytearray()
     truncated_stream = False
-    async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0), follow_redirects=False) as client:
-        async with client.stream(
-            "GET",
-            clean_url,
-            headers={"User-Agent": "YulyaStudioBot/3.0 (+https://studio.yulya.me)", "Accept": "text/html,application/json,text/plain,*/*;q=0.8"},
-        ) as resp:
-            status_code = resp.status_code
-            ctype = (resp.headers.get("content-type") or "").lower()
-            if status_code in {301, 302, 303, 307, 308}:
-                loc = resp.headers.get("location", "")
-                return {"url": clean_url, "status": status_code, "redirect_to": loc, "note": "Redirect returned; call url_fetch on the target URL if public."}
-            if status_code >= 400:
-                return {"url": clean_url, "status": status_code, "error": f"Remote server returned HTTP {status_code}"}
-            # Defense-in-depth: re-verify connected peer IP when exposed by network_stream (blocks DNS rebinding)
-            try:
-                net_stream = resp.extensions.get("network_stream")
-                if net_stream is not None and hasattr(net_stream, "get_extra_info"):
-                    peer = net_stream.get_extra_info("peername")
-                    if isinstance(peer, tuple) and peer and not _is_public_ip(str(peer[0])):
-                        raise HTTPException(403, "Blocked connection to non-public peer IP")
-            except HTTPException:
-                raise
-            except Exception:
-                pass
-            async for chunk in resp.aiter_bytes(chunk_size=16384):
-                if not chunk:
-                    continue
-                remaining = max_download_bytes - len(buf)
-                if remaining <= 0:
-                    truncated_stream = True
-                    break
-                if len(chunk) > remaining:
-                    buf.extend(chunk[:remaining])
-                    truncated_stream = True
-                    break
-                buf.extend(chunk)
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0), follow_redirects=False) as client:
+            async with client.stream(
+                "GET",
+                pinned_url,
+                headers={
+                    "Host": orig_netloc,
+                    "User-Agent": "YulyaStudioBot/3.0 (+https://studio.yulya.me)",
+                    "Accept": "text/html,application/json,text/plain,*/*;q=0.8",
+                },
+                extensions={"sni_hostname": host} if parsed.scheme == "https" else None,
+            ) as resp:
+                # Verify connected peer IP BEFORE exposing any HTTP status or redirect Location header
+                try:
+                    net_stream = resp.extensions.get("network_stream")
+                    if net_stream is not None and hasattr(net_stream, "get_extra_info"):
+                        peer = net_stream.get_extra_info("peername")
+                        if isinstance(peer, tuple) and peer and not _is_public_ip(str(peer[0])):
+                            raise HTTPException(403, "Blocked connection to non-public peer IP")
+                except HTTPException:
+                    raise
+                except Exception:
+                    pass
+                status_code = resp.status_code
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if status_code in {301, 302, 303, 307, 308}:
+                    loc = resp.headers.get("location", "")
+                    return {"url": clean_url, "status": status_code, "redirect_to": loc, "note": "Redirect returned; call url_fetch on the target URL if public."}
+                if status_code >= 400:
+                    return {"url": clean_url, "status": status_code, "error": f"Remote server returned HTTP {status_code}"}
+                async for chunk in resp.aiter_bytes(chunk_size=16384):
+                    if not chunk:
+                        continue
+                    remaining = max_download_bytes - len(buf)
+                    if remaining <= 0:
+                        truncated_stream = True
+                        break
+                    if len(chunk) > remaining:
+                        buf.extend(chunk[:remaining])
+                        truncated_stream = True
+                        break
+                    buf.extend(chunk)
+    except HTTPException:
+        raise
+    except httpx.TimeoutException:
+        raise HTTPException(504, f"Timed out fetching '{host}'")
+    except httpx.HTTPError:
+        raise HTTPException(502, f"Could not connect to '{host}'")
 
     raw_text = bytes(buf).decode("utf-8", "replace")[:120000]
     if "html" in ctype:
@@ -638,6 +665,8 @@ async def generate_image_nano_banana(
 ) -> tuple[bytes, str]:
     """Generate or edit PNG/JPEG/WebP sprites (Nano Banana 3 transparent alpha + Interactions & generateContent fallback)."""
     clean_model = normalize_model_id(model) or "gemini-nano-banana-3"
+    if not re.fullmatch(r"[a-zA-Z0-9._-]{3,100}", clean_model) or ".." in clean_model:
+        raise HTTPException(400, "Invalid image generation model identifier")
     candidates = list(
         dict.fromkeys(
             (["gemini-nano-banana-3", clean_model, "gemini-nano-banana-2.1"] if transparent else [clean_model, "gemini-nano-banana-3", "gemini-nano-banana-2.1"])
@@ -667,86 +696,93 @@ async def generate_image_nano_banana(
 
     last_err = "Try again later"
     last_status = 502
-    async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=20.0)) as client:
-        # Path A: Interactions REST API
-        for idx, cand_model in enumerate(candidates):
-            body: dict[str, Any] = {
-                "model": cand_model,
-                "input": input_blocks,
-            }
-            if cand_model == "gemini-nano-banana-3" and (transparent or valid_ratio):
-                rf: dict[str, Any] = {"type": "image", "mime_type": "image/png"}
-                if transparent:
-                    rf["background"] = "transparent"
-                if valid_ratio:
-                    rf["aspect_ratio"] = valid_ratio
-                body["response_format"] = rf
-            elif valid_ratio:
-                body["generation_config"] = {"image_config": {"aspect_ratio": valid_ratio}}
-
-            resp = await client.post(
-                f"{gemini_api_base}/interactions",
-                headers={
-                    "x-goog-api-key": api_key,
-                    "Content-Type": "application/json",
-                    "Api-Revision": API_REVISION_HEADER,
-                },
-                json=body,
-            )
-            if resp.status_code == 429:
-                raise HTTPException(429, "Gemini API rate limit reached while generating image")
-            if resp.status_code < 400:
-                extracted = _extract_interaction_media(resp.json(), "image", "image/png")
-                if extracted:
-                    return extracted
-                last_err = f"{cand_model} returned no image payload"
-                continue
-
-            last_status = resp.status_code
-            try:
-                last_err = resp.json().get("error", {}).get("message", "") or f"HTTP {resp.status_code}"
-            except Exception:
-                last_err = f"HTTP {resp.status_code}"
-            if resp.status_code in {400, 404, 422, 500, 503} and idx + 1 < len(candidates):
-                logger.info("Nano Banana fallback from %s (%s) -> %s", cand_model, resp.status_code, candidates[idx + 1])
-                continue
-            break
-
-        # Path B: Standard :generateContent native image fallback (supports Nano Banana 3/2.1, 3.1-flash-image, 2.5-flash-image)
-        if last_status in {400, 404, 422, 500, 502, 503}:
-            gc_candidates = list(
-                dict.fromkeys([*candidates, "gemini-3.1-flash-image", "gemini-2.5-flash-image"])
-            )
-            for gc_model in gc_candidates:
-                gen_cfg: dict[str, Any] = {"responseModalities": ["TEXT", "IMAGE"]}
-                img_cfg: dict[str, Any] = {}
-                if valid_ratio:
-                    img_cfg["aspectRatio"] = valid_ratio
-                if transparent and gc_model == "gemini-nano-banana-3":
-                    img_cfg["background"] = "transparent"
-                if img_cfg:
-                    gen_cfg["imageConfig"] = img_cfg
-                gc_body = {
-                    "contents": [{"role": "user", "parts": gc_parts}],
-                    "generationConfig": gen_cfg,
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=20.0)) as client:
+            # Path A: Interactions REST API
+            for idx, cand_model in enumerate(candidates):
+                body: dict[str, Any] = {
+                    "model": cand_model,
+                    "input": input_blocks,
                 }
-                fb_resp = await client.post(
-                    f"{gemini_api_base}/models/{gc_model}:generateContent",
-                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                    json=gc_body,
+                if cand_model == "gemini-nano-banana-3" and (transparent or valid_ratio):
+                    rf: dict[str, Any] = {"type": "image", "mime_type": "image/png"}
+                    if transparent:
+                        rf["background"] = "transparent"
+                    if valid_ratio:
+                        rf["aspect_ratio"] = valid_ratio
+                    body["response_format"] = rf
+                elif valid_ratio:
+                    body["generation_config"] = {"image_config": {"aspect_ratio": valid_ratio}}
+
+                resp = await client.post(
+                    f"{gemini_api_base}/interactions",
+                    headers={
+                        "x-goog-api-key": api_key,
+                        "Content-Type": "application/json",
+                        "Api-Revision": API_REVISION_HEADER,
+                    },
+                    json=body,
                 )
-                if fb_resp.status_code == 429:
+                if resp.status_code == 429:
                     raise HTTPException(429, "Gemini API rate limit reached while generating image")
-                if fb_resp.status_code < 400:
-                    extracted = _extract_interaction_media(fb_resp.json(), "image", "image/png")
+                if resp.status_code < 400:
+                    extracted = _extract_interaction_media(resp.json(), "image", "image/png")
                     if extracted:
                         return extracted
-                else:
-                    last_status = fb_resp.status_code
-                    try:
-                        last_err = fb_resp.json().get("error", {}).get("message", "") or f"HTTP {fb_resp.status_code}"
-                    except Exception:
-                        last_err = f"HTTP {fb_resp.status_code}"
+                    last_err = f"{cand_model} returned no image payload"
+                    continue
+
+                last_status = resp.status_code
+                try:
+                    last_err = resp.json().get("error", {}).get("message", "") or f"HTTP {resp.status_code}"
+                except Exception:
+                    last_err = f"HTTP {resp.status_code}"
+                if resp.status_code in {400, 404, 422, 500, 503} and idx + 1 < len(candidates):
+                    logger.info("Nano Banana fallback from %s (%s) -> %s", cand_model, resp.status_code, candidates[idx + 1])
+                    continue
+                break
+
+            # Path B: Standard :generateContent native image fallback (supports Nano Banana 3/2.1, 3.1-flash-image, 2.5-flash-image)
+            if last_status in {400, 404, 422, 500, 502, 503}:
+                gc_candidates = list(
+                    dict.fromkeys([*candidates, "gemini-3.1-flash-image", "gemini-2.5-flash-image"])
+                )
+                for gc_model in gc_candidates:
+                    gen_cfg: dict[str, Any] = {"responseModalities": ["TEXT", "IMAGE"]}
+                    img_cfg: dict[str, Any] = {}
+                    if valid_ratio:
+                        img_cfg["aspectRatio"] = valid_ratio
+                    if transparent and gc_model == "gemini-nano-banana-3":
+                        img_cfg["background"] = "transparent"
+                    if img_cfg:
+                        gen_cfg["imageConfig"] = img_cfg
+                    gc_body = {
+                        "contents": [{"role": "user", "parts": gc_parts}],
+                        "generationConfig": gen_cfg,
+                    }
+                    fb_resp = await client.post(
+                        f"{gemini_api_base}/models/{gc_model}:generateContent",
+                        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                        json=gc_body,
+                    )
+                    if fb_resp.status_code == 429:
+                        raise HTTPException(429, "Gemini API rate limit reached while generating image")
+                    if fb_resp.status_code < 400:
+                        extracted = _extract_interaction_media(fb_resp.json(), "image", "image/png")
+                        if extracted:
+                            return extracted
+                    else:
+                        last_status = fb_resp.status_code
+                        try:
+                            last_err = fb_resp.json().get("error", {}).get("message", "") or f"HTTP {fb_resp.status_code}"
+                        except Exception:
+                            last_err = f"HTTP {fb_resp.status_code}"
+    except HTTPException:
+        raise
+    except httpx.TimeoutException:
+        raise HTTPException(504, "Image generation timed out waiting for Gemini")
+    except httpx.HTTPError:
+        raise HTTPException(502, "Could not connect to Gemini for image generation")
 
     raise HTTPException(502, f"Image generation failed ({last_status}): {last_err}")
 
@@ -761,6 +797,8 @@ async def generate_tts_gemini(
 ) -> tuple[bytes, str]:
     """Generate playable WAV voice audio via Gemini TTS Interactions REST API with :generateContent + PCM-to-WAV fallback."""
     clean_model = normalize_model_id(model) or "gemini-3.8-flash-tts"
+    if not re.fullmatch(r"[a-zA-Z0-9._-]{3,100}", clean_model) or ".." in clean_model:
+        raise HTTPException(400, "Invalid speech synthesis model identifier")
     safe_voice = re.sub(r"[^A-Za-z0-9_-]", "", voice or "Kore") or "Kore"
     clean_style = (style or "clear and expressive").strip()[:120]
     clean_text = text.strip()
@@ -792,69 +830,76 @@ async def generate_tts_gemini(
 
     last_status = 502
     last_err = "Try again later"
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=20.0)) as client:
-        # Path A: Interactions REST API
-        resp = await client.post(
-            f"{gemini_api_base}/interactions",
-            headers={
-                "x-goog-api-key": api_key,
-                "Content-Type": "application/json",
-                "Api-Revision": API_REVISION_HEADER,
-            },
-            json=interactions_body,
-        )
-        if resp.status_code == 429:
-            raise HTTPException(429, "Gemini API rate limit reached while generating speech")
-        if resp.status_code < 400:
-            extracted = _extract_interaction_media(resp.json(), "audio", "audio/wav")
-            if extracted:
-                return _ensure_wav_bytes(extracted[0], extracted[1])
-        else:
-            last_status = resp.status_code
-            try:
-                last_err = resp.json().get("error", {}).get("message", "") or f"HTTP {resp.status_code}"
-            except Exception:
-                last_err = f"HTTP {resp.status_code}"
-
-        # Path B: Standard :generateContent AUDIO fallback across TTS models (auto-wraps raw L16 PCM in a valid WAV header!)
-        tts_fallback_models = list(dict.fromkeys([clean_model, "gemini-3.8-flash-tts", "gemini-3.1-flash-tts", "gemini-2.5-flash-preview-tts"]))
-        for tts_mod in tts_fallback_models:
-            gc_body = {
-                "contents": [
-                    {
-                        "role": "user",
-                        "parts": [
-                            {
-                                "text": f"Speak in a {clean_style} tone: {clean_text}" if "2.5" in tts_mod else clean_text,
-                            }
-                        ],
-                    }
-                ],
-                "generationConfig": {
-                    "responseModalities": ["AUDIO"],
-                    "speechConfig": {
-                        "voiceConfig": {
-                            "prebuiltVoiceConfig": {"voiceName": safe_voice},
-                        }
-                    },
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=20.0)) as client:
+            # Path A: Interactions REST API
+            resp = await client.post(
+                f"{gemini_api_base}/interactions",
+                headers={
+                    "x-goog-api-key": api_key,
+                    "Content-Type": "application/json",
+                    "Api-Revision": API_REVISION_HEADER,
                 },
-            }
-            fb_resp = await client.post(
-                f"{gemini_api_base}/models/{tts_mod}:generateContent",
-                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                json=gc_body,
+                json=interactions_body,
             )
-            if fb_resp.status_code == 429:
+            if resp.status_code == 429:
                 raise HTTPException(429, "Gemini API rate limit reached while generating speech")
-            if fb_resp.status_code < 400:
-                extracted = _extract_interaction_media(fb_resp.json(), "audio", "audio/wav")
+            if resp.status_code < 400:
+                extracted = _extract_interaction_media(resp.json(), "audio", "audio/wav")
                 if extracted:
                     return _ensure_wav_bytes(extracted[0], extracted[1])
             else:
-                last_status = fb_resp.status_code
+                last_status = resp.status_code
                 try:
-                    last_err = fb_resp.json().get("error", {}).get("message", "") or f"HTTP {fb_resp.status_code}"
+                    last_err = resp.json().get("error", {}).get("message", "") or f"HTTP {resp.status_code}"
                 except Exception:
-                    last_err = f"HTTP {fb_resp.status_code}"
+                    last_err = f"HTTP {resp.status_code}"
+
+            # Path B: Standard :generateContent AUDIO fallback across TTS models (auto-wraps raw L16 PCM in a valid WAV header!)
+            tts_fallback_models = list(dict.fromkeys([clean_model, "gemini-3.8-flash-tts", "gemini-3.1-flash-tts", "gemini-2.5-flash-preview-tts"]))
+            for tts_mod in tts_fallback_models:
+                gc_body = {
+                    "contents": [
+                        {
+                            "role": "user",
+                            "parts": [
+                                {
+                                    "text": f"Speak in a {clean_style} tone: {clean_text}" if "2.5" in tts_mod else clean_text,
+                                }
+                            ],
+                        }
+                    ],
+                    "generationConfig": {
+                        "responseModalities": ["AUDIO"],
+                        "speechConfig": {
+                            "voiceConfig": {
+                                "prebuiltVoiceConfig": {"voiceName": safe_voice},
+                            }
+                        },
+                    },
+                }
+                fb_resp = await client.post(
+                    f"{gemini_api_base}/models/{tts_mod}:generateContent",
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json=gc_body,
+                )
+                if fb_resp.status_code == 429:
+                    raise HTTPException(429, "Gemini API rate limit reached while generating speech")
+                if fb_resp.status_code < 400:
+                    extracted = _extract_interaction_media(fb_resp.json(), "audio", "audio/wav")
+                    if extracted:
+                        return _ensure_wav_bytes(extracted[0], extracted[1])
+                else:
+                    last_status = fb_resp.status_code
+                    try:
+                        last_err = fb_resp.json().get("error", {}).get("message", "") or f"HTTP {fb_resp.status_code}"
+                    except Exception:
+                        last_err = f"HTTP {fb_resp.status_code}"
+    except HTTPException:
+        raise
+    except httpx.TimeoutException:
+        raise HTTPException(504, "Speech generation timed out waiting for Gemini")
+    except httpx.HTTPError:
+        raise HTTPException(502, "Could not connect to Gemini for speech generation")
 
     raise HTTPException(502, f"Speech generation failed ({last_status}): {last_err}")

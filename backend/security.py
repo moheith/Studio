@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import html as html_lib
+import ipaddress
 import json
 import logging
 import os
@@ -77,21 +78,47 @@ def extract_hostname(url_or_host: str) -> str:
 
 
 def request_host(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
-    first = forwarded.split(",", 1)[0].strip()
-    return extract_hostname(first)
+    """Resolve the verified Host header (validated by TrustedHostMiddleware); ignore spoofable X-Forwarded-Host by default."""
+    host = (request.headers.get("host") or "").strip()
+    if host:
+        return extract_hostname(host.split(",", 1)[0].strip())
+    if os.getenv("TRUST_FORWARDED_HOST", "").strip().lower() in {"1", "true", "yes"}:
+        forwarded = (request.headers.get("x-forwarded-host") or "").strip()
+        if forwarded:
+            return extract_hostname(forwarded.split(",")[-1].strip())
+    return ""
+
+
+def _valid_ip(candidate: str) -> str | None:
+    cleaned = (candidate or "").strip()
+    if not cleaned or len(cleaned) > 64:
+        return None
+    try:
+        return str(ipaddress.ip_address(cleaned))
+    except ValueError:
+        return None
 
 
 def client_ip(request: Request) -> str:
-    """Extract client IP behind Cloudflare/Render reverse proxies safely."""
-    cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
-    if cf_ip and len(cf_ip) <= 64:
-        return cf_ip
+    """Extract client IP safely without trusting spoofable leftmost X-Forwarded-For or unverified CF headers."""
+    if os.getenv("TRUST_CLOUDFLARE", "").strip().lower() in {"1", "true", "yes"}:
+        req_h = request_host(request)
+        if req_h and not req_h.endswith(".onrender.com"):
+            cf_ip = _valid_ip(request.headers.get("cf-connecting-ip") or "")
+            if cf_ip:
+                return cf_ip
     xff = (request.headers.get("x-forwarded-for") or "").strip()
     if xff:
-        first = xff.split(",", 1)[0].strip()
-        if first and len(first) <= 64:
-            return first
+        parts = [p.strip() for p in xff.split(",") if p.strip()]
+        if parts:
+            try:
+                hops = max(1, min(5, int(os.getenv("TRUSTED_PROXY_HOPS", "1") or "1")))
+            except ValueError:
+                hops = 1
+            cand = parts[-hops] if len(parts) >= hops else parts[0]
+            valid = _valid_ip(cand)
+            if valid:
+                return valid
     if request.client and request.client.host:
         return request.client.host
     return "unknown"
@@ -159,9 +186,6 @@ def app_security_headers(app_origin: str, play_origin: str, is_https: bool) -> d
     ]
     if play_origin and play_origin not in connect_sources:
         connect_sources.append(play_origin)
-    base_sources = ["'self'"]
-    if play_origin and play_origin not in base_sources:
-        base_sources.append(play_origin)
     csp = (
         "default-src 'self'; "
         "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://accounts.google.com https://cdn.jsdelivr.net https://unpkg.com https://esm.sh https://cdn.tailwindcss.com https://cdnjs.cloudflare.com; "
@@ -173,7 +197,7 @@ def app_security_headers(app_origin: str, play_origin: str, is_https: bool) -> d
         "worker-src 'self' blob: https://cdn.jsdelivr.net; "
         f"frame-src {' '.join(frame_sources)}; "
         "object-src 'none'; "
-        f"base-uri {' '.join(base_sources)}; "
+        "base-uri 'self'; "
         "form-action 'self'; "
         "frame-ancestors 'none';"
     )
@@ -227,6 +251,9 @@ def game_security_headers(app_origin: str, rel_path: str, is_https: bool, embedd
         "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
         "Content-Security-Policy": csp,
     }
+    # Allow opaque srcDoc previews (esbuild-wasm React/TSX) to fetch static non-HTML assets from play origin (zero cookies)
+    if not rel_path.lower().endswith((".html", ".htm")):
+        headers["Access-Control-Allow-Origin"] = "*"
     if is_https:
         headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return headers
@@ -245,7 +272,12 @@ class KeyCipher:
 
     @staticmethod
     def _fernet(secret: str) -> Fernet:
-        raw = secret.encode("utf-8") if len(secret) == 44 else base64.urlsafe_b64encode(hashlib.sha256(secret.encode("utf-8")).digest())
+        if len(secret) == 44:
+            try:
+                return Fernet(secret.encode("utf-8"))
+            except Exception:
+                pass
+        raw = base64.urlsafe_b64encode(hashlib.sha256(secret.encode("utf-8")).digest())
         return Fernet(raw)
 
     def encrypt(self, plaintext: str, user_id: str) -> str:
@@ -550,13 +582,17 @@ def build_sandbox_bridge_html(
         "        }\n"
         "      } else if (kind === 'scroll') {\n"
         "        var sx = Number(d.deltaX || 0); var sy = Number(d.deltaY || 240);\n"
-        "        var scEl = (d.selector ? document.querySelector(d.selector) : null) || document.elementFromPoint(d.x || window.innerWidth/2, d.y || window.innerHeight/2) || document.body;\n"
+        "        var scEl = null;\n"
+        "        if (d.selector) { try { scEl = document.querySelector(d.selector); } catch(err) {} }\n"
+        "        scEl = scEl || document.elementFromPoint(d.x || window.innerWidth/2, d.y || window.innerHeight/2) || document.body;\n"
         "        try { scEl.dispatchEvent(new WheelEvent('wheel', { deltaX: sx, deltaY: sy, clientX: d.x || window.innerWidth/2, clientY: d.y || window.innerHeight/2, bubbles: true, cancelable: true })); } catch(we) {}\n"
         "        try { window.scrollBy(sx, sy); } catch(se) {}\n"
         "      } else if (kind === 'drag') {\n"
         "        var x1 = Number(d.x || 100); var y1 = Number(d.y || 100); var x2 = Number(d.toX || 300); var y2 = Number(d.toY || 100);\n"
         "        var steps = Math.max(4, Math.min(20, Number(d.steps || 10)));\n"
-        "        var dTarget = (d.selector ? document.querySelector(d.selector) : null) || document.elementFromPoint(x1, y1) || document.querySelector('canvas') || document.body;\n"
+        "        var dTarget = null;\n"
+        "        if (d.selector) { try { dTarget = document.querySelector(d.selector); } catch(err) {} }\n"
+        "        dTarget = dTarget || document.elementFromPoint(x1, y1) || document.querySelector('canvas') || document.body;\n"
         "        try { dTarget.dispatchEvent(new PointerEvent('pointerdown', { clientX: x1, clientY: y1, button: 0, buttons: 1, bubbles: true, cancelable: true })); } catch(pe) {}\n"
         "        try { dTarget.dispatchEvent(new MouseEvent('mousedown', { clientX: x1, clientY: y1, button: 0, buttons: 1, bubbles: true, cancelable: true })); } catch(me) {}\n"
         "        for (var si = 1; si <= steps; si++) {\n"
@@ -787,9 +823,14 @@ def build_sandbox_bridge_html(
             "            if (found) return { path: found, namespace: 'yv' };\n"
             "            return { errors: [{ text: \"Cannot resolve '\" + args.path + \"' from '\" + args.importer + \"'\" }] };\n"
             "          }\n"
-            "          const mapped = (args.path === 'react' || args.path.startsWith('react/') || args.path === 'react-dom' || args.path.startsWith('react-dom/'))\n"
-            "            ? 'https://esm.sh/' + args.path.replace(/^react(?=\\/|$)/, 'react@18.3.1').replace(/^react-dom(?=\\/|$)/, 'react-dom@18.3.1')\n"
-            "            : 'https://esm.sh/' + args.path;\n"
+            "          const isReactPkg = (args.path === 'react' || args.path.startsWith('react/') || args.path === 'react-dom' || args.path.startsWith('react-dom/'));\n"
+            "          let mapped;\n"
+            "          if (isReactPkg) {\n"
+            "            mapped = 'https://esm.sh/' + args.path.replace(/^react(?=\\/|$)/, 'react@18.3.1').replace(/^react-dom(?=\\/|$)/, 'react-dom@18.3.1');\n"
+            "          } else {\n"
+            "            const sep = args.path.includes('?') ? '&' : '?';\n"
+            "            mapped = 'https://esm.sh/' + args.path + (ENTRY.endsWith('.tsx') || ENTRY.endsWith('.jsx') ? (sep + 'deps=react@18.3.1,react-dom@18.3.1') : '');\n"
+            "          }\n"
             "          return { path: mapped, external: true };\n"
             "        });\n"
             "        build.onLoad({ filter: /.*/, namespace: 'yv' }, async (args) => ({\n"

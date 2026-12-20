@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import hashlib
 import hmac
 import html as html_lib
@@ -58,10 +59,12 @@ from backend.ai_providers import (
     DEFAULT_ANTHROPIC_API_BASE,
     DEFAULT_ANTHROPIC_API_VERSION,
     anthropic_headers,
+    anthropic_history_supports_thinking,
     build_available_agents_catalog,
     build_claude_thinking_config,
     canonical_history_to_anthropic,
     canonical_history_to_gemini,
+    claude_safe_max_tokens,
     execute_delegated_agent_task,
     fetch_all_anthropic_models,
     fetch_all_connected_models,
@@ -136,6 +139,7 @@ RESERVED_NAMES = {
 USERNAME_RE = re.compile(r"^[a-z0-9_]{3,24}$")
 SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$")
 PH = PasswordHasher()
+_DUMMY_PASSWORD_HASH = PH.hash("yulya-dummy-timing-shield-2026")
 logger = logging.getLogger("yulya.api")
 key_cipher = KeyCipher(KEY_ENCRYPTION_SECRET, KEY_ENCRYPTION_SECRET_PREVIOUS)
 
@@ -189,23 +193,26 @@ class Store:
         """Replace legacy sparse=True unique indexes with partialFilterExpression so absent/null fields never collide (SEC-02)."""
         assert self.db is not None
         users_col = self.db.users
-        # Clean any legacy explicit None values before creating partial indexes
-        await users_col.update_many({"username": None}, {"$unset": {"username": ""}})
-        await users_col.update_many({"api_key_fingerprint": None}, {"$unset": {"api_key_fingerprint": ""}})
+        # Clean ONLY explicit BSON null values (never touch docs simply missing the field!)
+        await users_col.update_many({"username": {"$type": "null"}}, {"$unset": {"username": ""}})
+        await users_col.update_many({"api_key_fingerprint": {"$type": "null"}}, {"$unset": {"api_key_fingerprint": ""}})
+        await users_col.update_many({"google_id": {"$type": "null"}}, {"$unset": {"google_id": ""}})
+        await users_col.update_many({"provider_keys.anthropic.fingerprint": {"$type": "null"}}, {"$unset": {"provider_keys.anthropic.fingerprint": ""}})
         existing = await users_col.index_information()
-        for field in ("email_norm", "username", "api_key_fingerprint", "provider_keys.anthropic.fingerprint"):
+        for field in ("email_norm", "username", "google_id", "api_key_fingerprint", "provider_keys.anthropic.fingerprint"):
             idx_name = f"{field}_1"
+            desired_pfe = {field: {"$type": "string"}}
             info = existing.get(idx_name)
-            if info and (info.get("sparse") or not info.get("partialFilterExpression")):
+            if info and (info.get("sparse") or info.get("partialFilterExpression") != desired_pfe):
                 try:
                     await users_col.drop_index(idx_name)
-                    logger.info("Dropped legacy sparse index users.%s", idx_name)
+                    logger.info("Dropped legacy/mismatched index users.%s", idx_name)
                 except Exception as exc:
                     logger.warning("Could not drop legacy index users.%s: %s", idx_name, exc)
             await users_col.create_index(
                 field,
                 unique=True,
-                partialFilterExpression={field: {"$type": "string"}},
+                partialFilterExpression=desired_pfe,
             )
 
     async def start(self) -> None:
@@ -214,14 +221,19 @@ class Store:
             await self.mongo.admin.command("ping")
             self.db = self.mongo[DATABASE_NAME]
             await self._migrate_partial_unique_indexes()
+            await self.db.users.create_index("id", unique=True)
+            await self.db.sessions.create_index("token_hash", unique=True)
             await self.db.sessions.create_index("expires_at", expireAfterSeconds=0)
             await self.db.sessions.create_index("user_id")
+            await self.db.projects.create_index("id", unique=True)
             await self.db.projects.create_index([("username", 1), ("slug", 1)], unique=True)
             await self.db.projects.create_index([("visibility", 1), ("updated_at", -1)])
             await self.db.projects.create_index("owner_id")
             await self.db.files.create_index([("project_id", 1), ("path", 1)], unique=True)
             await self.db.files.create_index([("owner_id", 1), ("project_id", 1)])
+            await self.db.email_codes.create_index("email_norm")
             await self.db.email_codes.create_index("expires_at", expireAfterSeconds=0)
+            await self.db.password_resets.create_index("email_norm")
             await self.db.password_resets.create_index("expires_at", expireAfterSeconds=0)
             await self.db.conversations.create_index([("project_id", 1), ("created_at", -1)])
             await self.db.conversations.create_index([("owner_id", 1), ("project_id", 1)])
@@ -246,41 +258,67 @@ class Store:
 class MemoryCollection:
     """Async in-memory collection adapter matching PyMongo semantics for local dev & tests."""
 
+    _TTL_COLLECTIONS = {"sessions", "email_codes", "password_resets", "rate_limits"}
+
     def __init__(self, data: dict[str, dict[str, Any]], name: str = "") -> None:
         self.data = data
         self.name = name
 
+    def _prune_expired(self) -> None:
+        if self.name not in self._TTL_COLLECTIONS or not self.data:
+            return
+        now = datetime.now(timezone.utc)
+        expired_keys = [
+            k for k, v in self.data.items()
+            if isinstance(v.get("expires_at"), datetime) and v["expires_at"] <= now
+        ]
+        for k in expired_keys:
+            self.data.pop(k, None)
+
     async def find_one(self, query: dict[str, Any], projection: dict[str, int] | None = None) -> dict[str, Any] | None:
-        row = next((dict(v) for v in self.data.values() if _matches(v, query)), None)
+        self._prune_expired()
+        row = next((copy.deepcopy(v) for v in self.data.values() if _matches(v, query)), None)
         if row and projection:
             row = _apply_projection(row, projection)
         return row
 
     async def insert_one(self, doc: dict[str, Any]) -> None:
-        key = str(doc.get("_id") or uuid.uuid4())
-        doc["_id"] = key
-        # Partial unique emulation: enforce user-scoped uniqueness ONLY on users collection
+        self._prune_expired()
+        stored = copy.deepcopy(doc)
+        key = str(stored.get("_id") or uuid.uuid4())
+        stored["_id"] = key
+        # Partial unique emulation matching PyMongo indexes
         if self.name == "users":
-            for field in ("email_norm", "username", "api_key_fingerprint", "provider_keys.anthropic.fingerprint"):
-                val = _get_nested(doc, field)
+            for field in ("id", "email_norm", "username", "google_id", "api_key_fingerprint", "provider_keys.anthropic.fingerprint"):
+                val = _get_nested(stored, field)
                 if isinstance(val, str) and any(_get_nested(other, field) == val for other in self.data.values()):
                     raise DuplicateKeyError(f"duplicate value for {field}")
         elif self.name == "projects":
-            u, s = doc.get("username"), doc.get("slug")
+            u, s = stored.get("username"), stored.get("slug")
             if u and s and any(other.get("username") == u and other.get("slug") == s for other in self.data.values()):
                 raise DuplicateKeyError("duplicate (username, slug)")
-        self.data[key] = dict(doc)
+        elif self.name == "files":
+            pid, p = stored.get("project_id"), stored.get("path")
+            if pid and p and any(other.get("project_id") == pid and other.get("path") == p for other in self.data.values()):
+                raise DuplicateKeyError("duplicate (project_id, path)")
+        elif self.name == "game_likes":
+            pid, uid = stored.get("project_id"), stored.get("user_id")
+            if pid and uid and any(other.get("project_id") == pid and other.get("user_id") == uid for other in self.data.values()):
+                raise DuplicateKeyError("duplicate (project_id, user_id)")
+        self.data[key] = stored
 
     async def update_one(self, query: dict[str, Any], update: dict[str, Any], upsert: bool = False) -> None:
+        self._prune_expired()
         doc = next((v for v in self.data.values() if _matches(v, query)), None)
         if doc is None and upsert:
-            doc = {k: v for k, v in query.items() if not k.startswith("$") and not isinstance(v, dict)}
+            doc = {k: copy.deepcopy(v) for k, v in query.items() if not k.startswith("$") and not isinstance(v, dict)}
             doc["_id"] = str(doc.get("_id") or uuid.uuid4())
             self.data[doc["_id"]] = doc
         if doc is not None:
             _apply_update(doc, update, self.data, self.name)
 
     async def update_many(self, query: dict[str, Any], update: dict[str, Any]) -> None:
+        self._prune_expired()
         for doc in list(self.data.values()):
             if _matches(doc, query):
                 _apply_update(doc, update, self.data, self.name)
@@ -292,18 +330,20 @@ class MemoryCollection:
         upsert: bool = False,
         return_document: Any = None,
     ) -> dict[str, Any] | None:
+        self._prune_expired()
         doc = next((v for v in self.data.values() if _matches(v, query)), None)
         if doc is None and not upsert:
             return None
         if doc is None and upsert:
-            doc = {k: v for k, v in query.items() if not k.startswith("$") and not isinstance(v, dict)}
+            doc = {k: copy.deepcopy(v) for k, v in query.items() if not k.startswith("$") and not isinstance(v, dict)}
             doc["_id"] = str(doc.get("_id") or uuid.uuid4())
             self.data[doc["_id"]] = doc
-        before = dict(doc)
+        before = copy.deepcopy(doc)
         _apply_update(doc, update, self.data, self.name)
-        return dict(doc) if return_document == ReturnDocument.AFTER else before
+        return copy.deepcopy(doc) if return_document == ReturnDocument.AFTER else before
 
     async def delete_one(self, query: dict[str, Any]) -> DeleteResultStub:
+        self._prune_expired()
         key = next((k for k, v in self.data.items() if _matches(v, query)), None)
         if key is not None:
             self.data.pop(key, None)
@@ -311,18 +351,21 @@ class MemoryCollection:
         return DeleteResultStub(0)
 
     async def delete_many(self, query: dict[str, Any]) -> DeleteResultStub:
+        self._prune_expired()
         keys = [k for k, v in self.data.items() if _matches(v, query)]
         for key in keys:
             self.data.pop(key, None)
         return DeleteResultStub(len(keys))
 
     def find(self, query: dict[str, Any], projection: dict[str, int] | None = None):
-        rows = [dict(v) for v in self.data.values() if _matches(v, query)]
+        self._prune_expired()
+        rows = [copy.deepcopy(v) for v in self.data.values() if _matches(v, query)]
         if projection:
             rows = [_apply_projection(r, projection) for r in rows]
         return MemoryCursor(rows)
 
     async def count_documents(self, query: dict[str, Any]) -> int:
+        self._prune_expired()
         return sum(1 for v in self.data.values() if _matches(v, query))
 
 
@@ -429,12 +472,21 @@ class MemoryCursor:
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self.rows = rows
 
+    @staticmethod
+    def _sort_key(doc: dict[str, Any], field: str):
+        val = doc.get(field)
+        if val is None:
+            return (0, 0, "")
+        if isinstance(val, (int, float)):
+            return (1, float(val), "")
+        return (2, 0.0, str(val))
+
     def sort(self, key: Any, direction: int = 1):
         if isinstance(key, list):
             for k, d in reversed(key):
-                self.rows.sort(key=lambda x: x.get(k, 0) or 0, reverse=d < 0)
+                self.rows.sort(key=lambda x: self._sort_key(x, k), reverse=d < 0)
         else:
-            self.rows.sort(key=lambda x: x.get(key, 0) or 0, reverse=direction < 0)
+            self.rows.sort(key=lambda x: self._sort_key(x, key), reverse=direction < 0)
         return self
 
     def skip(self, n: int):
@@ -682,6 +734,16 @@ def _expires(seconds: int) -> datetime:
     return datetime.now(timezone.utc) + timedelta(seconds=seconds)
 
 
+def _default_waterfall_for_user(doc: dict[str, Any]) -> list[str]:
+    saved = doc.get("waterfall")
+    if saved:
+        return normalize_waterfall(saved)
+    connected = get_connected_providers_map(doc)
+    if connected.get("anthropic") and not connected.get("gemini"):
+        return ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+    return normalize_waterfall(None)
+
+
 def _public_user(doc: dict[str, Any]) -> dict[str, Any]:
     connected = get_connected_providers_map(doc)
     return {
@@ -695,7 +757,7 @@ def _public_user(doc: dict[str, Any]) -> dict[str, Any]:
         "auth_provider": doc.get("auth_provider", "email"),
         "has_api_key": any(connected.values()),
         "connected_providers": connected,
-        "waterfall": normalize_waterfall(doc.get("waterfall")),
+        "waterfall": _default_waterfall_for_user(doc),
         "tokens": doc.get("tokens")
         or {
             "total_tokens": 0,
@@ -948,7 +1010,7 @@ class GenerateImageBody(BaseModel):
     prompt: str = Field(min_length=3, max_length=1500)
     filename: str = Field(default="assets/sprite.png", max_length=160)
     set_as_thumbnail: bool = False
-    model: str = "gemini-nano-banana-2.1"
+    model: str = "gemini-nano-banana-3"
 
 
 class GenerateAudioBody(BaseModel):
@@ -1062,10 +1124,11 @@ async def origin_isolation_and_security_headers(request: Request, call_next):
             or path.startswith("/api/worker/private/")
             or path.startswith("/api/games/")
         )
-        # Allow clean /{username}/{slug}/... paths on play origin (excluding reserved app routes)
+        # Allow clean /{username}/{slug}/... paths on play origin (excluding reserved app routes and /edit SPA route)
         if not allowed_play_prefix:
             segs = [s for s in path.split("/") if s]
-            if len(segs) >= 2 and segs[0].lower() not in RESERVED_NAMES and USERNAME_RE.fullmatch(segs[0].lower()):
+            is_edit_route = len(segs) == 3 and segs[2].lower() == "edit"
+            if len(segs) >= 2 and not is_edit_route and segs[0].lower() not in RESERVED_NAMES and USERNAME_RE.fullmatch(segs[0].lower()):
                 allowed_play_prefix = True
         if not allowed_play_prefix:
             return JSONResponse(status_code=404, content={"error": {"message": "Not found on sandbox origin"}}, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
@@ -1075,15 +1138,15 @@ async def origin_isolation_and_security_headers(request: Request, call_next):
             del response.headers["set-cookie"]
         return response
 
-    # Main Studio Origin (studio.yulya.me): block raw user game asset execution when separate play origin is active
-    if IS_SEPARATE_PLAY_ORIGIN and request_host(request) in (APP_HOST, API_HOST):
+    # Strict allowlist: block raw user game/preview execution on ALL non-play hosts (studio.yulya.me, *.onrender.com, etc.)
+    if IS_SEPARATE_PLAY_ORIGIN and not on_play_host:
         if path.startswith("/api/worker/private/") or path.startswith("/__preview/"):
             return JSONResponse(
                 status_code=403,
                 content={"error": {"message": "Private previews are served exclusively from the isolated sandbox origin."}},
                 headers={"Cache-Control": "no-store"},
             )
-        # Allow POST /api/games/{u}/{s}/play|like|comments|remix|report|scores, block raw GET game HTML/JS/SVG on studio host
+        # Allow POST /api/games/{u}/{s}/play|like|comments|remix|report|scores, block raw GET game HTML/JS/SVG on non-play hosts
         if path.startswith("/api/games/") and request.method in ("GET", "HEAD"):
             parts = [p for p in path.split("/") if p]
             # Keep JSON sub-resources (/comments, /scores) on studio API; block raw file serving
@@ -1205,6 +1268,10 @@ async def login(body: LoginBody, response: Response, request: Request):
         raise HTTPException(400, "This account uses Google Sign-In. Please click Continue with Google.")
     try:
         if not user or not user.get("password_hash"):
+            try:
+                PH.verify(_DUMMY_PASSWORD_HASH, body.password)
+            except VerifyMismatchError:
+                pass
             raise VerifyMismatchError()
         PH.verify(user["password_hash"], body.password)
     except VerifyMismatchError:
@@ -1241,8 +1308,8 @@ async def google_auth(body: GoogleAuthBody, response: Response, request: Request
         email_user = await store.collection("users").find_one({"email_norm": email})
         if email_user and (email_user.get("password_hash") or email_user.get("auth_provider") == "email"):
             raise HTTPException(409, "An account with this email was registered using email and password. Please log in with your password.")
-        if await store.collection("email_codes").find_one({"email_norm": email}):
-            raise HTTPException(409, "An account with this email has a pending email signup. Please verify your email.")
+        # Google cryptographically verified mailbox ownership (email_verified=True); clear any stale/unverified signup codes
+        await store.collection("email_codes").delete_many({"email_norm": email})
 
         # Omit 'username' instead of None (SEC-02)
         user = {
@@ -1402,8 +1469,24 @@ async def delete_account(body: DeleteAccountBody, response: Response, user: dict
         await store.collection("game_scores").delete_many({"project_id": pid})
 
     await store.collection("projects").delete_many({"owner_id": uid})
+    liked_rows = await store.collection("game_likes").find({"user_id": uid}).to_list(1000)
+    for lr in liked_rows:
+        liked_pid = lr.get("project_id")
+        if liked_pid:
+            updated_liked = await store.collection("projects").find_one_and_update(
+                {"id": liked_pid},
+                {"$inc": {"likes_count": -1}},
+                return_document=ReturnDocument.AFTER,
+            )
+            if updated_liked and (updated_liked.get("likes_count") or 0) < 0:
+                await store.collection("projects").update_one({"id": liked_pid}, {"$set": {"likes_count": 0}})
     await store.collection("game_likes").delete_many({"user_id": uid})
     await store.collection("game_comments").delete_many({"user_id": uid})
+    await store.collection("game_scores").delete_many({"user_id": uid})
+    await store.collection("abuse_reports").update_many({"reporter_id": uid}, {"$set": {"reporter_id": None, "reporter_ip": "deleted"}})
+    if user.get("email_norm"):
+        await store.collection("email_codes").delete_many({"email_norm": user["email_norm"]})
+        await store.collection("password_resets").delete_many({"email_norm": user["email_norm"]})
     await store.collection("sessions").delete_many({"user_id": uid})
     await store.collection("users").delete_one({"id": uid})
     response.delete_cookie(COOKIE_NAME, path="/")
@@ -1491,8 +1574,8 @@ async def update_profile(body: ProfileUpdateBody, user: dict[str, Any] = Depends
 
 @app.get("/api/profile/waterfall")
 async def get_user_waterfall(user: dict[str, Any] = Depends(current_user)):
-    user_doc = await store.collection("users").find_one({"id": user["id"]})
-    return {"waterfall": normalize_waterfall((user_doc or {}).get("waterfall"))}
+    user_doc = await store.collection("users").find_one({"id": user["id"]}) or user
+    return {"waterfall": _default_waterfall_for_user(user_doc)}
 
 
 @app.put("/api/profile/waterfall")
@@ -1504,7 +1587,8 @@ async def update_user_waterfall(body: WaterfallBody, user: dict[str, Any] = Depe
     if len(deduped) > 15:
         raise HTTPException(400, "Waterfall cannot exceed 15 models")
     for m in deduped:
-        if not re.fullmatch(r"[a-zA-Z0-9._:-]{3,100}", m):
+        wf_prov, wf_id = parse_provider_model(m)
+        if wf_prov not in {"gemini", "anthropic", "openai"} or not wf_id or ".." in wf_id or not re.fullmatch(r"[a-zA-Z0-9._-]{3,100}", wf_id):
             raise HTTPException(400, f"Invalid model identifier in waterfall: {m}")
     await store.collection("users").update_one({"id": user["id"]}, {"$set": {"waterfall": deduped, "updated_at": _now()}})
     return {"waterfall": deduped}
@@ -1514,36 +1598,41 @@ async def update_user_waterfall(body: WaterfallBody, user: dict[str, Any] = Depe
 async def set_gemini_key(body: KeyBody, user: dict[str, Any] = Depends(mutating_user)):
     await rate_limit("key-check", user["id"], 5)
     key = body.api_key.strip()
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        try:
-            available = await fetch_all_chat_models(key, GEMINI_API_BASE, client=client)
-        except HTTPException as exc:
-            if exc.status_code == 429:
-                raise HTTPException(429, "Gemini rate limit reached while checking this key")
-            raise HTTPException(400, exc.detail)
-        if not available:
-            raise HTTPException(400, "This key has no chat/text generation model available for a test request")
-        best_id = pick_best_chat_model(available) or available[0]["id"]
-        gemma = next((m for m in available if m["id"].lower().startswith("gemma-")), None)
-        test_model_id = best_id
-        test = await client.post(
-            f"{GEMINI_API_BASE}/models/{test_model_id}:generateContent",
-            headers={"x-goog-api-key": key},
-            json={"contents": [{"parts": [{"text": "Reply with OK"}]}], "generationConfig": {"maxOutputTokens": 4}},
-        )
-        fallback_used = bool(gemma and test_model_id == gemma["id"])
-        if test.status_code != 200 and gemma and gemma["id"] != test_model_id:
-            fallback_test = await client.post(
-                f"{GEMINI_API_BASE}/models/{gemma['id']}:generateContent",
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            try:
+                available = await fetch_all_chat_models(key, GEMINI_API_BASE, client=client)
+            except HTTPException as exc:
+                if exc.status_code == 429:
+                    raise HTTPException(429, "Gemini rate limit reached while checking this key")
+                raise HTTPException(400, exc.detail)
+            if not available:
+                raise HTTPException(400, "This key has no chat/text generation model available for a test request")
+            best_id = pick_best_chat_model(available) or available[0]["id"]
+            gemma = next((m for m in available if m["id"].lower().startswith("gemma-")), None)
+            test_model_id = best_id
+            test = await client.post(
+                f"{GEMINI_API_BASE}/models/{test_model_id}:generateContent",
                 headers={"x-goog-api-key": key},
                 json={"contents": [{"parts": [{"text": "Reply with OK"}]}], "generationConfig": {"maxOutputTokens": 4}},
             )
-            if fallback_test.status_code == 200:
-                test = fallback_test
-                test_model_id = gemma["id"]
-                fallback_used = True
-            else:
-                test = fallback_test
+            fallback_used = bool(gemma and test_model_id == gemma["id"])
+            if test.status_code != 200 and gemma and gemma["id"] != test_model_id:
+                fallback_test = await client.post(
+                    f"{GEMINI_API_BASE}/models/{gemma['id']}:generateContent",
+                    headers={"x-goog-api-key": key},
+                    json={"contents": [{"parts": [{"text": "Reply with OK"}]}], "generationConfig": {"maxOutputTokens": 4}},
+                )
+                if fallback_test.status_code == 200:
+                    test = fallback_test
+                    test_model_id = gemma["id"]
+                    fallback_used = True
+    except HTTPException:
+        raise
+    except httpx.TimeoutException:
+        raise HTTPException(504, "Timed out while verifying this key with Google Gemini. Please retry.")
+    except httpx.HTTPError:
+        raise HTTPException(502, "Could not reach Google Gemini to verify this key. Please retry.")
     if test.status_code != 200:
         err_msg = ""
         try:
@@ -1566,7 +1655,14 @@ async def set_gemini_key(body: KeyBody, user: dict[str, Any] = Depends(mutating_
         )
     except DuplicateKeyError:
         raise HTTPException(409, "This API key is already connected to another account")
-    return {"connected": True, "verified_model": test_model_id, "fallback_used": fallback_used}
+    updated = await store.collection("users").find_one({"id": user["id"]}) or user
+    return {
+        "connected": True,
+        "provider": "gemini",
+        "verified_model": test_model_id,
+        "fallback_used": fallback_used,
+        "connected_providers": get_connected_providers_map(updated),
+    }
 
 
 @app.delete("/api/keys/gemini")
@@ -1586,36 +1682,43 @@ async def set_anthropic_key(body: KeyBody, user: dict[str, Any] = Depends(mutati
     key = body.api_key.strip()
     if len(key) < 16:
         raise HTTPException(400, "Enter a valid Anthropic Claude API key")
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        try:
-            available = await fetch_all_anthropic_models(key, ANTHROPIC_API_BASE, ANTHROPIC_API_VERSION, client=client)
-        except HTTPException as exc:
-            if exc.status_code == 429:
-                raise HTTPException(429, "Anthropic rate limit reached while checking this key")
-            raise HTTPException(400, exc.detail)
-        if not available:
-            raise HTTPException(400, "This Anthropic key has no available Claude chat models")
-        # Pick the cheapest/fastest Haiku or Sonnet model first for low-cost 1-token verification ping
-        haiku = next((m for m in available if "haiku" in m["id"].lower()), None)
-        sonnet = next((m for m in available if "sonnet" in m["id"].lower()), None)
-        verify_candidates = list(dict.fromkeys([c["id"] for c in (haiku, sonnet, available[0]) if c]))
-        test_model_id = verify_candidates[0]
-        test: httpx.Response | None = None
-        for cand_id in verify_candidates[:2]:
-            test_model_id = cand_id
-            test = await client.post(
-                f"{ANTHROPIC_API_BASE}/messages",
-                headers=anthropic_headers(key, ANTHROPIC_API_VERSION),
-                json={
-                    "model": cand_id,
-                    "max_tokens": 4,
-                    "messages": [{"role": "user", "content": "Reply with OK"}],
-                },
-            )
-            if test.status_code == 200:
-                break
-            if test.status_code in {401, 403, 429}:
-                break
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            try:
+                available = await fetch_all_anthropic_models(key, ANTHROPIC_API_BASE, ANTHROPIC_API_VERSION, client=client)
+            except HTTPException as exc:
+                if exc.status_code == 429:
+                    raise HTTPException(429, "Anthropic rate limit reached while checking this key")
+                raise HTTPException(400, exc.detail)
+            if not available:
+                raise HTTPException(400, "This Anthropic key has no available Claude chat models")
+            # Pick the cheapest/fastest Haiku or Sonnet model first for low-cost 1-token verification ping
+            haiku = next((m for m in available if "haiku" in m["id"].lower()), None)
+            sonnet = next((m for m in available if "sonnet" in m["id"].lower()), None)
+            verify_candidates = list(dict.fromkeys([c["id"] for c in (haiku, sonnet, available[0]) if c]))
+            test_model_id = verify_candidates[0]
+            test: httpx.Response | None = None
+            for cand_id in verify_candidates[:2]:
+                test_model_id = cand_id
+                test = await client.post(
+                    f"{ANTHROPIC_API_BASE}/messages",
+                    headers=anthropic_headers(key, ANTHROPIC_API_VERSION),
+                    json={
+                        "model": cand_id,
+                        "max_tokens": 4,
+                        "messages": [{"role": "user", "content": "Reply with OK"}],
+                    },
+                )
+                if test.status_code == 200:
+                    break
+                if test.status_code in {401, 403, 429}:
+                    break
+    except HTTPException:
+        raise
+    except httpx.TimeoutException:
+        raise HTTPException(504, "Timed out while verifying this key with Anthropic. Please retry.")
+    except httpx.HTTPError:
+        raise HTTPException(502, "Could not reach Anthropic to verify this key. Please retry.")
     assert test is not None
     if test.status_code != 200:
         err_msg = ""
@@ -1815,7 +1918,10 @@ async def create_project(body: ProjectBody, user: dict[str, Any] = Depends(mutat
         "description": "",
         "plays": 0,
     }
-    await store.collection("projects").insert_one(project)
+    try:
+        await store.collection("projects").insert_one(project)
+    except DuplicateKeyError:
+        raise HTTPException(409, "A project with that URL already exists")
     for path, content in build_template_files(tpl["id"], project["title"]).items():
         encoded = content.encode("utf-8")
         await store.collection("files").insert_one(
@@ -1888,10 +1994,17 @@ async def read_project_file(project_id: str, file_path: str, user: dict[str, Any
     row = await store.collection("files").find_one({"project_id": pid, "path": rel})
     if not row:
         raise HTTPException(404, "File not found")
-    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "ETag": row.get("etag", "")}
-    if rel.lower().endswith(".svg"):
-        headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
-    return Response(await project_file_content(project, rel), media_type=_mime(rel), headers=headers)
+    # Never allow active HTML/XML/SVG script execution on the authenticated Studio origin (S0-01 XSS defense)
+    low = rel.lower()
+    safe_media = "text/plain; charset=utf-8" if low.endswith((".html", ".htm", ".xhtml", ".xml")) else _mime(rel)
+    headers = {
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "ETag": row.get("etag", ""),
+    }
+    return Response(await project_file_content(project, rel), media_type=safe_media, headers=headers)
 
 
 @app.put("/api/projects/{project_id}/files/{file_path:path}")
@@ -2148,9 +2261,9 @@ async def get_project_thumbnail(
     mime_type, b64 = parsed
     raw = base64.b64decode(b64)
     etag = f'"{hashlib.sha256(raw).hexdigest()[:20]}"'
-    if request.headers.get("if-none-match") == etag:
-        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "public, max-age=86400"})
     cache_ctrl = "public, max-age=86400" if project.get("visibility") == "public" else "private, max-age=300"
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": cache_ctrl})
     return Response(raw, media_type=mime_type, headers={"ETag": etag, "Cache-Control": cache_ctrl, "X-Content-Type-Options": "nosniff"})
 
 
@@ -2314,12 +2427,20 @@ async def toggle_game_like(username: str, slug: str, user: dict[str, Any] = Depe
     if not project:
         raise HTTPException(404, "Game not found")
     pid = project["id"]
-    existing = await store.collection("game_likes").find_one({"project_id": pid, "user_id": user["id"]})
-    if existing:
-        await store.collection("game_likes").delete_one({"project_id": pid, "user_id": user["id"]})
+    # Atomic delete-first prevents concurrent unlike double-decrements & concurrent like 500s
+    del_res = await store.collection("game_likes").delete_one({"project_id": pid, "user_id": user["id"]})
+    if getattr(del_res, "deleted_count", 0) >= 1:
         updated = await store.collection("projects").find_one_and_update({"id": pid}, {"$inc": {"likes_count": -1}}, return_document=ReturnDocument.AFTER)
-        return {"liked": False, "likes_count": max(0, (updated or {}).get("likes_count", 0))}
-    await store.collection("game_likes").insert_one({"project_id": pid, "user_id": user["id"], "created_at": _now()})
+        cnt = (updated or {}).get("likes_count", 0)
+        if cnt < 0:
+            await store.collection("projects").update_one({"id": pid}, {"$set": {"likes_count": 0}})
+            cnt = 0
+        return {"liked": False, "likes_count": cnt}
+    try:
+        await store.collection("game_likes").insert_one({"project_id": pid, "user_id": user["id"], "created_at": _now()})
+    except DuplicateKeyError:
+        cur = await store.collection("projects").find_one({"id": pid}, {"likes_count": 1})
+        return {"liked": True, "likes_count": max(1, (cur or {}).get("likes_count", 1))}
     updated = await store.collection("projects").find_one_and_update({"id": pid}, {"$inc": {"likes_count": 1}}, return_document=ReturnDocument.AFTER)
     return {"liked": True, "likes_count": max(1, (updated or {}).get("likes_count", 1))}
 
@@ -2409,7 +2530,14 @@ async def remix_public_game(username: str, slug: str, user: dict[str, Any] = Dep
         "description": f"Remixed from @{source['username']}/{source['slug']}",
         "plays": 0,
     }
-    await store.collection("projects").insert_one(new_proj)
+    try:
+        await store.collection("projects").insert_one(new_proj)
+    except DuplicateKeyError:
+        new_proj["slug"] = f"{source['slug'][:28]}-{uuid.uuid4().hex[:8]}"
+        try:
+            await store.collection("projects").insert_one(new_proj)
+        except DuplicateKeyError:
+            raise HTTPException(409, "Could not create remix due to a slug conflict. Please retry.")
     src_files = await store.collection("files").find({"project_id": source["id"]}).to_list(200)
     for f in src_files:
         raw = f.get("content")
@@ -2428,8 +2556,20 @@ async def remix_public_game(username: str, slug: str, user: dict[str, Any] = Dep
     return {"project": _serialize_project(new_proj, include_owner=True)}
 
 
+def _check_optional_user_csrf(request: Request, user: dict[str, Any] | None) -> None:
+    origin = (request.headers.get("origin") or "").rstrip("/")
+    if origin and origin != APP_ORIGIN:
+        raise HTTPException(403, "Untrusted request origin")
+    if user is not None:
+        csrf_hdr = request.headers.get("x-csrf-token") or ""
+        expected = getattr(request.state, "csrf", None)
+        if not expected or not csrf_hdr or not hmac.compare_digest(csrf_hdr, expected):
+            raise HTTPException(403, "Invalid CSRF token")
+
+
 @app.post("/api/games/{username}/{slug}/report")
 async def report_public_game(username: str, slug: str, body: ReportBody, request: Request, user: dict[str, Any] | None = Depends(optional_user)):
+    _check_optional_user_csrf(request, user)
     await rate_limit("report-ip", client_ip(request), 5, window=600)
     project = await store.collection("projects").find_one({"username": username.lstrip("@").lower(), "slug": slug.lower(), "visibility": "public"})
     if not project:
@@ -2460,6 +2600,7 @@ async def list_game_scores(username: str, slug: str, limit: int = Query(default=
 
 @app.post("/api/games/{username}/{slug}/scores")
 async def submit_game_score(username: str, slug: str, body: ScoreBody, request: Request, user: dict[str, Any] | None = Depends(optional_user)):
+    _check_optional_user_csrf(request, user)
     await rate_limit("score-ip", client_ip(request), 15)
     if not (-1e9 <= body.score <= 1e9):
         raise HTTPException(400, "Score value out of bounds")
@@ -3139,7 +3280,13 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
         if has_custom_waterfall:
             for wf_m in user_waterfall:
                 wf_p, wf_id = parse_provider_model(wf_m)
-                if wf_id and provider_api_keys.get(wf_p) and (wf_p, wf_id) not in chain_pairs:
+                if (
+                    wf_id
+                    and ".." not in wf_id
+                    and re.fullmatch(r"[a-zA-Z0-9._-]{3,100}", wf_id)
+                    and provider_api_keys.get(wf_p)
+                    and (wf_p, wf_id) not in chain_pairs
+                ):
                     chain_pairs.append((wf_p, wf_id))
         elif live_models_cache:
             # Prefer same-provider fallbacks first, then cross-provider fallbacks if user connected both keys!
@@ -3193,6 +3340,15 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
         current_chain_idx = 0
         disable_thinking_models: set[str] = set()
         disable_cache_models: set[str] = set()
+        cap_4096_models: set[str] = set()
+        prompt_cache: dict[tuple[str, str], str] = {}
+        max_tokens_continuations = 0
+        finalized = False
+
+        def _ensure_text_path(rel_p: str) -> str:
+            if not rel_p.lower().endswith(TEXT_EXTENSIONS):
+                raise HTTPException(415, f"'{rel_p}' is a binary asset; text file tools only edit code/text files.")
+            return rel_p
 
         model_stats: dict[str, dict[str, Any]] = {
             info["alias"]: {
@@ -3228,17 +3384,20 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                     call_total_tokens = 0
                     call_text_generated: list[str] = []
 
-                    # Dynamic, context-aware system prompt reflecting active provider/model & live connected AI ecosystem
-                    system_prompt = build_studio_system_prompt(
-                        active_provider=active_provider,
-                        active_model=active_model,
-                        is_antigravity=is_antigravity,
-                        is_plan_mode=is_plan_mode,
-                        connected_providers=connected_map,
-                        project_title=str(project.get("title") or ""),
-                        project_visibility=str(project.get("visibility") or "private"),
-                        live_models_summary=live_models_cache or None,
-                    )
+                    # Stable cached system prompt per (provider, model) so mid-turn agent lookups never bust Anthropic's prompt cache!
+                    prompt_key = (active_provider, active_model)
+                    if prompt_key not in prompt_cache:
+                        prompt_cache[prompt_key] = build_studio_system_prompt(
+                            active_provider=active_provider,
+                            active_model=active_model,
+                            is_antigravity=is_antigravity,
+                            is_plan_mode=is_plan_mode,
+                            connected_providers=connected_map,
+                            project_title="",
+                            project_visibility=str(project.get("visibility") or "private"),
+                            live_models_summary=live_models_cache or None,
+                        )
+                    system_prompt = prompt_cache[prompt_key]
 
                     failed_reason: str | None = None
                     retry_model_config = False
@@ -3253,14 +3412,35 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
 
                     if active_provider == "anthropic":
                         # ---- ANTHROPIC CLAUDE STREAMING ENGINE (/v1/messages) ----
-                        ant_messages = canonical_history_to_anthropic(canonical_history, keep_recent_images=2)
                         use_cache = active_model not in disable_cache_models
-                        ant_tools = format_tools_for_provider(canonical_tools, "anthropic", enable_cache_control=use_cache)
-                        think_param, effort_param, max_tok = (
-                            (None, None, 8192)
-                            if active_model in disable_thinking_models
-                            else build_claude_thinking_config(active_model, is_antigravity, is_plan_mode)
+                        live_out_lim = next(
+                            (int(m["output_token_limit"]) for m in live_models_cache if m.get("id") == active_model and isinstance(m.get("output_token_limit"), int)),
+                            None,
                         )
+                        if active_model in cap_4096_models:
+                            live_out_lim = min(live_out_lim or 4096, 4096)
+                        can_think = (
+                            active_model not in disable_thinking_models
+                            and anthropic_history_supports_thinking(canonical_history, active_model)
+                        )
+                        if can_think:
+                            think_param, effort_param, max_tok = build_claude_thinking_config(
+                                active_model, is_antigravity, is_plan_mode, model_output_limit=live_out_lim
+                            )
+                        else:
+                            think_param, effort_param, max_tok = (
+                                None,
+                                None,
+                                claude_safe_max_tokens(active_model, 8192, model_output_limit=live_out_lim),
+                            )
+                        ant_messages = canonical_history_to_anthropic(
+                            canonical_history,
+                            keep_recent_images=2,
+                            active_model=active_model,
+                            thinking_enabled=bool(think_param),
+                            enable_context_cache=use_cache,
+                        )
+                        ant_tools = format_tools_for_provider(canonical_tools, "anthropic", enable_cache_control=use_cache)
                         ant_body: dict[str, Any] = {
                             "model": active_model,
                             "max_tokens": max_tok,
@@ -3305,12 +3485,15 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                         err_text = raw_body.decode("utf-8", "replace")[:400]
                                     low_err = err_text.lower()
                                     if resp.status_code == 400 and (think_param or effort_param) and any(
-                                        k in low_err for k in ("thinking", "budget_tokens", "output_config", "effort", "adaptive")
+                                        k in low_err for k in ("thinking", "budget_tokens", "output_config", "effort", "adaptive", "display")
                                     ):
                                         disable_thinking_models.add(active_model)
                                         retry_model_config = True
                                     elif resp.status_code == 400 and use_cache and "cache_control" in low_err:
                                         disable_cache_models.add(active_model)
+                                        retry_model_config = True
+                                    elif resp.status_code == 400 and max_tok > 4096 and "max_tokens" in low_err and active_model not in cap_4096_models:
+                                        cap_4096_models.add(active_model)
                                         retry_model_config = True
                                     else:
                                         failed_reason = f"Anthropic API error ({resp.status_code}): {err_text}" if err_text else f"Anthropic API error ({resp.status_code})"
@@ -3400,10 +3583,9 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                                 continue
                                             btype = blk.get("type")
                                             if btype == "thinking":
-                                                raw_blk: dict[str, Any] = {"type": "thinking", "thinking": blk.get("thinking", "")}
+                                                # Only replay thinking blocks carrying a valid cryptographic signature (Anthropic 400s unsigned thinking blocks!)
                                                 if blk.get("signature"):
-                                                    raw_blk["signature"] = blk["signature"]
-                                                raw_assistant_parts.append(raw_blk)
+                                                    raw_assistant_parts.append({"type": "thinking", "thinking": blk.get("thinking", ""), "signature": blk["signature"]})
                                                 canonical_assistant_blocks.append({"type": "thought", "text": blk.get("thinking", ""), "signature": blk.get("signature", "")})
                                             elif btype == "redacted_thinking":
                                                 raw_assistant_parts.append({"type": "redacted_thinking", "data": blk.get("data", "")})
@@ -3490,10 +3672,13 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                         if time.time() - last_sse_emit > 15:
                                             yield ": keepalive\n\n"
                                             last_sse_emit = time.time()
-                                        if not line.startswith("data: "):
+                                        if not line.startswith("data:"):
+                                            continue
+                                        raw_g = line[5:].strip()
+                                        if not raw_g or raw_g == "[DONE]":
                                             continue
                                         try:
-                                            payload = json.loads(line[6:])
+                                            payload = json.loads(raw_g)
                                         except json.JSONDecodeError:
                                             continue
 
@@ -3531,8 +3716,17 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                                     last_sse_emit = time.time()
 
                                             for part in candidate.get("content", {}).get("parts", []):
-                                                # Preserve ALL model parts (including thought + thoughtSignature) verbatim for Gemini 3.x!
-                                                raw_assistant_parts.append(part)
+                                                # Preserve ALL model parts (including thought + thoughtSignature) verbatim for Gemini 3.x/4.x, coalescing plain unsigned text chunks!
+                                                if part.get("thought") or part.get("functionCall") or part.get("thoughtSignature"):
+                                                    raw_assistant_parts.append(part)
+                                                elif part.get("text"):
+                                                    if (
+                                                        raw_assistant_parts
+                                                        and set(raw_assistant_parts[-1].keys()) == {"text"}
+                                                    ):
+                                                        raw_assistant_parts[-1] = {"text": raw_assistant_parts[-1]["text"] + part["text"]}
+                                                    else:
+                                                        raw_assistant_parts.append({"text": part["text"]})
                                                 if part.get("thought"):
                                                     t = part.get("text", "")
                                                     if t:
@@ -3548,12 +3742,13 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                                     last_sse_emit = time.time()
                                                 if part.get("functionCall"):
                                                     fc = part["functionCall"]
-                                                    fc_id = f"toolu_g_{calls}_{fc_idx}"
+                                                    orig_fc_id = str(fc.get("id") or "").strip() or None
+                                                    fc_id = orig_fc_id or f"toolu_g_{calls}_{fc_idx}"
                                                     fc_idx += 1
                                                     fc_name = str(fc.get("name") or "")
                                                     fc_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
                                                     canonical_assistant_blocks.append({"type": "tool_call", "id": fc_id, "name": fc_name, "args": fc_args})
-                                                    tool_calls.append({"id": fc_id, "name": fc_name, "args": fc_args})
+                                                    tool_calls.append({"id": fc_id, "gemini_call_id": orig_fc_id, "name": fc_name, "args": fc_args})
                         except httpx.TimeoutException:
                             failed_reason = "Upstream model request timed out"
                         except Exception as exc:
@@ -3575,6 +3770,32 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                         current_stat["total_tokens"] += fb_in + fb_out
 
                     if failed_reason or turn_interrupted_by_tokens:
+                        # Handle MAX_TOKENS safely without orphaned tool_use/functionCall blocks (S0-03 & S2-09)
+                        if turn_interrupted_by_tokens and not failed_reason:
+                            safe_text_blocks = [b for b in canonical_assistant_blocks if b.get("type") == "text" and str(b.get("text") or "").strip()]
+                            if max_tokens_continuations < 2:
+                                max_tokens_continuations += 1
+                                if safe_text_blocks:
+                                    canonical_history.append({
+                                        "role": "assistant",
+                                        "provider": "truncated",
+                                        "model": active_model,
+                                        "blocks": safe_text_blocks,
+                                    })
+                                canonical_history.append({
+                                    "role": "user",
+                                    "blocks": [{"type": "text", "text": "Your previous output reached the token limit. Continue concisely from where you left off without repeating earlier text; if you were making a large file edit, split it into smaller surgical edit_file calls."}],
+                                })
+                                calls += 1
+                                continue
+                            # Already continued twice: finish gracefully instead of failing the turn as an error
+                            notice = "\n\n*(Reached output length limit — ask \"continue\" if anything remains.)*"
+                            response_text.append(notice)
+                            yield "event: token\ndata: " + json.dumps({"text": notice}) + "\n\n"
+                            current_stat["duration_seconds"] = round(time.time() - (current_stat["start_time"] or time.time()), 2)
+                            current_stat["status"] = "completed"
+                            break
+
                         effective_reason = failed_reason or "Output token limit reached (MAX_TOKENS)"
                         current_stat["duration_seconds"] = round(time.time() - (current_stat["start_time"] or time.time()), 2)
                         current_stat["error"] = effective_reason
@@ -3596,18 +3817,6 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                             trans_thought = f"\n⚡ [{active_alias}: {active_model}] ➔ Cascaded to {next_info['alias']}: {next_info['model']}\n"
                             thought_text.append(trans_thought)
                             yield "event: thought\ndata: " + json.dumps({"text": trans_thought}) + "\n\n"
-                            if turn_interrupted_by_tokens:
-                                if raw_assistant_parts or canonical_assistant_blocks:
-                                    canonical_history.append({
-                                        "role": "assistant",
-                                        "provider": active_provider,
-                                        "raw_parts": raw_assistant_parts,
-                                        "blocks": canonical_assistant_blocks,
-                                    })
-                                canonical_history.append({
-                                    "role": "user",
-                                    "blocks": [{"type": "text", "text": "Continue from where you left off without repeating earlier code."}],
-                                })
                             continue
                         current_stat["status"] = "failed"
                         final_err = f"All waterfall models exhausted. Last error ({active_model}): {effective_reason}" if use_waterfall else f"Model ({active_model}) error: {effective_reason}"
@@ -3628,6 +3837,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                             error=final_err,
                         )
                         await record_user_token_usage(user["id"], total_turn_tokens, sum(m["input_tokens"] for m in telemetry_models), sum(m["output_tokens"] for m in telemetry_models))
+                        finalized = True
                         yield "event: telemetry\ndata: " + json.dumps(telemetry_payload) + "\n\n"
                         yield "event: error\ndata: " + json.dumps({"message": final_err}) + "\n\n"
                         return
@@ -3637,10 +3847,11 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                         current_stat["status"] = "completed"
                         break
 
-                    # Append FULL assistant turn (preserving Gemini thoughtSignature & Anthropic thinking+signature!)
+                    # Append FULL assistant turn (preserving Gemini thoughtSignature & Anthropic thinking+signature + exact model ID!)
                     canonical_history.append({
                         "role": "assistant",
                         "provider": active_provider,
+                        "model": active_model,
                         "raw_parts": raw_assistant_parts,
                         "blocks": canonical_assistant_blocks,
                     })
@@ -3648,8 +3859,9 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
 
                     for tc in tool_calls:
                         tc_id = tc["id"]
+                        tc_gemini_id = tc.get("gemini_call_id")
                         name = tc["name"]
-                        args = tc["args"] or {}
+                        args = tc["args"] if isinstance(tc.get("args"), dict) else {}
                         result: dict[str, Any]
                         tc_images: list[tuple[str, str]] = []
 
@@ -3670,13 +3882,15 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                             tool_result_blocks.append({
                                 "type": "tool_result",
                                 "tool_call_id": tc_id,
+                                "gemini_call_id": tc_gemini_id,
                                 "name": name,
                                 "result": {"error": "Plan Mode is read-only. Switch to Build Mode to modify files."},
                                 "images": [],
                             })
                             continue
 
-                        batch_label = f"{len(args.get('edits') or [])} edits" if name == "batch_edit_files" else ""
+                        raw_edits_arg = args.get("edits")
+                        batch_label = f"{len(raw_edits_arg)} edits" if (name == "batch_edit_files" and isinstance(raw_edits_arg, list)) else ""
                         tool_target = args.get("path") or args.get("new_path") or args.get("folder_path") or args.get("agent_id") or args.get("query") or args.get("url") or args.get("pattern") or args.get("device_mode") or batch_label
                         tool_desc = f"{name}({tool_target})"
                         action_msg = f"\n→ [Action] {tool_desc}\n"
@@ -3695,16 +3909,23 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 ]
                                 result = {"assets": assets, "count": len(assets)}
                             elif name == "read_file":
-                                result = {"content": (await project_file_content(project, files_store._relative(args["path"]))).decode("utf-8", "replace")[:50000]}
+                                raw_p = args.get("path")
+                                if not isinstance(raw_p, str) or not raw_p.strip():
+                                    raise HTTPException(400, "read_file requires a non-empty string 'path'")
+                                rel_r = _ensure_text_path(files_store._relative(raw_p))
+                                result = {"content": (await project_file_content(project, rel_r)).decode("utf-8", "replace")[:50000]}
                             elif name == "read_file_lines":
-                                rel = files_store._relative(str(args.get("path") or ""))
+                                raw_p = args.get("path")
+                                if not isinstance(raw_p, str) or not raw_p.strip():
+                                    raise HTTPException(400, "read_file_lines requires a non-empty string 'path'")
+                                rel = _ensure_text_path(files_store._relative(raw_p))
                                 raw_lines = (await project_file_content(project, rel)).decode("utf-8", "replace").splitlines()
                                 total_l = len(raw_lines)
                                 start_l = max(1, int(args.get("start_line") or 1))
                                 end_l = min(total_l, max(start_l, int(args.get("end_line") or (start_l + 120))))
                                 if end_l - start_l > 250:
                                     end_l = start_l + 250
-                                numbered = "\n".join(f"{ln}: {raw_lines[ln - 1]}" for ln in range(start_l, end_l + 1))
+                                numbered = "\n".join(f"{ln}: {raw_lines[ln - 1]}" for ln in range(start_l, end_l + 1)) if total_l else ""
                                 result = {"path": rel, "start_line": start_l, "end_line": end_l, "total_lines": total_l, "content": numbered}
                             elif name == "regex_search":
                                 pat_raw = str(args.get("pattern") or "").strip()
@@ -3715,21 +3936,29 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 except re.error as regex_err:
                                     raise HTTPException(400, f"Invalid regex pattern: {regex_err}")
                                 ext_filter = str(args.get("file_extension") or "").strip().lower()
-                                matches = []
+                                files_to_scan: list[tuple[str, str]] = []
                                 for item in await file_index(pid):
                                     p_item = item["path"]
                                     if not p_item.lower().endswith(TEXT_EXTENSIONS):
                                         continue
                                     if ext_filter and not p_item.lower().endswith(ext_filter):
                                         continue
-                                    text = (await project_file_content(project, p_item)).decode("utf-8", "replace")
-                                    for line_number, ln in enumerate(text.splitlines(), 1):
-                                        if compiled.search(ln):
-                                            matches.append({"path": p_item, "line": line_number, "text": ln[:500]})
-                                            if len(matches) >= 100:
-                                                break
-                                    if len(matches) >= 100:
-                                        break
+                                    files_to_scan.append((p_item, (await project_file_content(project, p_item)).decode("utf-8", "replace")))
+
+                                def _run_regex_scan() -> list[dict[str, Any]]:
+                                    found: list[dict[str, Any]] = []
+                                    for p_item, txt in files_to_scan:
+                                        for line_number, ln in enumerate(txt.splitlines(), 1):
+                                            if compiled.search(ln[:2000]):
+                                                found.append({"path": p_item, "line": line_number, "text": ln[:500]})
+                                                if len(found) >= 100:
+                                                    return found
+                                    return found
+
+                                try:
+                                    matches = await asyncio.wait_for(asyncio.to_thread(_run_regex_scan), timeout=2.0)
+                                except asyncio.TimeoutError:
+                                    raise HTTPException(400, "Regex search timed out (pattern too complex); simplify the regex or use search_files.")
                                 result = {"matches": matches, "count": len(matches)}
                             elif name == "check_project_diagnostics":
                                 idx_rows = await file_index(pid)
@@ -3759,7 +3988,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                         )
                                     except Exception:
                                         live_models_cache = []
-                                result = build_available_agents_catalog(user, live_models_cache, active_model=active_model)
+                                result = build_available_agents_catalog(user, live_models_cache, active_model=active_model, allow_delegation=is_antigravity)
                             elif name == "delegate_agent_task":
                                 if not is_antigravity:
                                     result = {"error": "delegate_agent_task is available in Antigravity mode only"}
@@ -3781,21 +4010,32 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                     sub_model = str(args.get("target_model") or "").strip() or None
                                     sub_ctx = str(args.get("context_snippets") or "")
                                     yield "event: status\ndata: " + json.dumps({"message": f"Consulting specialist agent '{sub_agent_id}'{f' ({sub_model})' if sub_model else ''}…"}) + "\n\n"
-                                    delegated = await execute_delegated_agent_task(
-                                        user=user,
-                                        decrypt_fn=key_cipher.decrypt,
-                                        gemini_api_base=GEMINI_API_BASE,
-                                        agent_id=sub_agent_id,
-                                        task=sub_task,
-                                        context_snippets=sub_ctx,
-                                        target_model=sub_model,
-                                        fallback_model=active_model,
-                                        live_models=live_models_cache,
-                                        depth=0,
-                                        client=client,
-                                        anthropic_api_base=ANTHROPIC_API_BASE,
-                                        anthropic_version=ANTHROPIC_API_VERSION,
+                                    del_task = asyncio.create_task(
+                                        execute_delegated_agent_task(
+                                            user=user,
+                                            decrypt_fn=key_cipher.decrypt,
+                                            gemini_api_base=GEMINI_API_BASE,
+                                            agent_id=sub_agent_id,
+                                            task=sub_task,
+                                            context_snippets=sub_ctx,
+                                            target_model=sub_model,
+                                            fallback_model=active_model,
+                                            live_models=live_models_cache,
+                                            depth=0,
+                                            client=client,
+                                            anthropic_api_base=ANTHROPIC_API_BASE,
+                                            anthropic_version=ANTHROPIC_API_VERSION,
+                                        )
                                     )
+                                    try:
+                                        while not del_task.done():
+                                            done_set, _ = await asyncio.wait({del_task}, timeout=5.0)
+                                            if not done_set:
+                                                yield ": keepalive\n\n"
+                                        delegated = del_task.result()
+                                    finally:
+                                        if not del_task.done():
+                                            del_task.cancel()
                                     sub_usage = delegated.get("usage") or {}
                                     if sub_usage.get("total_tokens"):
                                         current_stat["input_tokens"] += int(sub_usage.get("input_tokens") or 0)
@@ -3819,6 +4059,10 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                             break
                                         except asyncio.TimeoutError:
                                             yield ": keepalive\n\n"
+                                        except asyncio.CancelledError:
+                                            if fut.cancelled():
+                                                break
+                                            raise
                                 finally:
                                     vision_broker.release(call_id)
                                 if st_res is not None:
@@ -3850,6 +4094,10 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                             break
                                         except asyncio.TimeoutError:
                                             yield ": keepalive\n\n"
+                                        except asyncio.CancelledError:
+                                            if fut.cancelled():
+                                                break
+                                            raise
                                 finally:
                                     vision_broker.release(call_id)
                                 if eval_res is not None:
@@ -3857,7 +4105,10 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 else:
                                     result = {"ok": False, "error": "Preview did not respond in time (ensure preview is open)."}
                             elif name == "edit_file":
-                                rel = files_store._relative(str(args.get("path") or ""))
+                                raw_p = args.get("path")
+                                if not isinstance(raw_p, str) or not raw_p.strip():
+                                    raise HTTPException(400, "edit_file requires a non-empty string 'path'")
+                                rel = _ensure_text_path(files_store._relative(raw_p))
                                 current_txt = (await project_file_content(project, rel)).decode("utf-8", "replace")
                                 patched_txt, _ = apply_search_replace(current_txt, str(args.get("search") or ""), str(args.get("replace") or ""))
                                 encoded = patched_txt.encode("utf-8")
@@ -3878,7 +4129,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                     if not isinstance(edit_item, dict):
                                         continue
                                     try:
-                                        rel = files_store._relative(str(edit_item.get("path") or ""))
+                                        rel = _ensure_text_path(files_store._relative(str(edit_item.get("path") or "")))
                                         current_txt = (await project_file_content(project, rel)).decode("utf-8", "replace")
                                         patched_txt, _ = apply_search_replace(current_txt, str(edit_item.get("search") or ""), str(edit_item.get("replace") or ""))
                                         encoded = patched_txt.encode("utf-8")
@@ -3893,17 +4144,46 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 if changed_batch_paths:
                                     yield "event: files_changed\ndata: " + json.dumps({"paths": list(dict.fromkeys(changed_batch_paths))}) + "\n\n"
                                 result = {"applied": applied, "errors": errors_list}
+                                if len(edits_list) > 20:
+                                    result["truncated"] = True
+                                    result["skipped_count"] = len(edits_list) - 20
+                                    result["note"] = "Only the first 20 edits were processed; submit remaining edits in a follow-up call."
                             elif name == "rename_file":
                                 old_rel = files_store._relative(str(args.get("old_path") or ""))
                                 new_rel = files_store._relative(str(args.get("new_path") or ""))
-                                if old_rel == "index.html":
-                                    raise HTTPException(400, "Cannot rename index.html")
+                                if old_rel == "index.html" or new_rel == "index.html":
+                                    raise HTTPException(400, "Cannot rename or overwrite index.html")
                                 if old_rel == new_rel:
                                     result = {"renamed": old_rel, "to": new_rel, "unchanged": True}
                                 else:
-                                    raw_bytes = await project_file_content(project, old_rel)
-                                    new_etag = await persist_project_file(project, new_rel, raw_bytes, None, enforce_etag=False)
-                                    await remove_project_file(project, old_rel, baseline_etags.get(old_rel), enforce_etag=bool(baseline_etags.get(old_rel)))
+                                    # Atomic rename under _project_file_lock matching rename_project_path (forbids overwriting existing files!)
+                                    async with _project_file_lock(pid):
+                                        src_doc = await store.collection("files").find_one({"owner_id": project["owner_id"], "project_id": pid, "path": old_rel})
+                                        if not src_doc or not isinstance(src_doc.get("content"), (bytes, bytearray)):
+                                            raise HTTPException(404, f"Source file '{old_rel}' not found")
+                                        dst_exists = await store.collection("files").find_one({"project_id": pid, "path": new_rel}, {"path": 1})
+                                        if dst_exists:
+                                            raise HTTPException(409, f"Destination file '{new_rel}' already exists")
+                                        raw_bytes = bytes(src_doc["content"])
+                                        new_etag = src_doc.get("etag") or hashlib.sha256(raw_bytes).hexdigest()
+                                        now_ts_r = _now()
+                                        await store.collection("files").update_one(
+                                            {"project_id": pid, "path": new_rel},
+                                            {
+                                                "$set": {
+                                                    "owner_id": project["owner_id"],
+                                                    "project_id": pid,
+                                                    "path": new_rel,
+                                                    "content": raw_bytes,
+                                                    "size": len(raw_bytes),
+                                                    "etag": new_etag,
+                                                    "updated_at": now_ts_r,
+                                                }
+                                            },
+                                            upsert=True,
+                                        )
+                                        await store.collection("files").delete_one({"project_id": pid, "path": old_rel})
+                                        await store.collection("projects").update_one({"id": pid}, {"$set": {"updated_at": now_ts_r}})
                                     baseline_etags.pop(old_rel, None)
                                     baseline_etags[new_rel] = new_etag
                                     result = {"renamed": old_rel, "to": new_rel}
@@ -3921,24 +4201,37 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                     if want_transparent and Path(rel).suffix.lower() != ".png":
                                         rel = str(Path(rel).with_suffix(".png")).replace("\\", "/")
                                     ref_imgs: list[tuple[str, bytes]] = []
-                                    for ref_p in (args.get("reference_paths") or [])[:4]:
-                                        try:
-                                            ref_rel = files_store._relative(str(ref_p))
-                                            ref_bytes = await project_file_content(project, ref_rel)
-                                            ref_imgs.append((_mime(ref_rel), ref_bytes))
-                                        except Exception:
-                                            continue
+                                    raw_refs = args.get("reference_paths")
+                                    if isinstance(raw_refs, list):
+                                        for ref_p in raw_refs[:4]:
+                                            try:
+                                                ref_rel = files_store._relative(str(ref_p))
+                                                ref_bytes = await project_file_content(project, ref_rel)
+                                                ref_imgs.append((_mime(ref_rel), ref_bytes))
+                                            except Exception:
+                                                continue
                                     prompt_val = str(args.get("prompt") or "")
                                     aspect_val = str(args.get("aspect_ratio") or "").strip() or None
                                     yield "event: status\ndata: " + json.dumps({"message": f"Generating '{rel}' with Nano Banana {'3 (Transparent PNG)' if want_transparent else '3'}…"}) + "\n\n"
-                                    raw_img, img_mime = await generate_image_nano_banana(
-                                        gemini_api_key,
-                                        GEMINI_API_BASE,
-                                        prompt_val,
-                                        aspect_ratio=aspect_val,
-                                        reference_images=ref_imgs or None,
-                                        transparent=want_transparent,
+                                    img_task = asyncio.create_task(
+                                        generate_image_nano_banana(
+                                            gemini_api_key,
+                                            GEMINI_API_BASE,
+                                            prompt_val,
+                                            aspect_ratio=aspect_val,
+                                            reference_images=ref_imgs or None,
+                                            transparent=want_transparent,
+                                        )
                                     )
+                                    try:
+                                        while not img_task.done():
+                                            done_set, _ = await asyncio.wait({img_task}, timeout=5.0)
+                                            if not done_set:
+                                                yield ": keepalive\n\n"
+                                        raw_img, img_mime = img_task.result()
+                                    finally:
+                                        if not img_task.done():
+                                            img_task.cancel()
                                     etag = await persist_project_file(project, rel, raw_img, None, enforce_etag=False)
                                     baseline_etags[rel] = etag
                                     media_url = f"/api/projects/{pid}/files/{rel}?v={_now()}"
@@ -3951,8 +4244,9 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                         "size": len(raw_img),
                                     }
                                     turn_media.append(media_item)
-                                    # Attach generated image back to model (works for BOTH Gemini & Claude vision!)
-                                    tc_images.append((img_mime, base64.b64encode(raw_img).decode("ascii")))
+                                    # Attach generated image back to model if within Anthropic's 5 MB base64 image ceiling (~3.5 MiB raw)
+                                    if len(raw_img) <= 3_500_000:
+                                        tc_images.append((img_mime, base64.b64encode(raw_img).decode("ascii")))
                                     result = {"generated_image": rel, "url": media_url, "size": len(raw_img), "mime_type": img_mime, "transparent": want_transparent}
                                     turn_tools.append({"name": "generate_image_asset", "path": rel})
                                     yield "event: media\ndata: " + json.dumps(media_item) + "\n\n"
@@ -3969,7 +4263,18 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                     tts_voice = str(args.get("voice") or "Kore")
                                     tts_style = str(args.get("style") or "clear and expressive")
                                     yield "event: status\ndata: " + json.dumps({"message": f"Synthesizing '{rel}' ({tts_voice}) with Gemini 3.8 TTS…"}) + "\n\n"
-                                    raw_wav, wav_mime = await generate_tts_gemini(gemini_api_key, GEMINI_API_BASE, tts_text, tts_voice, tts_style)
+                                    tts_task = asyncio.create_task(
+                                        generate_tts_gemini(gemini_api_key, GEMINI_API_BASE, tts_text, tts_voice, tts_style)
+                                    )
+                                    try:
+                                        while not tts_task.done():
+                                            done_set, _ = await asyncio.wait({tts_task}, timeout=5.0)
+                                            if not done_set:
+                                                yield ": keepalive\n\n"
+                                        raw_wav, wav_mime = tts_task.result()
+                                    finally:
+                                        if not tts_task.done():
+                                            tts_task.cancel()
                                     etag = await persist_project_file(project, rel, raw_wav, None, enforce_etag=False)
                                     baseline_etags[rel] = etag
                                     media_url = f"/api/projects/{pid}/files/{rel}?v={_now()}"
@@ -4000,6 +4305,10 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                             break
                                         except asyncio.TimeoutError:
                                             yield ": keepalive\n\n"
+                                        except asyncio.CancelledError:
+                                            if fut.cancelled():
+                                                break
+                                            raise
                                 finally:
                                     vision_broker.release(call_id)
                                 cov_url = (captured_cov or {}).get("dataUrl", "")
@@ -4011,7 +4320,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                     turn_media.append(media_item)
                                     turn_tools.append({"name": "capture_cover_snapshot", "path": "Arcade Cover"})
                                     yield "event: media\ndata: " + json.dumps(media_item) + "\n\n"
-                                    yield "event: tool\ndata: " + json.dumps({"name": "capture_cover_snapshot", "path": "Arcade Cover"}) + "\n\n"
+                                    yield "event: tool\ndata: " + json.dumps({"name": "capture_cover_snapshot", "path": "Arcade Cover", "thumbnail_url": thumb_ep}) + "\n\n"
                                     result = {"saved": True, "thumbnail_url": thumb_ep}
                                 else:
                                     result = {"saved": False, "error": "Could not capture a valid preview screenshot."}
@@ -4030,17 +4339,33 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 project.update(upd)
                                 result = {"updated": upd}
                                 turn_tools.append({"name": "update_project_metadata", "path": upd.get("title") or "metadata"})
-                                yield "event: tool\ndata: " + json.dumps({"name": "update_project_metadata", "path": upd.get("title") or "metadata"}) + "\n\n"
+                                yield "event: tool\ndata: " + json.dumps({"name": "update_project_metadata", "path": upd.get("title") or "metadata", "metadata": {k: v for k, v in upd.items() if k != "updated_at"}}) + "\n\n"
                             elif name == "url_fetch":
                                 if not is_antigravity:
                                     result = {"error": "url_fetch is available in Antigravity mode only"}
                                 else:
                                     target_url = str(args.get("url") or "").strip()
                                     yield "event: status\ndata: " + json.dumps({"message": f"Reading {target_url[:64]}…"}) + "\n\n"
-                                    result = await safe_url_fetch(target_url)
+                                    fetch_task = asyncio.create_task(safe_url_fetch(target_url))
+                                    try:
+                                        while not fetch_task.done():
+                                            done_set, _ = await asyncio.wait({fetch_task}, timeout=5.0)
+                                            if not done_set:
+                                                yield ": keepalive\n\n"
+                                        result = fetch_task.result()
+                                    finally:
+                                        if not fetch_task.done():
+                                            fetch_task.cancel()
+                                    turn_tools.append({"name": "url_fetch", "path": target_url})
                                     yield "event: tool\ndata: " + json.dumps({"name": "url_fetch", "path": target_url}) + "\n\n"
                             elif name == "create_file":
-                                rel = files_store._relative(str(args.get("path") or ""))
+                                raw_p = args.get("path")
+                                if not isinstance(raw_p, str) or not raw_p.strip() or raw_p.strip() == "/":
+                                    raise HTTPException(400, "create_file requires a valid relative file path")
+                                rel = _ensure_text_path(files_store._relative(raw_p))
+                                existing_f = await store.collection("files").find_one({"project_id": pid, "path": rel}, {"path": 1})
+                                if existing_f:
+                                    raise HTTPException(409, f"File '{rel}' already exists; use edit_file or write_file to update it.")
                                 content_bytes = str(args.get("content") or "").encode("utf-8")
                                 etag = await persist_project_file(project, rel, content_bytes, None, enforce_etag=False)
                                 baseline_etags[rel] = etag
@@ -4050,6 +4375,8 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 yield "event: files_changed\ndata: " + json.dumps({"paths": [rel]}) + "\n\n"
                             elif name == "create_folder":
                                 clean_folder = str(args.get("folder_path") or "").replace("\\", "/").strip("/")
+                                if not clean_folder:
+                                    raise HTTPException(400, "create_folder requires a non-empty 'folder_path'")
                                 marker_path = files_store._relative(f"{clean_folder}/.keep.json")
                                 etag = await persist_project_file(project, marker_path, b'{"folder": true}', None, enforce_etag=False)
                                 baseline_etags[marker_path] = etag
@@ -4058,8 +4385,13 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 yield "event: tool\ndata: " + json.dumps({"name": "create_folder", "path": clean_folder}) + "\n\n"
                                 yield "event: files_changed\ndata: " + json.dumps({"paths": [marker_path]}) + "\n\n"
                             elif name == "write_file":
-                                rel = files_store._relative(str(args.get("path") or ""))
-                                content_bytes = str(args.get("content") or "").encode("utf-8")
+                                raw_p = args.get("path")
+                                if not isinstance(raw_p, str) or not raw_p.strip() or raw_p.strip() == "/":
+                                    raise HTTPException(400, "write_file requires a valid relative file path")
+                                if not isinstance(args.get("content"), str):
+                                    raise HTTPException(400, "write_file requires a string 'content' argument")
+                                rel = _ensure_text_path(files_store._relative(raw_p))
+                                content_bytes = args["content"].encode("utf-8")
                                 etag = await persist_project_file(project, rel, content_bytes, baseline_etags.get(rel), enforce_etag=bool(baseline_etags.get(rel)))
                                 baseline_etags[rel] = etag
                                 result = {"saved": rel, "size": len(content_bytes)}
@@ -4082,13 +4414,15 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                     raise HTTPException(400, "Search query must be 1–200 characters")
                                 matches = []
                                 for item in await file_index(pid):
+                                    if len(matches) >= 100:
+                                        break
                                     if item["path"].lower().endswith(TEXT_EXTENSIONS):
                                         text = (await project_file_content(project, item["path"])).decode("utf-8", "replace")
                                         for line_number, ln in enumerate(text.splitlines(), 1):
                                             if query in ln.lower():
                                                 matches.append({"path": item["path"], "line": line_number, "text": ln[:500]})
-                                            if len(matches) >= 100:
-                                                break
+                                                if len(matches) >= 100:
+                                                    break
                                 result = {"matches": matches[:100]}
                             elif name == "search_grounding":
                                 if not is_antigravity:
@@ -4098,13 +4432,23 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 else:
                                     sq = str(args.get("query", "")).strip()
                                     yield "event: status\ndata: " + json.dumps({"message": f"Grounding with Google Search: '{sq}'…"}) + "\n\n"
-                                    grounding_res = await perform_search_grounding(gemini_api_key, active_model, sq)
+                                    sg_task = asyncio.create_task(perform_search_grounding(gemini_api_key, active_model, sq))
+                                    try:
+                                        while not sg_task.done():
+                                            done_set, _ = await asyncio.wait({sg_task}, timeout=5.0)
+                                            if not done_set:
+                                                yield ": keepalive\n\n"
+                                        grounding_res = sg_task.result()
+                                    finally:
+                                        if not sg_task.done():
+                                            sg_task.cancel()
                                     result = grounding_res
                                     if sq and sq not in turn_grounding["queries"]:
                                         turn_grounding["queries"].append(sq)
                                     for s in grounding_res.get("sources", []):
                                         if s.get("url") and not any(x.get("url") == s["url"] for x in turn_grounding["sources"]):
                                             turn_grounding["sources"].append(s)
+                                    turn_tools.append({"name": "search_grounding", "path": sq})
                                     yield "event: grounding\ndata: " + json.dumps({"queries": [sq] if sq else [], "sources": grounding_res.get("sources", [])}) + "\n\n"
                                     yield "event: tool\ndata: " + json.dumps({"name": "search_grounding", "path": sq, "query": sq}) + "\n\n"
                             elif name == "request_reload":
@@ -4125,6 +4469,10 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                             break
                                         except asyncio.TimeoutError:
                                             yield ": keepalive\n\n"
+                                        except asyncio.CancelledError:
+                                            if fut.cancelled():
+                                                break
+                                            raise
                                 finally:
                                     vision_broker.release(call_id)
                                 if captured:
@@ -4156,8 +4504,10 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                         "note": "Preview panel did not return a frame in time (it may be collapsed). Inspect code files directly.",
                                     }
                             elif name == "send_game_input":
-                                actions_list = args.get("actions") or []
-                                capture_after = args.get("capture_after", True)
+                                actions_list = args.get("actions")
+                                if not isinstance(actions_list, list):
+                                    raise HTTPException(400, "send_game_input requires an 'actions' array")
+                                capture_after = bool(args.get("capture_after", True))
                                 if capture_after:
                                     call_id, fut = vision_broker.register(user["id"], pid)
                                     yield "event: send_game_input\ndata: " + json.dumps({"call_id": call_id, "actions": actions_list, "capture_after": True}) + "\n\n"
@@ -4171,6 +4521,10 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                                 break
                                             except asyncio.TimeoutError:
                                                 yield ": keepalive\n\n"
+                                            except asyncio.CancelledError:
+                                                if fut.cancelled():
+                                                    break
+                                                raise
                                     finally:
                                         vision_broker.release(call_id)
                                     if after_cap:
@@ -4208,11 +4562,22 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 result = {"status": "stopped"}
                             else:
                                 result = {"error": "Unknown tool"}
-                        except (HTTPException, KeyError) as exc:
-                            result = {"error": exc.detail if isinstance(exc, HTTPException) else "Required tool argument missing"}
+                        except (HTTPException, KeyError, ValueError, TypeError, httpx.HTTPError) as exc:
+                            if isinstance(exc, HTTPException):
+                                err_str = str(exc.detail)
+                            elif isinstance(exc, KeyError):
+                                err_str = f"Required tool argument missing: {exc}"
+                            elif isinstance(exc, httpx.TimeoutException):
+                                err_str = "Upstream request timed out during tool execution."
+                            elif isinstance(exc, httpx.HTTPError):
+                                err_str = "Upstream network error during tool execution."
+                            else:
+                                err_str = f"Invalid tool argument: {exc}"
+                            result = {"error": err_str}
                         tool_result_blocks.append({
                             "type": "tool_result",
                             "tool_call_id": tc_id,
+                            "gemini_call_id": tc_gemini_id,
                             "name": name,
                             "result": result,
                             "images": tc_images,
@@ -4220,6 +4585,11 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
 
                     canonical_history.append({"role": "user", "blocks": tool_result_blocks})
                     calls += 1
+
+            if calls >= max_calls and not "".join(response_text).strip():
+                cap_msg = "Completed maximum autonomous tool steps for this turn. Ask me to continue if you'd like further edits or playtesting."
+                response_text.append(cap_msg)
+                yield "event: token\ndata: " + json.dumps({"text": cap_msg}) + "\n\n"
 
             for s in model_stats.values():
                 if s["start_time"] is not None and s["status"] in ("running", "pending"):
@@ -4244,6 +4614,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                 tools=turn_tools or None,
             )
             await record_user_token_usage(user["id"], total_turn_tokens, turn_input_tokens, turn_output_tokens)
+            finalized = True
             yield "event: telemetry\ndata: " + json.dumps(telemetry_payload) + "\n\n"
             yield "event: done\ndata: " + json.dumps({"message": "Ready"}) + "\n\n"
         except Exception as unhandled_err:
@@ -4258,7 +4629,33 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                 )
             except Exception:
                 pass
+            finalized = True
             yield "event: error\ndata: " + json.dumps({"message": safe_msg, "error_id": error_id}) + "\n\n"
+        finally:
+            # Persist aborted/cancelled turns cleanly on client disconnect (asyncio.CancelledError / GeneratorExit)
+            if not finalized:
+                telemetry_models = [s for s in model_stats.values() if s["start_time"] is not None]
+                total_turn_tokens = sum(m.get("total_tokens", 0) for m in telemetry_models)
+                turn_input_tokens = sum(m.get("input_tokens", 0) for m in telemetry_models)
+                turn_output_tokens = sum(m.get("output_tokens", 0) for m in telemetry_models)
+                try:
+                    await asyncio.shield(
+                        record_conversation_turn_complete(
+                            user["id"],
+                            pid,
+                            turn_id,
+                            "".join(response_text) or "Generation stopped.",
+                            thought_text="".join(thought_text),
+                            status="cancelled",
+                            grounding=turn_grounding if (turn_grounding["queries"] or turn_grounding["sources"]) else None,
+                            media=turn_media or None,
+                            tools=turn_tools or None,
+                        )
+                    )
+                    if total_turn_tokens > 0:
+                        await asyncio.shield(record_user_token_usage(user["id"], total_turn_tokens, turn_input_tokens, turn_output_tokens))
+                except Exception:
+                    pass
 
     return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
 
@@ -4278,6 +4675,8 @@ async def prepare_game_html(project: dict[str, Any], raw_html: str, base_href: s
 @app.get("/api/games/{username}/{slug}")
 @app.get("/api/games/{username}/{slug}/")
 async def public_game_file(username: str, slug: str, request: Request, file_path: str = "index.html"):
+    if IS_SEPARATE_PLAY_ORIGIN and not _is_play_host_request(request):
+        raise HTTPException(403, "User game files are served exclusively from the isolated sandbox origin.")
     clean_u = username.strip().lstrip("@").lower()
     project = await store.collection("projects").find_one({"username": clean_u, "slug": slug.lower(), "visibility": "public"})
     if not project:
@@ -4299,6 +4698,8 @@ async def public_game_file(username: str, slug: str, request: Request, file_path
 @app.get("/api/worker/private/{user_id}/{project_id}/{token}")
 @app.get("/api/worker/private/{user_id}/{project_id}/{token}/")
 async def private_preview_file(user_id: str, project_id: str, token: str, request: Request, file_path: str = "index.html"):
+    if IS_SEPARATE_PLAY_ORIGIN and not _is_play_host_request(request):
+        raise HTTPException(403, "Private previews are served exclusively from the isolated sandbox origin.")
     try:
         payload, signature = token.split(".", 1)
         expected = hmac.new(PREVIEW_TOKEN_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
@@ -4431,7 +4832,7 @@ def _static_route_seo(route_key: str) -> Response | None:
     if route_key == "":
         return _render_spa_html(
             title="Yulya Studio — Next-Gen Game Maker, Browser IDE & Online Arcade",
-            description="Make real games in your browser. Yulya Studio is a browser-native game engine & Monaco IDE powered by Gemini AI. Code Canvas 2D, Three.js, Phaser, or React + TypeScript and ship live on isolated play.yulya.me.",
+            description="Make real games in your browser. Yulya Studio is a browser-native game engine & Monaco IDE powered by Google Gemini & Anthropic Claude AI. Code Canvas 2D, Three.js, Phaser, or React + TypeScript and ship live on isolated play.yulya.me.",
             canonical_url=f"{base}/",
             og_image=f"{base}/og-home.png",
             og_image_alt="Yulya Studio — Browser Game Studio & Online Arcade",
@@ -4444,7 +4845,7 @@ def _static_route_seo(route_key: str) -> Response | None:
                         "name": "Yulya Studio",
                         "url": base,
                         "image": f"{base}/og-home.png",
-                        "description": "Browser-native game engine, Monaco + esbuild-wasm IDE, multimodal Gemini AI copilot, isolated play.yulya.me hosting, and community online arcade.",
+                        "description": "Browser-native game engine, Monaco + esbuild-wasm IDE, multi-AI Gemini & Claude copilot, isolated play.yulya.me hosting, and community online arcade.",
                         "applicationCategory": "DeveloperApplication",
                         "genre": "Game Maker",
                         "operatingSystem": "All modern browsers",
@@ -4498,7 +4899,7 @@ def _static_route_seo(route_key: str) -> Response | None:
     if route_key == "docs":
         return _render_spa_html(
             title="Documentation & Creator Guides — Yulya Studio",
-            description="Complete guides for Yulya Studio: 5-minute quickstart, Monaco + esbuild-wasm IDE, Gemini BYOK multimodal AI, headless playtesting, YulyaSDK leaderboards, and sandbox security.",
+            description="Complete guides for Yulya Studio: 5-minute quickstart, Monaco + esbuild-wasm IDE, Google Gemini & Anthropic Claude BYOK multi-AI teamwork, headless playtesting, YulyaSDK leaderboards, and sandbox security.",
             canonical_url=f"{base}/docs",
             og_image=f"{base}/og-docs.png",
             og_image_alt="Yulya Studio Documentation & Guides",
@@ -4520,16 +4921,17 @@ def _static_route_seo(route_key: str) -> Response | None:
     if route_key == "privacy":
         return _render_spa_html(
             title="Privacy Policy & Data Transparency — Yulya Studio",
-            description="How Yulya Studio protects your privacy, encrypts BYOK Gemini API keys with AES-256-GCM, and supports full GDPR self-service deletion.",
+            description="How Yulya Studio protects your privacy, encrypts BYOK Gemini & Anthropic Claude API keys with AES-256-GCM, and supports full GDPR self-service deletion.",
             canonical_url=f"{base}/privacy",
             og_image=f"{base}/og-home.png",
             og_image_alt="Yulya Studio Privacy Policy",
         )
-    if route_key in {"login", "register", "verify-email", "setup-profile", "settings", "studio", "profile", "not-found"}:
+    if route_key in {"login", "register", "verify-email", "reset-password", "setup-profile", "settings", "studio", "profile", "not-found"}:
         titles = {
             "login": "Sign In — Yulya Studio",
             "register": "Create Account — Yulya Studio",
             "verify-email": "Verify Email — Yulya Studio",
+            "reset-password": "Reset Password — Yulya Studio",
             "setup-profile": "Claim Creator Handle — Yulya Studio",
             "settings": "Account & Security — Yulya Studio",
             "studio": "Studio IDE — Yulya Studio",
@@ -4626,7 +5028,9 @@ async def frontend_root():
 
 
 @app.get("/{username}/{slug}/edit", include_in_schema=False)
-async def editor_route(username: str, slug: str):
+async def editor_route(username: str, slug: str, request: Request):
+    if _is_play_host_request(request):
+        raise HTTPException(404, "Not found on sandbox origin")
     if username.lower() == "api":
         raise HTTPException(404, "API route not found")
     base = _public_base_url()
@@ -4881,6 +5285,8 @@ async def named_public_game_file(username: str, slug: str, file_path: str, reque
         raise HTTPException(404, "API route not found")
     if username.lower() in RESERVED_NAMES:
         return frontend_file(f"{username}/{slug}/{file_path}")
+    if not file_path.strip("/") and not _is_play_host_request(request) and IS_SEPARATE_PLAY_ORIGIN:
+        return await named_public_game(username, slug, request)
     if _is_play_host_request(request) or not IS_SEPARATE_PLAY_ORIGIN:
         return await public_game_file(username, slug, request, file_path)
     # Never execute user JS/SVG/HTML files on studio.yulya.me when play.yulya.me is separate (SEC-01)
