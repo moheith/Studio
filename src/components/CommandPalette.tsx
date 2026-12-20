@@ -24,12 +24,19 @@ export default function CommandPalette({ open, onClose, files, onOpenFile, actio
   const inputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
-    if (open) {
-      setQuery('')
-      setSelected(0)
-      window.setTimeout(() => inputRef.current?.focus(), 20)
+    if (!open) return
+    setQuery('')
+    setSelected(0)
+    const tid = window.setTimeout(() => inputRef.current?.focus(), 20)
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
     }
-  }, [open])
+    document.addEventListener('keydown', onEsc)
+    return () => {
+      window.clearTimeout(tid)
+      document.removeEventListener('keydown', onEsc)
+    }
+  }, [open, onClose])
 
   const items = useMemo<PaletteAction[]>(() => {
     const fileItems: PaletteAction[] = files
@@ -73,9 +80,8 @@ export default function CommandPalette({ open, onClose, files, onOpenFile, actio
 
   return (
     <div
-      className="modal-backdrop"
-      style={{ alignItems: 'flex-start', paddingTop: '11vh', zIndex: 9999 }}
-      onClick={onClose}
+      className="modal-backdrop command-palette-backdrop"
+      onMouseDown={(e) => { if (e.target === e.currentTarget) onClose() }}
       role="dialog"
       aria-modal="true"
       aria-label="Command Palette"
@@ -101,8 +107,8 @@ export default function CommandPalette({ open, onClose, files, onOpenFile, actio
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Escape') onClose()
-              else if (e.key === 'ArrowDown') { e.preventDefault(); setSelected((s) => Math.min(items.length - 1, s + 1)) }
-              else if (e.key === 'ArrowUp') { e.preventDefault(); setSelected((s) => Math.max(0, s - 1)) }
+              else if (e.key === 'ArrowDown') { e.preventDefault(); if (items.length > 0) setSelected((s) => Math.min(items.length - 1, s + 1)) }
+              else if (e.key === 'ArrowUp') { e.preventDefault(); if (items.length > 0) setSelected((s) => Math.max(0, s - 1)) }
               else if (e.key === 'Enter' && items[selected]) { e.preventDefault(); items[selected].run(); onClose() }
             }}
             placeholder="Search files or type '>' for studio commands..."

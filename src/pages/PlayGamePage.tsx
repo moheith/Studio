@@ -114,7 +114,7 @@ export default function PlayGamePage({
       const data = event.data
       if (!data || typeof data !== 'object') return
       if (data.type === 'yulya:submit-score' && typeof data.score === 'number' && Number.isFinite(data.score)) {
-        submitGameScore(username, slug, data.score, user?.username)
+        submitGameScore(username, slug, data.score, user?.username || undefined)
           .then((res) => {
             if (res.entry) {
               setScores((prev) => [...prev, res.entry].sort((a, b) => b.score - a.score).slice(0, 20))

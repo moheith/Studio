@@ -36,13 +36,21 @@ export default function GoogleSignInButton({
   width
 }: GoogleSignInButtonProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
+  const onLoginRef = useRef(onLogin)
+  const notifyRef = useRef(notify)
+  const onErrorRef = useRef(onError)
+  onLoginRef.current = onLogin
+  notifyRef.current = notify
+  onErrorRef.current = onError
   const [busy, setBusy] = useState(false)
   const [ready, setReady] = useState(false)
 
   useEffect(() => {
-    let interval: number
+    let interval: number | undefined
+    let attempts = 0
+    const MAX_ATTEMPTS = 50
 
-    const initGoogle = () => {
+    const initGoogle = (): boolean => {
       if (window.google?.accounts?.id && containerRef.current) {
         try {
           window.google.accounts.id.initialize({
@@ -50,8 +58,8 @@ export default function GoogleSignInButton({
             callback: async (response: { credential?: string }) => {
               if (!response.credential) {
                 const msg = 'Google sign-in did not provide credentials'
-                if (onError) onError(msg)
-                notify(msg)
+                onErrorRef.current?.(msg)
+                notifyRef.current(msg)
                 return
               }
               setBusy(true)
@@ -63,11 +71,11 @@ export default function GoogleSignInButton({
                     body: JSON.stringify({ credential: response.credential })
                   }
                 )
-                onLogin(result.user, result.csrf_token, result.needs_username)
+                onLoginRef.current(result.user, result.csrf_token, result.needs_username)
               } catch (err) {
                 const msg = err instanceof Error ? err.message : 'Google authentication failed'
-                if (onError) onError(msg)
-                notify(msg)
+                onErrorRef.current?.(msg)
+                notifyRef.current(msg)
               } finally {
                 setBusy(false)
               }
@@ -88,20 +96,34 @@ export default function GoogleSignInButton({
           })
 
           setReady(true)
-          if (interval) clearInterval(interval)
+          if (interval !== undefined) {
+            clearInterval(interval)
+            interval = undefined
+          }
+          return true
         } catch {
-          // Retry if not yet ready
+          return false
         }
       }
+      return false
     }
 
-    initGoogle()
-    interval = window.setInterval(initGoogle, 300)
+    if (!initGoogle()) {
+      interval = window.setInterval(() => {
+        attempts += 1
+        if (initGoogle() || attempts >= MAX_ATTEMPTS) {
+          if (interval !== undefined) {
+            clearInterval(interval)
+            interval = undefined
+          }
+        }
+      }, 300)
+    }
 
     return () => {
-      if (interval) clearInterval(interval)
+      if (interval !== undefined) clearInterval(interval)
     }
-  }, [text, width, onLogin, notify, onError])
+  }, [text, width])
 
   const label =
     text === 'signup'

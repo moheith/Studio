@@ -11,7 +11,7 @@ interface ProfileMenuProps {
   setPage: (page: Page) => void
   onLogout: () => void
   onOpenStudio?: () => void
-  onLogin?: (user: User, csrf: string) => void
+  onLogin?: (user: User, csrf: string, needsUsername?: boolean) => void
   notify?: (msg: string) => void
 }
 
@@ -24,7 +24,16 @@ export default function ProfileMenu({
   notify
 }: ProfileMenuProps) {
   const [isOpen, setIsOpen] = useState(false)
+  const [avatarFailed, setAvatarFailed] = useState(false)
   const menuRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    setAvatarFailed(false)
+  }, [user?.avatar])
+
+  const safeHandle = (user?.username || '').trim()
+  const displayLabel = safeHandle ? `@${safeHandle}` : (user?.display_name || user?.email || 'Account')
+  const avatarInitial = (safeHandle || user?.display_name || user?.email || 'Y')[0]?.toUpperCase() || 'Y'
 
   // Close when clicking outside
   useEffect(() => {
@@ -59,24 +68,36 @@ export default function ProfileMenu({
       {/* 1. The Circular Profile Trigger Button */}
       {user ? (
         <button
+          type="button"
           className={`profile-round-avatar ${isOpen ? 'active-ring' : ''}`}
           onClick={() => setIsOpen(!isOpen)}
-          aria-label={`Open profile menu for @${user.username}`}
-          title={`@${user.username} (Click to open profile)`}
+          aria-expanded={isOpen}
+          aria-haspopup="dialog"
+          aria-label={`Open profile menu for ${displayLabel}`}
+          title={`${displayLabel} (Click to open profile)`}
         >
-          {user.avatar ? (
-            <img src={user.avatar} alt={user.username} className="avatar-img-circle" />
+          {user.avatar && !avatarFailed ? (
+            <img
+              src={user.avatar}
+              alt={displayLabel}
+              className="avatar-img-circle"
+              referrerPolicy="no-referrer"
+              onError={() => setAvatarFailed(true)}
+            />
           ) : (
             <span className="avatar-text-circle">
-              {user.username[0]?.toUpperCase()}
+              {avatarInitial}
             </span>
           )}
           <span className="avatar-online-dot" />
         </button>
       ) : (
         <button
+          type="button"
           className={`profile-round-guest ${isOpen ? 'active-ring' : ''}`}
           onClick={() => setIsOpen(!isOpen)}
+          aria-expanded={isOpen}
+          aria-haspopup="dialog"
           aria-label="Account menu"
           title="Sign in or create account"
         >
@@ -86,24 +107,34 @@ export default function ProfileMenu({
 
       {/* 2. Zoom-in Profile Popover Menu */}
       {isOpen && (
-        <div className="profile-popover-menu animate-zoom-in" role="dialog" aria-modal="true">
+        <div className="profile-popover-menu animate-zoom-in" role="dialog" aria-modal="true" aria-label="Account menu">
           {user ? (
             /* --- LOGGED IN VIEW --- */
             <div className="popover-logged-in">
-              <div className="popover-user-card" onClick={() => navigateTo('profile')}>
+              <button
+                type="button"
+                className="popover-user-card"
+                onClick={() => navigateTo(safeHandle ? 'profile' : 'setup-profile')}
+                style={{ width: '100%', textAlign: 'left', border: 'none' }}
+              >
                 <div className="popover-avatar-large">
-                  {user.avatar ? (
-                    <img src={user.avatar} alt={user.username} />
+                  {user.avatar && !avatarFailed ? (
+                    <img
+                      src={user.avatar}
+                      alt={displayLabel}
+                      referrerPolicy="no-referrer"
+                      onError={() => setAvatarFailed(true)}
+                    />
                   ) : (
-                    <span>{user.username[0]?.toUpperCase()}</span>
+                    <span>{avatarInitial}</span>
                   )}
                 </div>
                 <div className="popover-user-meta">
-                  <span className="popover-username">@{user.username}</span>
+                  <span className="popover-username">{safeHandle ? `@${safeHandle}` : 'Finish Setup'}</span>
                   <span className="popover-email">{user.email}</span>
-                  <span className="popover-badge">CREATOR</span>
+                  <span className="popover-badge">{safeHandle ? 'CREATOR' : 'SETUP REQUIRED'}</span>
                 </div>
-              </div>
+              </button>
 
               <div className="popover-divider" />
 
@@ -217,9 +248,9 @@ export default function ProfileMenu({
                   <GoogleSignInButton
                     text="continue"
                     width={258}
-                    onLogin={(u, csrf) => {
+                    onLogin={(u, csrf, needsUsername) => {
                       setIsOpen(false)
-                      onLogin(u, csrf)
+                      onLogin(u, csrf, needsUsername)
                     }}
                     notify={notify || (() => {})}
                   />

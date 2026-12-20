@@ -3,6 +3,7 @@
 interface ImportMetaEnv {
   readonly VITE_API_ORIGIN?: string
   readonly VITE_PLAY_ORIGIN?: string
+  readonly VITE_GOOGLE_CLIENT_ID?: string
 }
 
 interface ImportMeta {

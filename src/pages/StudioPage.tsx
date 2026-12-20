@@ -948,7 +948,8 @@ export default function StudioPage(p: StudioProps) {
   }
 
   const title = p.currentGame?.title ?? 'Opening project'
-  const publicUrl = p.currentGame && p.user ? `${window.location.origin}/${encodeURIComponent(p.user.username)}/${encodeURIComponent(p.currentGame.id)}` : ''
+  const ownerUsername = p.user?.username || p.currentGame?.creator || ''
+  const publicUrl = p.currentGame && ownerUsername ? `${window.location.origin}/${encodeURIComponent(ownerUsername)}/${encodeURIComponent(p.currentGame.id)}` : ''
 
   // Auto-scroll chat to bottom
   useEffect(() => {

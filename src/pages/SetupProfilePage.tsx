@@ -1,16 +1,17 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
-import { ArrowRight, Check, Sparkles, AlertCircle } from 'lucide-react'
+import { ArrowRight, Check, LogOut, Sparkles, AlertCircle } from 'lucide-react'
 import { api } from '../api'
 import type { User } from '../types'
 
 type SetupProfilePageProps = {
   user: User
   onComplete: (updatedUser: User) => void
+  onLogout?: () => void
   notify: (msg: string) => void
 }
 
-export default function SetupProfilePage({ user, onComplete, notify }: SetupProfilePageProps) {
+export default function SetupProfilePage({ user, onComplete, onLogout, notify }: SetupProfilePageProps) {
   const initialDisplayName =
     user.display_name ||
     (user.email ? user.email.split('@')[0] : '') ||
@@ -165,12 +166,25 @@ export default function SetupProfilePage({ user, onComplete, notify }: SetupProf
           </label>
 
           <button
+            type="submit"
             className="lp-btn lp-btn-amber lp-btn-full auth-submit setup-submit"
             disabled={busy || !isValidUsername || !displayName.trim()}
           >
             {busy ? 'Setting up profile…' : 'Enter My Studio'} <ArrowRight size={15} />
           </button>
         </form>
+        {onLogout && (
+          <div style={{ marginTop: 14, textAlign: 'center' }}>
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={onLogout}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13 }}
+            >
+              <LogOut size={13} /> Sign out &amp; switch account
+            </button>
+          </div>
+        )}
       </section>
     </main>
   )

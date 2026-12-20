@@ -96,6 +96,33 @@ function editorPath(username: string, slug: string) {
   return `/${encodeURIComponent(username)}/${encodeURIComponent(slug)}/edit`
 }
 
+const SAFE_RETURN_TO_RE = /^\/[a-z0-9_]{3,24}\/[a-z0-9-]{1,48}\/edit$/i
+
+function safeLocalGet(key: string): string | null {
+  try { return window.localStorage.getItem(key) } catch { return null }
+}
+function safeLocalSet(key: string, val: string) {
+  try { window.localStorage.setItem(key, val) } catch {}
+}
+function safeLocalRemove(key: string) {
+  try { window.localStorage.removeItem(key) } catch {}
+}
+function safeSessionGet(key: string): string | null {
+  try { return window.sessionStorage.getItem(key) } catch { return null }
+}
+function safeSessionSet(key: string, val: string) {
+  try { window.sessionStorage.setItem(key, val) } catch {}
+}
+function safeSessionRemove(key: string) {
+  try { window.sessionStorage.removeItem(key) } catch {}
+}
+function readValidReturnTo(): string | null {
+  const val = safeSessionGet('yulya:return-to')
+  safeSessionRemove('yulya:return-to')
+  if (!val || val.startsWith('//') || !SAFE_RETURN_TO_RE.test(val)) return null
+  return val
+}
+
 function editorRoute() {
   const parts = window.location.pathname.split('/').filter(Boolean).map(safeDecodeURIComponent)
   return parts.length === 3 && parts[2] === 'edit' ? { username: parts[0].toLowerCase(), slug: parts[1].toLowerCase() } : null
@@ -115,7 +142,8 @@ const initialTree: FileEntry[] = []
 
 export default function App() {
   const pageFromPath = (): Page => {
-    const route = window.location.pathname
+    const raw = window.location.pathname
+    const route = raw === '/' ? '/' : raw.replace(/\/+$/, '')
     const fixed = ({
       '/': 'home',
       '/arcade': 'arcade',
@@ -136,11 +164,21 @@ export default function App() {
     const parts = route.split('/').filter(Boolean)
     if (parts.length === 3 && parts[2] === 'edit') return 'studio'
     if (parts.length === 2 && !RESERVED_TOP_ROUTES.has(parts[0].toLowerCase())) return 'play'
-    if (parts.length === 1) return 'profile'
-    return 'home'
+    if (parts.length === 1) {
+      const seg = safeDecodeURIComponent(parts[0]).replace(/^@/, '').toLowerCase()
+      if (seg && !RESERVED_TOP_ROUTES.has(seg)) return 'profile'
+      return 'not-found'
+    }
+    return 'not-found'
   }
   const [page, setPageState] = useState<Page>(pageFromPath)
   const setPage = (next: Page, pathOverride?: string) => {
+    if (next !== 'studio' && aiAbortController.current) {
+      aiAbortController.current.abort()
+      aiAbortController.current = null
+      setIsAiGenerating(false)
+      setAiStatusText('')
+    }
     const route: Record<Page, string> = {
       home: '/',
       arcade: '/arcade',
@@ -164,12 +202,14 @@ export default function App() {
     setPageState(next)
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
-  const [verificationEmail, setVerificationEmail] = useState(() => sessionStorage.getItem('yulya-verification-email') ?? '')
+  const [verificationEmail, setVerificationEmail] = useState(() => safeSessionGet('yulya-verification-email') ?? '')
   const [user, setUser] = useState<User | null>(null)
   const [sessionReady, setSessionReady] = useState(false)
   const [games, setGames] = useState<Game[]>([])
   const [projects, setProjects] = useState<Game[]>([])
   const [currentGame, setCurrentGame] = useState<Game | null>(null)
+  const [previewModalGame, setPreviewModalGame] = useState<Game | null>(null)
+  const [bootError, setBootError] = useState<string | null>(null)
   const [currentProjectId, setCurrentProjectId] = useState('')
   const [code, setCode] = useState<Record<string, string>>(starterFiles)
   const [activeFile, setActiveFile] = useState('app.js')
@@ -189,7 +229,7 @@ export default function App() {
   const [aiMode, setAiMode] = useState<'build' | 'plan'>('build')
   const [playOrigin, setPlayOrigin] = useState<string>('')
   const [useWaterfall, setUseWaterfall] = useState<boolean>(() => {
-    const saved = localStorage.getItem('yulya:use-waterfall')
+    const saved = safeLocalGet('yulya:use-waterfall')
     return saved !== null ? saved === 'true' : true
   })
   const [projectName, setProjectName] = useState('little-star')
@@ -207,6 +247,7 @@ export default function App() {
   const aiAbortController = useRef<AbortController | null>(null)
   const saveTimersRef = useRef<Map<string, number>>(new Map())
   const fileEditRevRef = useRef<Map<string, number>>(new Map())
+  const failedLazyPathsRef = useRef<Set<string>>(new Set())
   const loadProjectSeqRef = useRef(0)
   const refreshModelsSeqRef = useRef(0)
   const modelsLoadedOnceRef = useRef(false)
@@ -264,7 +305,16 @@ export default function App() {
   }
 
   useEffect(() => {
-    const onRouteChange = () => setPageState(pageFromPath())
+    const onRouteChange = () => {
+      const next = pageFromPath()
+      if (next !== 'studio' && aiAbortController.current) {
+        aiAbortController.current.abort()
+        aiAbortController.current = null
+        setIsAiGenerating(false)
+        setAiStatusText('')
+      }
+      setPageState(next)
+    }
     window.addEventListener('popstate', onRouteChange)
     window.addEventListener('hashchange', onRouteChange)
     return () => { window.removeEventListener('popstate', onRouteChange); window.removeEventListener('hashchange', onRouteChange) }
@@ -312,9 +362,9 @@ export default function App() {
   const selectModelPersisted = (nextId: string) => {
     setSelectedModel(nextId)
     if (nextId && nextId !== 'connect-key') {
-      localStorage.setItem('yulya:selected-model', nextId)
+      safeLocalSet('yulya:selected-model', nextId)
     } else {
-      localStorage.removeItem('yulya:selected-model')
+      safeLocalRemove('yulya:selected-model')
     }
   }
 
@@ -341,10 +391,10 @@ export default function App() {
       }
       setModels(result.models)
       setSelectedModel((curr) => {
-        const saved = preferredModel || curr || localStorage.getItem('yulya:selected-model') || ''
+        const saved = preferredModel || curr || safeLocalGet('yulya:selected-model') || ''
         const resolved = (saved && result.models.some((m) => m.id === saved)) ? saved : (result.models[0]?.id ?? '')
-        if (resolved) localStorage.setItem('yulya:selected-model', resolved)
-        else localStorage.removeItem('yulya:selected-model')
+        if (resolved) safeLocalSet('yulya:selected-model', resolved)
+        else safeLocalRemove('yulya:selected-model')
         return resolved
       })
       if (!silent) {
@@ -405,11 +455,11 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+      if (page === 'studio' && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
         event.preventDefault()
         if (!currentProjectId || !activeFile) { setToast('Open a project file before saving'); return }
         // Never overwrite binary assets (PNG/WAV/GLB/fonts) with an empty string!
-        if (!TEXT_FILE_EXT_RE.test(activeFile) || code[activeFile] === undefined) {
+        if (!TEXT_FILE_EXT_RE.test(activeFile) || codeRef.current[activeFile] === undefined) {
           if (dirtyFilesRef.current.size > 0) {
             void flushDirtyFiles(currentProjectId).then(() => { setPreviewKey(value => value + 1); setToast('Project saved') })
           } else {
@@ -427,7 +477,7 @@ export default function App() {
         const revKey = `${savingPid}:${savingFile}`
         const revAtStart = fileEditRevRef.current.get(revKey) ?? 0
         setSaveState('Saving…')
-        saveFile(savingPid, savingFile, code[savingFile]).then(() => {
+        saveFile(savingPid, savingFile, codeRef.current[savingFile]).then(() => {
           if (currentProjectIdRef.current !== savingPid) return
           if ((fileEditRevRef.current.get(revKey) ?? 0) === revAtStart) {
             setDirtyFiles((prev) => {
@@ -445,30 +495,41 @@ export default function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [currentProjectId, activeFile, code])
+  }, [page, currentProjectId, activeFile])
 
   useEffect(() => {
     if (!currentProjectId || !activeFile) return
-    if (code[activeFile] === undefined && TEXT_FILE_EXT_RE.test(activeFile)) {
-      getFile(currentProjectId, activeFile).then(res => {
-        setCode(prev => ({ ...prev, [activeFile]: res.content }))
-      }).catch(() => {})
-    }
-  }, [currentProjectId, activeFile, code])
+    const key = `${currentProjectId}:${activeFile}`
+    if (codeRef.current[activeFile] !== undefined || !TEXT_FILE_EXT_RE.test(activeFile) || failedLazyPathsRef.current.has(key)) return
+    let cancelled = false
+    const pid = currentProjectId
+    const path = activeFile
+    getFile(pid, path)
+      .then((res) => {
+        if (cancelled || currentProjectIdRef.current !== pid) return
+        setCode((prev) => ({ ...prev, [path]: res.content }))
+      })
+      .catch(() => {
+        failedLazyPathsRef.current.add(key)
+      })
+    return () => { cancelled = true }
+  }, [currentProjectId, activeFile])
 
   const language = useMemo(() => inferMonacoLanguage(activeFile), [activeFile])
   const openStudio = async (game?: Game) => {
     if (!user) { setPage('login'); setModal(null); return }
+    if (!user.username) { setPage('setup-profile'); setModal(null); return }
+    setBootError(null)
     if (game) { setCurrentGame(game); setCurrentProjectId('') }
-    const project = game ?? currentGame
-    if (project && user.username) {
+    const ownedCurrent = currentGame && currentGame.creator?.toLowerCase() === user.username.toLowerCase() ? currentGame : null
+    const project = game ?? ownedCurrent
+    if (project) {
       setPage('studio', editorPath(user.username, project.id))
       setModal(null)
       if (game?.projectId) await loadProject(game.projectId, game)
       return
     }
     setModal(null)
-    if (!user.username) { setPage('setup-profile'); return }
     setPage('profile', `/${encodeURIComponent(user.username)}`)
     setModal('new-project')
   }
@@ -517,14 +578,23 @@ export default function App() {
   }
   const createProjectWithTemplate = async (title: string, vis: 'private' | 'public', tplId = 'blank') => {
     if (!user) { setPage('login'); setModal(null); return }
+    if (!user.username) { setPage('setup-profile'); setModal(null); return }
+    stopAiGeneration()
+    if (dirtyFilesRef.current.size > 0 && currentProjectIdRef.current) {
+      await flushDirtyFiles(currentProjectIdRef.current)
+    }
+    setBootError(null)
     const result = await api<{ project: Record<string, unknown> }>('/api/projects', {
       method: 'POST',
       body: JSON.stringify({ title, visibility: vis, template_id: tplId }),
     })
     const project = projectToGame(result.project)
     setProjects((items) => [project, ...items])
+    if (project.visibility === 'public') {
+      setGames((items) => [project, ...items.filter((g) => g.projectId !== project.projectId)])
+    }
     setCurrentGame(project)
-    setCurrentProjectId(project.projectId ?? '')
+    setCurrentProjectId('')
     setCode(starterFiles)
     setTree(initialTree)
     setPage('studio', editorPath(user.username, project.id))
@@ -796,6 +866,10 @@ export default function App() {
           return false
         }
       }
+      if (currentProjectIdRef.current === activePid && !answer.trim()) {
+        const fallbackReply = toolsUsed.length > 0 ? 'Completed requested actions.' : 'No response returned.'
+        setChatMessages(prev => prev.map(m => (m.id === aiMsgId && m.text === 'Thinking…') ? { ...m, text: fallbackReply, tools: [...toolsUsed] } : m))
+      }
       if (anyFileMutated && currentProjectIdRef.current === activePid) {
         const current = await api<{ files: Array<{ path: string }> }>(`/api/projects/${activePid}/files`)
         if (currentProjectIdRef.current !== activePid) return true
@@ -835,9 +909,11 @@ export default function App() {
       return true
     } finally {
       if (activityTimer) window.clearTimeout(activityTimer)
-      setIsAiGenerating(false)
-      setAiStatusText('')
-      if (aiAbortController.current === controller) aiAbortController.current = null
+      if (aiAbortController.current === controller) {
+        aiAbortController.current = null
+        setIsAiGenerating(false)
+        setAiStatusText('')
+      }
     }
   }
   const shareLink = async () => {
@@ -893,7 +969,12 @@ export default function App() {
     try {
       const visRes = await api<{ visibility: string; url?: string | null; play_url?: string | null }>(`/api/projects/${currentProjectId}/visibility`, { method: 'PATCH', body: JSON.stringify({ visibility: next }) })
       const updated = { ...currentGame, visibility: next as 'public' | 'private', play_url: visRes.play_url || undefined }
-      setCurrentGame(updated); setProjects(items => items.map(item => item.projectId === currentProjectId ? updated : item))
+      setCurrentGame(updated)
+      setProjects(items => items.map(item => item.projectId === currentProjectId ? updated : item))
+      setGames(items => {
+        const filtered = items.filter(item => item.projectId !== currentProjectId)
+        return next === 'public' ? [updated, ...filtered] : filtered
+      })
       if (next === 'public') setPreviewUrl(visRes.play_url || `${resolveSafePlayOrigin()}/${encodeURIComponent(user?.username ?? currentGame.creator)}/${encodeURIComponent(updated.id)}/`)
       else { const token = await api<{url:string; play_origin?: string}>(`/api/projects/${currentProjectId}/preview-token`, { method: 'POST', body: '{}' }); if (token.play_origin) setPlayOrigin(token.play_origin); setPreviewUrl(token.url) }
       setPreviewKey(v => v + 1); notify(next === 'public' ? 'Project is now public in the Arcade' : 'Project is now private')
@@ -905,9 +986,16 @@ export default function App() {
     if (!id) return
     const next = project.visibility === 'public' ? 'private' : 'public'
     try {
-      await api(`/api/projects/${id}/visibility`, { method: 'PATCH', body: JSON.stringify({ visibility: next }) })
-      const updated = { ...project, visibility: next as 'public' | 'private' }
+      const visRes = await api<{ visibility: string; play_url?: string | null }>(`/api/projects/${id}/visibility`, { method: 'PATCH', body: JSON.stringify({ visibility: next }) })
+      const updated = { ...project, visibility: next as 'public' | 'private', play_url: visRes.play_url || undefined }
       setProjects(items => items.map(item => (item.projectId === id || item.id === id) ? updated : item))
+      setGames(items => {
+        const filtered = items.filter(item => item.projectId !== id && item.id !== id)
+        return next === 'public' ? [updated, ...filtered] : filtered
+      })
+      if (currentGame && (currentGame.projectId === id || currentGame.id === id)) {
+        setCurrentGame(updated)
+      }
       notify(next === 'public' ? `"${project.title}" is now public in the arcade` : `"${project.title}" is now private`)
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Could not change visibility')
@@ -970,9 +1058,21 @@ export default function App() {
     try {
       await api(`/api/projects/${encodeURIComponent(projectId)}`, { method: 'DELETE' })
       setProjects((current) => current.filter((p) => p.projectId !== projectId && p.id !== projectId))
+      setGames((current) => current.filter((g) => g.projectId !== projectId && g.id !== projectId))
       if (currentProjectId === projectId) {
+        stopAiGeneration()
+        clearAllSaveTimers()
+        clearProjectEtags(projectId)
         setCurrentProjectId('')
         setCurrentGame(null)
+        setCode(starterFiles)
+        setTree(initialTree)
+        setOpenFiles(['index.html', 'style.css', 'app.js'])
+        setActiveFile('app.js')
+        setChatMessages([])
+        setPreviewUrl('')
+        setDirtyFiles(new Set())
+        setSaveState('Saved')
       }
       notify('Project and all associated code & AI chat history were permanently deleted')
     } catch (err) {
@@ -1012,7 +1112,7 @@ export default function App() {
     setModels([])
     setSelectedModel('')
     setModal(null)
-    localStorage.removeItem('yulya:selected-model')
+    safeLocalRemove('yulya:selected-model')
   }
 
   const saveProviderKey = async (provider: 'gemini' | 'anthropic', rawKey: string) => {
@@ -1062,7 +1162,7 @@ export default function App() {
         modelsLoadedOnceRef.current = false
         setModels([])
         setSelectedModel('')
-        localStorage.removeItem('yulya:selected-model')
+        safeLocalRemove('yulya:selected-model')
       }
       notify(provider === 'anthropic' ? 'Anthropic Claude key removed' : 'Gemini key removed')
     } catch (error) {
@@ -1088,8 +1188,8 @@ export default function App() {
     api<{ projects: Array<Record<string, unknown>> }>('/api/projects').then(result => setProjects(result.projects.map(projectToGame))).catch(() => {})
     if (anyKey) void refreshModels(true)
     if (needsUsername || !nextUser.username) { setPage('setup-profile'); return }
-    const returnTo = sessionStorage.getItem('yulya:return-to')
-    if (returnTo) { sessionStorage.removeItem('yulya:return-to'); setPage('studio', returnTo) }
+    const returnTo = readValidReturnTo()
+    if (returnTo) { setPage('studio', returnTo) }
     else setPage('profile', nextUser.username ? `/${encodeURIComponent(nextUser.username)}` : '/profile')
   }
   const addFile = (explicitName?: string) => {
@@ -1108,13 +1208,24 @@ export default function App() {
       setModal(null)
       return
     }
+    const prevActive = activeFile
     setTree((items) => [...items, { name, kind: 'file', language: inferMonacoLanguage(name) }])
     setCode((files) => ({ ...files, [name]: '' }))
     setActiveFile(name)
     setOpenFiles((tabs) => tabs.includes(name) ? tabs : [...tabs, name])
     setNewFileName('')
     setModal(null)
-    if (currentProjectId) saveFile(currentProjectId, name, '').catch((error) => notify(error.message))
+    const pid = currentProjectId
+    if (pid) {
+      saveFile(pid, name, '').catch((error) => {
+        notify(error instanceof Error ? error.message : `Could not create ${name}`)
+        if (currentProjectIdRef.current !== pid) return
+        setTree((items) => items.filter((f) => f.name !== name))
+        setCode((files) => { const c = { ...files }; delete c[name]; return c })
+        setOpenFiles((tabs) => { const n = tabs.filter((t) => t !== name); return n.length ? n : ['index.html'] })
+        setActiveFile((curr) => (curr === name ? (prevActive || 'index.html') : curr))
+      })
+    }
   }
   const renameProjectFile = async (oldPath: string, newPath: string, isFolder = false) => {
     if (!currentProjectId || oldPath === newPath) return
@@ -1244,6 +1355,8 @@ export default function App() {
 
   const loadProject = async (id: string, meta: Game) => {
     const loadSeq = ++loadProjectSeqRef.current
+    setBootError(null)
+    failedLazyPathsRef.current.clear()
     try {
       // Abort any in-flight AI stream when switching projects so events from Project A never corrupt Project B
       if (currentProjectIdRef.current && currentProjectIdRef.current !== id) {
@@ -1371,7 +1484,11 @@ export default function App() {
           setChatMessages(msgs)
         }
       }).catch(() => {})
-    } catch (error) { notify(error instanceof Error ? error.message : 'Could not open project') }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Could not open project'
+      setBootError(msg)
+      notify(msg)
+    }
   }
 
   const clearChatHistory = async () => {
@@ -1406,11 +1523,14 @@ export default function App() {
   useEffect(() => {
     if (page !== 'studio' || !sessionReady) return
     if (!user) {
-      if (editorRoute()) sessionStorage.setItem('yulya:return-to', window.location.pathname)
+      if (editorRoute() && SAFE_RETURN_TO_RE.test(window.location.pathname)) {
+        safeSessionSet('yulya:return-to', window.location.pathname)
+      }
       setPage('login')
       return
     }
-    if (currentProjectId || currentGame) return
+    if (!user.username) { setPage('setup-profile'); return }
+    if (currentProjectId) return
     const route = editorRoute()
     if (!route) { setPage('profile'); return }
     if (user.username.toLowerCase() !== route.username) { setPageState('not-found'); return }
@@ -1422,19 +1542,44 @@ export default function App() {
         setProjects(result.projects.map(projectToGame))
         return loadProject(game.projectId ?? '', game)
       })
-      .catch(() => setPageState('not-found'))
-  }, [page, sessionReady, user, currentProjectId, currentGame])
+      .catch((err) => {
+        setBootError(err instanceof Error ? err.message : 'Could not load project workspace')
+      })
+  }, [page, sessionReady, user, currentProjectId])
+
+  useEffect(() => {
+    if (!sessionReady || user) return
+    if (page === 'settings') {
+      setPage('login')
+      return
+    }
+    if (page === 'profile' && window.location.pathname.replace(/\/+$/, '') === '/profile') {
+      setPage('login')
+    }
+  }, [sessionReady, page, user])
 
   if (page === 'studio' && (!user || !currentProjectId)) {
     return (
       <StudioBootLoader
         game={currentGame}
-        onCancel={() => setPage(user ? 'profile' : 'home')}
+        error={bootError}
+        onRetry={currentGame?.projectId ? () => void loadProject(currentGame.projectId!, currentGame) : () => { setBootError(null); setPageState('studio') }}
+        onCancel={() => { setBootError(null); setPage(user ? 'profile' : 'home') }}
       />
     )
   }
   if (page === 'setup-profile' && user) return <>
-    <SetupProfilePage user={user} onComplete={(updatedUser) => { setUser(updatedUser); setPage('profile', `/${encodeURIComponent(updatedUser.username)}`) }} notify={notify} />
+    <SetupProfilePage
+      user={user}
+      onComplete={(updatedUser) => {
+        setUser(updatedUser)
+        const returnTo = readValidReturnTo()
+        if (returnTo) setPage('studio', returnTo)
+        else setPage('profile', updatedUser.username ? `/${encodeURIComponent(updatedUser.username)}` : '/profile')
+      }}
+      onLogout={logout}
+      notify={notify}
+    />
     {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}
   </>
   if (page === 'login') return <>
@@ -1442,11 +1587,11 @@ export default function App() {
     {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}
   </>
   if (page === 'register') return <>
-    <RegisterPage onBack={() => setPage('home')} onLogin={() => setPage('login')} onGoogleSuccess={completeLogin} onRegistered={(email) => { setVerificationEmail(email); sessionStorage.setItem('yulya-verification-email', email); setPage('verify-email') }} notify={notify} />
+    <RegisterPage onBack={() => setPage('home')} onLogin={() => setPage('login')} onGoogleSuccess={completeLogin} onRegistered={(email) => { setVerificationEmail(email); safeSessionSet('yulya-verification-email', email); setPage('verify-email') }} notify={notify} />
     {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}
   </>
   if (page === 'verify-email') return <>
-    <VerifyEmailPage email={verificationEmail} onBack={() => setPage('register')} onLogin={(nextUser, csrf) => { sessionStorage.removeItem('yulya-verification-email'); completeLogin(nextUser, csrf) }} notify={notify} />
+    <VerifyEmailPage email={verificationEmail} onBack={() => setPage('register')} onLogin={(nextUser, csrf) => { safeSessionRemove('yulya-verification-email'); completeLogin(nextUser, csrf) }} notify={notify} />
     {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}
   </>
   if (page === 'play') {
@@ -1493,6 +1638,7 @@ export default function App() {
     )
   }
   if (page === 'settings') {
+    if (!sessionReady) return <main className="public-profile-shell"><div className="public-profile-loading">Loading account settings…</div></main>
     return (
       <>
         <SettingsPage
@@ -1514,11 +1660,12 @@ export default function App() {
   if (page === 'profile') {
     // Strip leading '@' so /@username links resolve cleanly (BUG-02)
     const routeUsername = safeDecodeURIComponent(window.location.pathname.split('/').filter(Boolean)[0] ?? '').replace(/^@/, '')
-    const isOwnProfile = window.location.pathname === '/profile' || Boolean(user?.username && routeUsername.toLowerCase() === user.username.toLowerCase())
+    const isOwnProfile = window.location.pathname.replace(/\/+$/, '') === '/profile' || Boolean(user?.username && routeUsername.toLowerCase() === user.username.toLowerCase())
+    if (!sessionReady) return <main className="public-profile-shell"><div className="public-profile-loading">Loading creator profile…</div></main>
     if (!isOwnProfile && routeUsername) {
-      if (!sessionReady) return <main className="public-profile-shell"><div className="public-profile-loading">Loading creator profile…</div></main>
       return <PublicProfilePage username={routeUsername} onHome={() => setPage('home')} onArcade={() => setPage('arcade')} setPage={setPage}/>
     }
+    if (!user) return <main className="public-profile-shell"><div className="public-profile-loading">Redirecting to sign in…</div></main>
     return <>
     <ProfilePage
     user={user} hasKey={hasKey} projects={projects}
@@ -1611,7 +1758,7 @@ export default function App() {
           user={user}
           games={games}
           onSelectGame={(game) => {
-            setCurrentGame(game)
+            setPreviewModalGame(game)
             setPage('play', `/${encodeURIComponent(game.creator)}/${encodeURIComponent(game.id)}`)
           }}
           onTrackPlay={handleTrackPlay}
@@ -1626,17 +1773,17 @@ export default function App() {
           onLogin={completeLogin}
           notify={notify}
           modal={modal}
-          currentGame={currentGame}
+          currentGame={previewModalGame}
           setModal={setModal}
           toast={toast}
         />
-        {modal === 'game' && currentGame && (
+        {modal === 'game' && previewModalGame && (
           <GameModal
-            game={currentGame}
+            game={previewModalGame}
             close={() => setModal(null)}
             play={() => {
-              if (currentGame.visibility === 'public') {
-                setPage('play', `/${encodeURIComponent(currentGame.creator)}/${encodeURIComponent(currentGame.id)}`)
+              if (previewModalGame.visibility === 'public') {
+                setPage('play', `/${encodeURIComponent(previewModalGame.creator)}/${encodeURIComponent(previewModalGame.id)}`)
               } else notify('This project is private')
               setModal(null)
             }}
@@ -1653,7 +1800,7 @@ export default function App() {
     isAntigravityMode, setIsAntigravityMode, playOrigin, aiMode, setAiMode,
     useWaterfall, setUseWaterfall: (v: boolean) => {
       setUseWaterfall(v)
-      localStorage.setItem('yulya:use-waterfall', String(v))
+      safeLocalSet('yulya:use-waterfall', String(v))
     },
     setPage, setModal, setActiveFile, setSidebarOpen, setTerminalOpen, setChat, handleEditor, submitPrompt, shareLink,
     notify, setPreviewKey, setMobileNav, mobileNav, setTree, setNewFileName, addFile, deleteProjectFile, renameProjectFile, toggleVisibility, setSelectedModel: selectModelPersisted, onRefreshModels: () => refreshModels(false), uploadProjectAsset,
@@ -1663,7 +1810,7 @@ export default function App() {
     onUpdateProjectDetails: handleUpdateProjectDetails,
     onRefreshPreviewToken: refreshPreviewToken,
     onFlushDirtyFiles: () => flushDirtyFiles(),
-  }} />{modal === 'new-file' && <Modal close={() => setModal(null)}><div className="eyebrow">PROJECT FILE</div><h2>Create a browser asset</h2><label>File path<input autoFocus value={newFileName} onChange={e => setNewFileName(e.target.value)} placeholder="assets/scene.js" /></label><button className="button button-primary modal-submit" onClick={() => addFile()}>Create file</button></Modal>}{modal === 'api-key' && <KeyModal close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />} {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}</>
+  }} />{modal === 'new-file' && <Modal close={() => setModal(null)}><form onSubmit={(e) => { e.preventDefault(); addFile() }}><div className="eyebrow">PROJECT FILE</div><h2>Create a browser asset</h2><label>File path<input autoFocus value={newFileName} onChange={e => setNewFileName(e.target.value)} placeholder="assets/scene.js" /></label><button type="submit" className="button button-primary modal-submit">Create file</button></form></Modal>}{modal === 'api-key' && <KeyModal close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />} {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}</>
 
   const filteredGames = selectedGenre === 'ALL' ? games : games.filter(g => g.genre.toUpperCase() === selectedGenre.toUpperCase())
   const engineStarters = [
@@ -1677,6 +1824,7 @@ export default function App() {
   const launchStarter = (tplId: string) => {
     setProjectTemplate(tplId)
     if (user) {
+      if (!user.username) { setPage('setup-profile'); return }
       setModal('new-project')
     } else {
       setPage('templates')
@@ -1799,7 +1947,7 @@ export default function App() {
       </section>
 
       {/* PLAYABLE GAME + LIVE CODE LAB */}
-      <StudioShowcase onLaunchStudio={() => (user ? setModal('new-project') : setPage('login'))} />
+      <StudioShowcase onLaunchStudio={() => { if (!user) { setPage('login'); return } if (!user.username) { setPage('setup-profile'); return } setModal('new-project') }} />
 
       {/* STARTER GAME ENGINES STRIP */}
       <section className="lp-section lp-engines-section" id="engines">
@@ -1915,13 +2063,18 @@ export default function App() {
               <article
                 key={game.projectId ?? game.id}
                 className="lp-game-card"
-                onClick={() => { setCurrentGame(game); setModal('game') }}
+                onClick={() => { setPreviewModalGame(game); setModal('game') }}
                 tabIndex={0}
-                onKeyDown={(e) => e.key === 'Enter' && (setCurrentGame(game), setModal('game'))}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setPreviewModalGame(game); setModal('game') } }}
               >
                 <div className="lp-game-thumb">
                   {game.thumbnail ? (
-                    <img src={game.thumbnail} alt={game.title} className="lp-game-img" />
+                    <img
+                      src={game.thumbnail}
+                      alt={game.title}
+                      className="lp-game-img"
+                      onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none' }}
+                    />
                   ) : (
                     <div className="lp-game-fallback">
                       <span className="lp-game-monogram">{(game.title || 'YS').slice(0, 2).toUpperCase()}</span>
@@ -2054,13 +2207,13 @@ export default function App() {
         </div>
       </div>
     </footer>
-    {modal === 'game' && currentGame && (
+    {modal === 'game' && previewModalGame && (
       <GameModal
-        game={currentGame}
+        game={previewModalGame}
         close={() => setModal(null)}
         play={() => {
-          if (currentGame.visibility === 'public') {
-            setPage('play', `/${encodeURIComponent(currentGame.creator)}/${encodeURIComponent(currentGame.id)}`)
+          if (previewModalGame.visibility === 'public') {
+            setPage('play', `/${encodeURIComponent(previewModalGame.creator)}/${encodeURIComponent(previewModalGame.id)}`)
           } else notify('This project is private')
           setModal(null)
         }}
@@ -2072,7 +2225,8 @@ export default function App() {
   </div>
 }
 
-function NewProjectModal({ name, setName, visibility, setVisibility, templateId, setTemplateId, close, create }: { name: string; setName: (s: string) => void; visibility: 'private' | 'public'; setVisibility: (v: 'private' | 'public') => void; templateId: string; setTemplateId: (t: string) => void; close: () => void; create: () => void }) {
+function NewProjectModal({ name, setName, visibility, setVisibility, templateId, setTemplateId, close, create }: { name: string; setName: (s: string) => void; visibility: 'private' | 'public'; setVisibility: (v: 'private' | 'public') => void; templateId: string; setTemplateId: (t: string) => void; close: () => void; create: () => Promise<void> | void }) {
+  const [creating, setCreating] = useState(false)
   const templates = [
     { id: 'blank', label: 'Blank HTML/CSS/JS' },
     { id: 'canvas-arcade', label: 'Canvas 2D Arcade' },
@@ -2083,21 +2237,33 @@ function NewProjectModal({ name, setName, visibility, setVisibility, templateId,
     { id: 'landing-page', label: 'Landing Page' },
     { id: 'interactive-tool', label: 'Interactive Web Tool' },
   ]
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (creating || !name.trim()) return
+    setCreating(true)
+    try {
+      await create()
+    } finally {
+      setCreating(false)
+    }
+  }
   return (
     <Modal close={close}>
-      <div className="modal-icon"><Sparkles size={18}/></div>
-      <div className="eyebrow">NEW PROJECT</div>
-      <h2>Give your project a name.</h2>
-      <p>Pick a starter runtime and start coding immediately with live sandbox preview.</p>
-      <label>Project name<input autoFocus value={name} onChange={(e) => setName(e.target.value.toLowerCase().replace(/[^a-z0-9 -]/g, '').replace(/\s+/g, '-'))}/></label>
-      <label style={{ marginTop: 10 }}>
-        Starter template
-        <select value={templateId} onChange={(e) => setTemplateId(e.target.value)} style={{ width: '100%', padding: '10px 12px', borderRadius: 10, background: '#0e1017', border: '1px solid rgba(148,163,184,0.22)', color: '#f8fafc', marginTop: 6 }}>
-          {templates.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
-        </select>
-      </label>
-      <div className="visibility-choice"><button className={visibility === 'private' ? 'visibility-selected' : ''} onClick={() => setVisibility('private')}><LockKeyhole size={15}/><span><b>Private</b><small>Only you can see it</small></span>{visibility === 'private' && <Check size={14}/>}</button><button className={visibility === 'public' ? 'visibility-selected' : ''} onClick={() => setVisibility('public')}><Globe2 size={15}/><span><b>Public</b><small>Show it in the arcade</small></span>{visibility === 'public' && <Check size={14}/>}</button></div>
-      <button className="button button-primary modal-submit" onClick={create}>Create project <ArrowRight size={15}/></button>
+      <form onSubmit={handleSubmit}>
+        <div className="modal-icon"><Sparkles size={18}/></div>
+        <div className="eyebrow">NEW PROJECT</div>
+        <h2>Give your project a name.</h2>
+        <p>Pick a starter runtime and start coding immediately with live sandbox preview.</p>
+        <label>Project name<input autoFocus disabled={creating} value={name} onChange={(e) => setName(e.target.value.toLowerCase().replace(/[^a-z0-9 -]/g, '').replace(/\s+/g, '-'))}/></label>
+        <label style={{ marginTop: 10 }}>
+          Starter template
+          <select disabled={creating} value={templateId} onChange={(e) => setTemplateId(e.target.value)} style={{ width: '100%', padding: '10px 12px', borderRadius: 10, background: '#0e1017', border: '1px solid rgba(148,163,184,0.22)', color: '#f8fafc', marginTop: 6 }}>
+            {templates.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
+          </select>
+        </label>
+        <div className="visibility-choice"><button type="button" disabled={creating} className={visibility === 'private' ? 'visibility-selected' : ''} onClick={() => setVisibility('private')}><LockKeyhole size={15}/><span><b>Private</b><small>Only you can see it</small></span>{visibility === 'private' && <Check size={14}/>}</button><button type="button" disabled={creating} className={visibility === 'public' ? 'visibility-selected' : ''} onClick={() => setVisibility('public')}><Globe2 size={15}/><span><b>Public</b><small>Show it in the arcade</small></span>{visibility === 'public' && <Check size={14}/>}</button></div>
+        <button type="submit" disabled={creating || !name.trim()} className="button button-primary modal-submit">{creating ? 'Creating project…' : <>Create project <ArrowRight size={15}/></>}</button>
+      </form>
     </Modal>
   )
 }
@@ -2364,8 +2530,8 @@ function GameModal({ game, close, play }: { game: Game; close: () => void; play:
         <h2>{game.title}</h2>
         <p>{game.description}</p>
         <div className="game-modal-meta">
-          <span className="creator-avatar" style={{ background: game.color }}>{game.creator[0]}</span>
-          <span>by <b>{game.creator}</b></span>
+          <span className="creator-avatar" style={{ background: game.color }}>{(game.creator || 'Y')[0]?.toUpperCase()}</span>
+          <span>by <b>{game.creator || 'creator'}</b></span>
           <span className="play-count"><Play size={11} fill="currentColor"/> {game.plays} plays</span>
         </div>
         <div className="modal-game-preview">
@@ -2387,4 +2553,25 @@ function GameModal({ game, close, play }: { game: Game; close: () => void; play:
     </Modal>
   )
 }
-function Modal({ children, close, wide = false }: { children: React.ReactNode; close: () => void; wide?: boolean }) { return <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && close()}><div className={`modal-card ${wide ? 'modal-wide' : ''}`}><button className="modal-close" onClick={close} aria-label="Close"><X size={17}/></button>{children}</div></div> }
+function Modal({ children, close, wide = false }: { children: React.ReactNode; close: () => void; wide?: boolean }) {
+  useEffect(() => {
+    const onEsc = (e: KeyboardEvent) => { if (e.key === 'Escape') close() }
+    document.addEventListener('keydown', onEsc)
+    return () => document.removeEventListener('keydown', onEsc)
+  }, [close])
+  return (
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      onMouseDown={(e) => e.target === e.currentTarget && close()}
+    >
+      <div className={`modal-card ${wide ? 'modal-wide' : ''}`}>
+        <button type="button" className="modal-close" onClick={close} aria-label="Close">
+          <X size={17}/>
+        </button>
+        {children}
+      </div>
+    </div>
+  )
+}

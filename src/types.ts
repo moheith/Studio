@@ -109,11 +109,11 @@ export type AiModelOption = {
 
 export type User = {
   id?: string
-  username: string
-  display_name?: string
+  username?: string | null
+  display_name?: string | null
   bio?: string
   email: string
-  avatar?: string
+  avatar?: string | null
   auth_provider?: string
   has_api_key?: boolean
   connected_providers?: ConnectedProviders

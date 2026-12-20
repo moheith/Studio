@@ -914,6 +914,7 @@ export default function Hero3DCanvas() {
     }
 
     const onPointerUp = (e: PointerEvent) => {
+      if (!dragging) return
       const moved = Math.hypot(e.clientX - downX, e.clientY - downY)
       dragging = false
       renderer.domElement.style.cursor = 'grab'
@@ -932,9 +933,23 @@ export default function Hero3DCanvas() {
       }
     }
 
+    const onPointerCancel = (e: PointerEvent) => {
+      if (!dragging) return
+      dragging = false
+      renderer.domElement.style.cursor = 'grab'
+      try { renderer.domElement.releasePointerCapture(e.pointerId) } catch { /* ignore */ }
+    }
+
+    const onContextLost = (e: Event) => {
+      e.preventDefault()
+      setWebglFailed(true)
+    }
+
     renderer.domElement.addEventListener('pointerdown', onPointerDown)
+    renderer.domElement.addEventListener('webglcontextlost', onContextLost)
     window.addEventListener('pointermove', onPointerMove)
     window.addEventListener('pointerup', onPointerUp)
+    window.addEventListener('pointercancel', onPointerCancel)
 
     const applyMood = (nextMood: TimeMood) => {
       const m = MOODS[nextMood]
@@ -1007,6 +1022,8 @@ export default function Hero3DCanvas() {
     let fpsFrames = 0
     let fpsLast = prevNow
 
+    const prefersReducedMotion = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+
     const tick = (now: number) => {
       rafId = requestAnimationFrame(tick)
       if (!isVisible || document.hidden) {
@@ -1020,7 +1037,7 @@ export default function Hero3DCanvas() {
         fpsFrames = 0
         fpsLast = now
       }
-      const dt = Math.min(0.05, Math.max(0.001, rawMs / 1000))
+      const dt = Math.min(0.05, Math.max(0.001, rawMs / 1000)) * (prefersReducedMotion ? 0.25 : 1)
       prevNow = now
       elapsed += dt
 
@@ -1127,8 +1144,16 @@ export default function Hero3DCanvas() {
       resizeObs.disconnect()
       interObs.disconnect()
       renderer.domElement.removeEventListener('pointerdown', onPointerDown)
+      renderer.domElement.removeEventListener('webglcontextlost', onContextLost)
       window.removeEventListener('pointermove', onPointerMove)
       window.removeEventListener('pointerup', onPointerUp)
+      window.removeEventListener('pointercancel', onPointerCancel)
+      scene.traverse((obj) => {
+        if ((obj as THREE.InstancedMesh).isInstancedMesh) {
+          ;(obj as THREE.InstancedMesh).dispose()
+        }
+      })
+      keyLight.shadow?.map?.dispose()
       geometries.forEach((g) => g.dispose())
       materials.forEach((m) => m.dispose())
       envTarget.dispose()

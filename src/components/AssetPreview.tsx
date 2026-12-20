@@ -59,20 +59,24 @@ export default function AssetPreview({ projectId, path, cacheKey, onEditCode, on
   }, [isFont, fontFamilyName, rawUrl])
 
   const copyPath = () => {
-    navigator.clipboard?.writeText(path)
-    setCopied(true)
-    onNotify(`Copied relative path "${path}"`)
-    window.setTimeout(() => setCopied(false), 1400)
+    const p = navigator.clipboard?.writeText ? navigator.clipboard.writeText(path) : Promise.reject()
+    p.then(() => {
+      setCopied(true)
+      onNotify(`Copied relative path "${path}"`)
+      window.setTimeout(() => setCopied(false), 1400)
+    }).catch(() => {
+      onNotify(`Path: ${path}`)
+    })
   }
 
   return (
     <div style={{ flex: 1, display: 'flex', flexDirection: 'column', height: '100%', background: '#0b0d14', color: '#e2e8f0' }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 16px', borderBottom: '1px solid rgba(148,163,184,0.14)', background: '#11131b' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, padding: '10px 16px', borderBottom: '1px solid rgba(148,163,184,0.14)', background: '#11131b' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600, minWidth: 0 }}>
           {isImage ? <FileImage size={15} color="#38bdf8" /> : isAudio ? <FileAudio size={15} color="#a78bfa" /> : isVideo ? <FileVideo size={15} color="#f472b6" /> : isFont ? <Type size={15} color="#fbbf24" /> : <Box size={15} color="#34d399" />}
-          <span>{path}</span>
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{path}</span>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           {isSvg && onEditCode && (
             <button type="button" className="button button-outline button-small" onClick={onEditCode} title="Edit SVG XML in Monaco">
               <Code2 size={13} /> <span>Edit SVG</span>
