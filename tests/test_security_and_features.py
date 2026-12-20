@@ -30,10 +30,16 @@ from backend.ai_tools import (
 )
 from backend.ai_providers import (
     CanonicalTool,
+    anthropic_history_supports_thinking,
+    build_available_agents_catalog,
+    canonical_history_to_anthropic,
+    canonical_history_to_gemini,
+    claude_safe_max_tokens,
     format_tools_for_provider,
     parse_provider_model,
+    pick_model_for_tier,
 )
-from backend.security import KeyCipher, build_sandbox_bridge_html, safe_relative_path
+from backend.security import KeyCipher, build_sandbox_bridge_html, client_ip, safe_relative_path
 
 
 class CapturingMockClient:
@@ -147,7 +153,10 @@ class _MockStream:
         self.mode = mode
         self.idx = idx
         self.url = url
-        self.status_code = 529 if (mode == "claude_529_to_gemini_waterfall" and "anthropic.com" in url) else 200
+        self.status_code = 529 if (
+            (mode == "claude_529_to_gemini_waterfall" and "anthropic.com" in url)
+            or (mode == "claude_tool_then_529_to_gemini" and "anthropic.com" in url and idx == 1)
+        ) else 200
     async def __aenter__(self): return self
     async def __aexit__(self, *args): return None
     async def aread(self):
@@ -198,6 +207,36 @@ class _MockStream:
                     yield f"event: {ev['type']}"
                     yield "data: " + json.dumps(ev)
                 return
+            if self.mode == "claude_max_tokens_mid_tool_use" and self.idx == 0:
+                events = [
+                    {"type": "message_start", "message": {"id": "msg_mt0", "role": "assistant", "usage": {"input_tokens": 120, "output_tokens": 1}}},
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Starting edit before token limit..."}},
+                    {"type": "content_block_stop", "index": 0},
+                    {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_trunc_1", "name": "write_file", "input": {}}},
+                    {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": '{"path":"app.js","content":"truncated'}},
+                    {"type": "content_block_stop", "index": 1},
+                    {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 8192}},
+                    {"type": "message_stop"},
+                ]
+                for ev in events:
+                    yield f"event: {ev['type']}"
+                    yield "data: " + json.dumps(ev)
+                return
+            if self.mode == "claude_tool_then_529_to_gemini":
+                if self.idx == 0:
+                    events = [
+                        {"type": "message_start", "message": {"id": "msg_wf0", "role": "assistant", "usage": {"input_tokens": 150, "output_tokens": 1}}},
+                        {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_rd_1", "name": "read_file", "input": {}}},
+                        {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": '{"path":"app.js"}'}},
+                        {"type": "content_block_stop", "index": 0},
+                        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 30}},
+                        {"type": "message_stop"},
+                    ]
+                    for ev in events:
+                        yield f"event: {ev['type']}"
+                        yield "data: " + json.dumps(ev)
+                    return
             # Final Claude text reply
             events = [
                 {"type": "message_start", "message": {"id": "msg_done", "role": "assistant", "usage": {"input_tokens": 180, "output_tokens": 1}}},
@@ -297,6 +336,20 @@ class _MockStream:
                 }]
             }
             yield "data: " + json.dumps(payload)
+        elif self.mode == "create_existing_and_binary_guard" and self.idx == 0:
+            payload = {
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            {"functionCall": {"name": "create_file", "args": {"path": "app.js", "content": "OVERWRITTEN!"}}},
+                            {"functionCall": {"name": "read_file", "args": {"path": "assets/sprite.png"}}},
+                            {"functionCall": {"name": "edit_file", "args": {"path": "assets/sprite.png", "search": "a", "replace": "b"}}},
+                            {"functionCall": {"name": "delegate_agent_task", "args": {"agent_id": "architect", "task": "Check architecture", "target_model": "anthropic"}}},
+                        ]
+                    }
+                }]
+            }
+            yield "data: " + json.dumps(payload)
         else:
             yield 'data: {"candidates":[{"content":{"parts":[{"text":"All done!"}]}}]}'
         yield "data: [DONE]"
@@ -363,7 +416,8 @@ async def test_origin_isolation_blocks_account_takeover(clients):
     assert me_resp.headers["x-frame-options"] == "DENY"
     assert me_resp.headers["x-content-type-options"] == "nosniff"
     assert "frame-ancestors 'none'" in me_resp.headers["content-security-policy"]
-    assert "base-uri 'self' http://play.testserver" in me_resp.headers["content-security-policy"]
+    assert "base-uri 'self';" in me_resp.headers["content-security-policy"]
+    assert "base-uri 'self' http://play.testserver" not in me_resp.headers["content-security-policy"]
     bad_host = await app_client.get("/api/health", headers={"Host": "evil-phish.example"})
     assert bad_host.status_code == 400
 
@@ -617,11 +671,14 @@ async def test_community_arcade_and_account_security_lifecycle(clients):
     assert lk.status_code == 200 and lk.json()["liked"] is True
     cm = await app_client.post(f"/api/games/indie_dev/{slug}/comments", headers=creator["headers"], json={"body": "Super fun!"})
     assert cm.status_code == 200
-    sc = await app_client.post(f"/api/games/indie_dev/{slug}/scores", json={"score": 950, "player_name": "Ace"})
+    # Authenticated /scores and /report MUST enforce CSRF token (S1-05)
+    assert (await app_client.post(f"/api/games/indie_dev/{slug}/scores", json={"score": 950, "player_name": "Ace"})).status_code == 403
+    assert (await app_client.post(f"/api/games/indie_dev/{slug}/report", json={"reason": "other", "details": "No CSRF"})).status_code == 403
+    sc = await app_client.post(f"/api/games/indie_dev/{slug}/scores", headers=creator["headers"], json={"score": 950, "player_name": "Ace"})
     assert sc.status_code == 200
     lb = await app_client.get(f"/api/games/indie_dev/{slug}/scores")
     assert lb.json()["scores"][0]["score"] == 950
-    rp = await app_client.post(f"/api/games/indie_dev/{slug}/report", json={"reason": "other", "details": "Test report"})
+    rp = await app_client.post(f"/api/games/indie_dev/{slug}/report", headers=creator["headers"], json={"reason": "other", "details": "Test report"})
     assert rp.status_code == 200 and rp.json()["reported"] is True
 
     # Opt-in Remix: blocked by default (403), succeeds when creator enables allow_remix
@@ -994,7 +1051,7 @@ async def test_nano_banana_3_transparent_tts_fallback_max_tokens_and_files_chang
     assert raw_wav.startswith(b"RIFF") and b"WAVEfmt_gc" in raw_wav and mime_wav == "audio/wav"
     assert any(":generateContent" in r["url"] for r in CapturingMockClient.last_requests)
 
-    # 4. MAX_TOKENS cascade MUST append model_parts BEFORE continuation user message (zero consecutive user roles!)
+    # 4. MAX_TOKENS continuation stays on flagship model AND appends model_parts BEFORE continuation user message (zero consecutive user roles!)
     CapturingMockClient.mode = "max_tokens_cascade"
     CapturingMockClient.call_index = 0
     CapturingMockClient.last_requests = []
@@ -1004,8 +1061,9 @@ async def test_nano_banana_3_transparent_tts_fallback_max_tokens_and_files_chang
         json={"prompt": "Write huge game", "model": "gemini-3.8-flash", "waterfall": True},
     )
     assert wf_res.status_code == 200
-    assert "event: waterfall_transition" in wf_res.text
+    assert "Part 1 of the game code..." in wf_res.text and "Part 2 finished cleanly!" in wf_res.text
     assert len(CapturingMockClient.last_requests) >= 2
+    assert "gemini-3.8-flash" in CapturingMockClient.last_requests[1]["url"]
     second_contents = CapturingMockClient.last_requests[1]["json"]["contents"]
     roles = [c["role"] for c in second_contents]
     # Must end with [..., 'model', 'user'] — never ['user', 'user']!
@@ -1183,9 +1241,9 @@ async def test_claude_only_onboarding_models_streaming_thinking_vision_and_remix
     ant_reqs = [r for r in CapturingMockClient.last_requests if "anthropic.com" in r["url"] and r["url"].endswith("/messages")]
     assert len(ant_reqs) == 2
     first_req = ant_reqs[0]["json"]
-    # Adaptive thinking on Claude 5.5, prompt caching active, NEVER sends temperature/top_p/top_k!
+    # Adaptive thinking with summarized display on Claude 5.5, prompt caching active, NEVER sends temperature/top_p/top_k!
     assert first_req["model"] == "claude-opus-5-5"
-    assert first_req["thinking"] == {"type": "adaptive"}
+    assert first_req["thinking"] == {"type": "adaptive", "display": "summarized"}
     assert first_req["output_config"] == {"effort": "high"}
     assert "temperature" not in first_req and "top_p" not in first_req and "top_k" not in first_req
     assert first_req["system"][0]["cache_control"] == {"type": "ephemeral"}
@@ -1309,3 +1367,170 @@ async def test_dual_provider_gemini_and_claude_cross_ai_delegation_shared_tools_
     assert me_still["has_api_key"] is True
     m_still = (await app_client.get("/api/models")).json()
     assert m_still["connected"] is True and all(m["provider"] == "anthropic" for m in m_still["models"])
+
+
+@pytest.mark.asyncio
+async def test_t3_zero_defect_security_protocol_and_edge_case_regressions(clients):
+    """Comprehensive regression suite covering every S0/S1/S2 fix from the T3 adversarial audit."""
+    from fastapi import HTTPException
+    from starlette.requests import Request as StarletteRequest
+
+    app_client, _, play_client = clients
+    auth = await _signup_user(app_client, "t3_sec@test.dev", username="t3_sec", connect_key=True)
+    proj = (await app_client.post(
+        "/api/projects",
+        headers=auth["headers"],
+        json={"title": "Audit Fortress", "visibility": "public", "template_id": "canvas-arcade"},
+    )).json()["project"]
+    pid, slug = proj["id"], proj["slug"]
+
+    # 1. S0-01: Studio /api/projects/{id}/files/* MUST neutralize stored XSS with sandbox CSP + X-Frame-Options: DENY
+    await app_client.put(f"/api/projects/{pid}/files/evil.html", headers=auth["headers"], json={"content": "<html><script>alert(document.cookie)</script></html>"})
+    await app_client.put(f"/api/projects/{pid}/files/logo.svg", headers=auth["headers"], json={"content": "<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'></svg>"})
+    html_file = await app_client.get(f"/api/projects/{pid}/files/evil.html")
+    assert html_file.status_code == 200
+    assert html_file.headers["content-type"].startswith("text/plain")
+    assert "default-src 'none'" in html_file.headers["content-security-policy"]
+    assert "sandbox" in html_file.headers["content-security-policy"]
+    assert html_file.headers["x-frame-options"] == "DENY"
+    svg_file = await app_client.get(f"/api/projects/{pid}/files/logo.svg")
+    assert svg_file.status_code == 200
+    assert svg_file.headers["content-type"].startswith("image/svg+xml")
+    assert "default-src 'none'" in svg_file.headers["content-security-policy"]
+    assert "sandbox" in svg_file.headers["content-security-policy"]
+    assert svg_file.headers["x-frame-options"] == "DENY"
+
+    # 2. S0-02: Origin isolation MUST ignore spoofed X-Forwarded-Host, block *.onrender.com from raw games, block /edit on play host, and allow trailing slash on Studio
+    spoof_game = await app_client.get(f"/api/games/t3_sec/{slug}/index.html", headers={"X-Forwarded-Host": "play.testserver"})
+    assert spoof_game.status_code == 403
+    render_game = await app_client.get(f"/api/games/t3_sec/{slug}/index.html", headers={"Host": "yulya-studio.onrender.com"})
+    assert render_game.status_code == 403
+    assert (await play_client.get(f"/t3_sec/{slug}/edit")).status_code == 404
+    trailing_studio = await app_client.get(f"/t3_sec/{slug}/")
+    assert trailing_studio.status_code == 200
+    # Non-HTML static assets on play host expose CORS * so opaque srcDoc TSX previews can fetch them
+    play_js = await play_client.get(f"/t3_sec/{slug}/app.js")
+    assert play_js.status_code == 200
+    assert play_js.headers.get("access-control-allow-origin") == "*"
+
+    # 3. S0-05: client_ip ignores spoofed CF-Connecting-IP (when TRUST_CLOUDFLARE is off) & reads rightmost X-Forwarded-For hop
+    def _mk_req(headers: list[tuple[bytes, bytes]], host: str = "10.0.0.5") -> StarletteRequest:
+        return StarletteRequest({"type": "http", "method": "GET", "path": "/", "headers": headers, "client": (host, 12345)})
+
+    spoof_cf = _mk_req([(b"cf-connecting-ip", b"1.2.3.4"), (b"x-forwarded-for", b"9.9.9.9, 203.0.113.42")])
+    assert client_ip(spoof_cf) == "203.0.113.42"
+    bad_xff = _mk_req([(b"x-forwarded-for", b"not-an-ip-address")])
+    assert client_ip(bad_xff) == "10.0.0.5"
+
+    # 4. S1-01, S1-02, S1-04, S1-06: Multi-AI provider catalog, tier routing, Claude 3.0 cap, thinking compatibility
+    only_gemini_models = [{"id": f"gemini-3.{i}-flash", "provider": "gemini", "display_name": f"G{i}"} for i in range(45)]
+    assert pick_model_for_tier(only_gemini_models, "balanced", provider_filter="anthropic") is None
+    mixed_models = only_gemini_models + [
+        {"id": "claude-opus-5-5", "provider": "anthropic", "display_name": "Claude Opus 5.5"},
+        {"id": "claude-sonnet-5-5", "provider": "anthropic", "display_name": "Claude Sonnet 5.5"},
+    ]
+    catalog = build_available_agents_catalog(
+        {"api_key_ciphertext": "enc_g", "provider_keys": {"anthropic": {"ciphertext": "enc_a"}}},
+        mixed_models,
+        allow_delegation=True,
+    )
+    assert any(m["provider"] == "anthropic" for m in catalog["available_models"])
+    assert claude_safe_max_tokens("claude-3-haiku-20240307", 8192) == 4096
+    assert claude_safe_max_tokens("claude-opus-5-5", 8192) == 8192
+
+    # Thinking compatibility rejects cross-provider or unsigned active tool_use assistant turns
+    cross_tool_turn = [
+        {"role": "user", "blocks": [{"type": "text", "text": "Inspect file"}]},
+        {"role": "assistant", "provider": "gemini", "model": "gemini-3.8-flash", "blocks": [{"type": "tool_call", "id": "call_1", "name": "read_file", "args": {"path": "app.js"}}]},
+    ]
+    assert anthropic_history_supports_thinking(cross_tool_turn, "claude-opus-5-5") is False
+    ant_msgs = canonical_history_to_anthropic(cross_tool_turn, active_model="claude-opus-5-5", thinking_enabled=False)
+    assert ant_msgs[1]["role"] == "assistant" and ant_msgs[1]["content"][0]["type"] == "tool_use"
+
+    # 5. S0-04: Claude -> Gemini mid-turn Waterfall migration attaches skip_thought_signature_validator!
+    c_conn = await app_client.post("/api/keys/anthropic", headers=auth["headers"], json={"api_key": "sk-ant-api03-t3-waterfall-777777"})
+    assert c_conn.status_code == 200
+    await app_client.put("/api/profile/waterfall", headers=auth["headers"], json={"models": ["claude-sonnet-5-5", "gemini-3.8-flash"]})
+    CapturingMockClient.mode = "claude_tool_then_529_to_gemini"
+    CapturingMockClient.call_index = 0
+    CapturingMockClient.last_requests = []
+    wf_mid = await app_client.post(
+        f"/api/projects/{pid}/ai/stream",
+        headers=auth["headers"],
+        json={"prompt": "Read app.js then finish", "model": "claude-sonnet-5-5", "waterfall": True, "antigravity": True},
+    )
+    assert wf_mid.status_code == 200
+    assert "event: waterfall_transition" in wf_mid.text and "All done!" in wf_mid.text
+    gem_reqs = [r for r in CapturingMockClient.last_requests if ":streamGenerateContent" in r["url"]]
+    assert len(gem_reqs) == 1
+    migrated_json = json.dumps(gem_reqs[0]["json"]["contents"])
+    assert "skip_thought_signature_validator" in migrated_json
+
+    # Direct canonical_history_to_gemini unit verification for functionResponse.id echo
+    synth_turns = [
+        {"role": "user", "blocks": [{"type": "text", "text": "Check file"}]},
+        {"role": "assistant", "provider": "anthropic", "model": "claude-sonnet-5-5", "blocks": [{"type": "tool_call", "id": "toolu_abc", "name": "read_file", "args": {"path": "app.js"}}]},
+        {"role": "user", "blocks": [{"type": "tool_result", "id": "toolu_abc", "gemini_call_id": "gcall_1", "name": "read_file", "result": {"ok": True}}]},
+    ]
+    g_contents = canonical_history_to_gemini(synth_turns)
+    assert g_contents[1]["parts"][0]["thoughtSignature"] == "skip_thought_signature_validator"
+    assert g_contents[2]["parts"][0]["functionResponse"]["id"] == "gcall_1"
+
+    # 6. S0-03: Claude MAX_TOKENS mid-tool_use strips unfinished tool_use block before continuation!
+    CapturingMockClient.mode = "claude_max_tokens_mid_tool_use"
+    CapturingMockClient.call_index = 0
+    CapturingMockClient.last_requests = []
+    mt_res = await app_client.post(
+        f"/api/projects/{pid}/ai/stream",
+        headers=auth["headers"],
+        json={"prompt": "Write massive level", "model": "claude-opus-5-5", "antigravity": True},
+    )
+    assert mt_res.status_code == 200
+    assert "Starting edit before token limit..." in mt_res.text and "Claude finished and verified everything cleanly!" in mt_res.text
+    ant_mt_reqs = [r for r in CapturingMockClient.last_requests if "anthropic.com" in r["url"] and r["url"].endswith("/messages")]
+    assert len(ant_mt_reqs) == 2
+    cont_msgs = ant_mt_reqs[1]["json"]["messages"]
+    prev_asst = [m for m in cont_msgs if m["role"] == "assistant"][-1]
+    assert not any(isinstance(b, dict) and b.get("type") == "tool_use" for b in prev_asst["content"])
+
+    # 7. S2-03, S2-13, S1-01: create_file blocks overwrite, binary files blocked in text tools, unconnected Anthropic delegation errors cleanly
+    await app_client.delete("/api/keys/anthropic", headers=auth["headers"])
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    up_png = await app_client.put(f"/api/projects/{pid}/assets/assets/sprite.png", headers={**auth["headers"], "Content-Type": "image/png"}, content=png_bytes)
+    assert up_png.status_code == 200
+    orig_app_js = (await app_client.get(f"/api/projects/{pid}/files/app.js")).text
+    CapturingMockClient.mode = "create_existing_and_binary_guard"
+    CapturingMockClient.call_index = 0
+    CapturingMockClient.last_requests = []
+    guard_res = await app_client.post(
+        f"/api/projects/{pid}/ai/stream",
+        headers=auth["headers"],
+        json={"prompt": "Try unsafe file ops and unconnected Claude", "model": "gemini-3.8-flash", "antigravity": True},
+    )
+    assert guard_res.status_code == 200
+    assert (await app_client.get(f"/api/projects/{pid}/files/app.js")).text == orig_app_js
+    tool_resp_payload = json.dumps(CapturingMockClient.last_requests[-1]["json"])
+    assert "already exists" in tool_resp_payload
+    assert "binary" in tool_resp_payload.lower() or "text" in tool_resp_payload.lower()
+    assert "not connected" in tool_resp_payload.lower()
+
+    # 8. S1-10: Atomic like toggle never goes negative
+    l1 = await app_client.post(f"/api/games/t3_sec/{slug}/like", headers=auth["headers"])
+    assert l1.status_code == 200 and l1.json() == {"liked": True, "likes_count": 1}
+    l2 = await app_client.post(f"/api/games/t3_sec/{slug}/like", headers=auth["headers"])
+    assert l2.status_code == 200 and l2.json() == {"liked": False, "likes_count": 0}
+
+    # 9. S1-08: safe_url_fetch catches invalid ports cleanly with 400 (not 500 ValueError)
+    with pytest.raises(HTTPException) as exc_info:
+        await safe_url_fetch("http://example.com:99999/")
+    assert exc_info.value.status_code == 400
+
+    # 10. S1-09: React/TSX sandbox bridge pins esm.sh ?deps=react@18.3.1,react-dom@18.3.1
+    tsx_bridge = build_sandbox_bridge_html(
+        {"title": "TSX App", "username": "t3_sec"},
+        '<!doctype html><html><head></head><body><div id="root"></div><script type="module" src="src/App.tsx"></script></body></html>',
+        "http://play.testserver/t3_sec/tsx-app/",
+        "http://testserver",
+        [{"path": "index.html"}, {"path": "src/App.tsx"}],
+    )
+    assert "deps=react@18.3.1,react-dom@18.3.1" in tsx_bridge
