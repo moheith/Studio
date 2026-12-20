@@ -53,7 +53,7 @@ const DOC_TOPICS: DocTopic[] = [
     summary: 'From zero to your first playable published web game in under 5 minutes.',
     subsections: [
       { id: 'quickstart-step1', title: '1. Create Account & Username' },
-      { id: 'quickstart-step2', title: '2. Connect Gemini API Key' },
+      { id: 'quickstart-step2', title: '2. Connect Gemini or Claude Key' },
       { id: 'quickstart-step3', title: '3. Create Your First Project' },
       { id: 'quickstart-step4', title: '4. Prompt the Copilot & Code' },
       { id: 'quickstart-step5', title: '5. Snap Cover & Publish' },
@@ -74,14 +74,14 @@ const DOC_TOPICS: DocTopic[] = [
   },
   {
     id: 'gemini-key',
-    title: 'Connecting Gemini API Key',
+    title: 'Connecting AI API Keys (Gemini & Claude)',
     category: 'Getting Started',
     icon: KeyRound,
     readTime: '4 min read',
-    summary: 'How to obtain, connect, and safely encrypt your Google Gemini API key.',
+    summary: 'How to obtain, connect, and safely encrypt your Google Gemini and/or Anthropic Claude API keys.',
     subsections: [
-      { id: 'gemini-why', title: 'Why an API Key is Required' },
-      { id: 'gemini-how-to-get', title: 'How to Get a Free Key' },
+      { id: 'gemini-why', title: 'Why BYOK AI Keys Are Supported' },
+      { id: 'gemini-how-to-get', title: 'How to Get Gemini & Claude Keys' },
       { id: 'gemini-security', title: 'Zero-Knowledge AES-256 Encryption' },
       { id: 'gemini-validation', title: 'Testing & Key Verification' },
     ]
@@ -189,13 +189,13 @@ const DOC_TOPICS: DocTopic[] = [
   // 4. AI Copilot
   {
     id: 'ai-models',
-    title: 'Gemini Models & Features',
+    title: 'Multi-AI Models (Gemini & Claude)',
     category: 'AI Copilot',
     icon: Cpu,
     readTime: '4 min read',
-    summary: 'Selecting between Gemini 3.8 Flash, Gemini 3.6 Flash, Gemini 3.5 Flash-Lite, Nano Banana 2.1, and Gemini 3.8 TTS.',
+    summary: 'Using Google Gemini, Anthropic Claude, cross-AI delegation, Nano Banana art, and Gemini TTS.',
     subsections: [
-      { id: 'ai-comparison', title: 'Model Comparison & Best Uses' },
+      { id: 'ai-comparison', title: 'Model Comparison & Cross-AI Teamwork' },
       { id: 'ai-streaming', title: 'Live Streaming SSE Responses' },
       { id: 'ai-history', title: 'Persistent Project AI Chat History' },
     ]
@@ -265,7 +265,7 @@ const DOC_TOPICS: DocTopic[] = [
     subsections: [
       { id: 'export-zip', title: 'Owner-Only ZIP File Export' },
       { id: 'export-edit', title: 'Editing Game Profiles & Genres' },
-      { id: 'export-ip', title: 'Strict Intellectual Property Protection (No Fork)' },
+      { id: 'export-ip', title: 'Intellectual Property & Opt-In Remix Control' },
     ]
   },
 
@@ -294,7 +294,7 @@ const DOC_TOPICS: DocTopic[] = [
     summary: 'Answers to common questions, audio policies, key errors, and game debugging.',
     subsections: [
       { id: 'faq-audio', title: 'Sound/Audio Does Not Play Automatically' },
-      { id: 'faq-gemini-quota', title: 'Gemini Quota Exceeded or Invalid Key' },
+      { id: 'faq-gemini-quota', title: 'AI Quota Exceeded or Invalid API Key' },
       { id: 'faq-black-screen', title: 'Game Shows a Blank or Black Screen' },
       { id: 'faq-delete', title: 'Deleting a Project Permanently' },
       { id: 'faq-general', title: 'General Frequently Asked Questions' },
@@ -373,6 +373,10 @@ export default function DocsPage({
 
   // Copy code utility
   const copyCode = (code: string, id: string) => {
+    if (!navigator.clipboard?.writeText) {
+      notify('Clipboard unavailable in this browser context')
+      return
+    }
     navigator.clipboard.writeText(code).then(() => {
       setCopiedCodeId(id)
       notify('Code copied to clipboard')
@@ -425,7 +429,7 @@ export default function DocsPage({
             id="docs-search-input"
             name="docs-search"
             type="text"
-            placeholder="Search documentation, guides, APIs, errors... (e.g. Gemini key, snapshots, Three.js)"
+            placeholder="Search documentation, guides, APIs, errors... (e.g. Gemini, Claude, snapshots, Three.js)"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             aria-label="Search documentation"
@@ -508,7 +512,7 @@ export default function DocsPage({
           <div className="docs-sidebar-footer">
             <div className="docs-version-pill">
               <span className="live-dot" />
-              <span>Yulya Studio · Gemini 3.x</span>
+              <span>Yulya Studio · Gemini &amp; Claude</span>
             </div>
             <a
               href="mailto:support@yulya.me"
@@ -675,7 +679,7 @@ function renderTopicContent(
               <div>
                 <strong>Philosophy: Creation Without Friction</strong>
                 <p>
-                  Start from a single sentence, prompt, or starter template. Watch HTML5, Canvas, WebGL, or React + TypeScript code assemble side by side. Iterate with Gemini AI (with inline Nano Banana art, Gemini TTS voices, image uploads, live screen sharing, and Click-to-Edit inspection). Click one button to publish to the isolated Community Arcade where anyone can play without installs or plugins.
+                  Start from a single sentence, prompt, or starter template. Watch HTML5, Canvas, WebGL, or React + TypeScript code assemble side by side. Iterate with Google Gemini and Anthropic Claude (with cross-AI delegation, inline Nano Banana art, Gemini TTS voices, image uploads, live screen sharing, and Click-to-Edit inspection). Click one button to publish to the isolated Community Arcade where anyone can play without installs or plugins.
                 </p>
               </div>
             </div>
@@ -691,8 +695,8 @@ function renderTopicContent(
               </div>
               <div className="pillar-card">
                 <div className="pillar-icon text-mint"><Sparkles size={22} /></div>
-                <h3>Multimodal Gemini AI Chat</h3>
-                <p>Streaming SSE surgical edits, Plan vs Build mode, inline Nano Banana 2.1 art &amp; Gemini 3.8 TTS voice players, image uploads, live screen sharing, and Vision playtesting.</p>
+                <h3>Multi-AI Copilot (Gemini &amp; Claude)</h3>
+                <p>Streaming SSE surgical edits, Plan vs Build mode, cross-AI delegation, inline Nano Banana art &amp; Gemini TTS voice players, image uploads, live screen sharing, and Vision playtesting.</p>
               </div>
               <div className="pillar-card">
                 <div className="pillar-icon text-cyan"><Gamepad2 size={22} /></div>
@@ -716,7 +720,7 @@ function renderTopicContent(
               <li><strong>Frontend Client (React + TypeScript + Vite):</strong> Fast single-page application orchestrating Monaco editor bindings, in-browser <code>esbuild-wasm</code> bundling, live preview iframes, Templates, Settings, and Arcade views.</li>
               <li><strong>Backend Engine (FastAPI + MongoDB Atlas):</strong> Authenticated REST API with versioned AES-256-GCM + AAD key encryption, host-locked sessions, rate limiting, and streaming ZIP packaging.</li>
               <li><strong>Dedicated Sandbox Runner (<code>play.yulya.me</code>):</strong> Strictly isolated cross-origin iframe execution environment with runtime error bridge, origin-pinned REPL, Click-to-Edit inspector, and preserved WebGL canvas capturing.</li>
-              <li><strong>Gemini 3.x AI Intelligence Layer:</strong> Google Gemini 3.8 Flash, 3.6 Flash, 3.5 Flash-Lite, Nano Banana 2.1, and Gemini 3.8 TTS connected via streaming Server-Sent Events (SSE) with keepalive heartbeats.</li>
+              <li><strong>Multi-AI Intelligence Layer (Gemini &amp; Claude):</strong> Live-discovered Google Gemini and Anthropic Claude models (including adaptive thinking, cross-AI delegation, Nano Banana art, and Gemini TTS) connected via streaming Server-Sent Events (SSE) with keepalive heartbeats.</li>
             </ul>
           </section>
         </>
@@ -741,19 +745,19 @@ function renderTopicContent(
           </section>
 
           <section id="quickstart-step2" className="doc-section">
-            <h2>2. Connect Your Google Gemini API Key</h2>
+            <h2>2. Connect Your Gemini and/or Claude API Key</h2>
             <p>
-              To enable the AI Copilot and Antigravity Agent, connect a free Gemini API key from <a href="https://aistudio.google.com" target="_blank" rel="noreferrer" className="inline-link">Google AI Studio <ExternalLink size={11} /></a>.
+              To enable the AI Copilot and Antigravity Agent, connect a free Gemini API key from <a href="https://aistudio.google.com" target="_blank" rel="noreferrer" className="inline-link">Google AI Studio <ExternalLink size={11} /></a>, an Anthropic Claude API key from <a href="https://console.anthropic.com" target="_blank" rel="noreferrer" className="inline-link">console.anthropic.com <ExternalLink size={11} /></a>, or <strong>both together</strong>.
             </p>
             <div className="doc-callout tip">
               <Lightbulb size={16} className="callout-icon" />
               <div>
-                <strong>Free of Charge</strong>
-                <p>Google AI Studio provides generous free rate limits for Gemini 3.8 Flash, 3.6 Flash, and 3.5 Flash-Lite, meaning you can build and iterate games completely free.</p>
+                <strong>Flexible BYOK Setup</strong>
+                <p>Use Gemini alone, Claude alone (full IDE coding, vision playtesting, and Antigravity tools work out of the box), or connect both for cross-AI delegation and shared Nano Banana sprites &amp; Gemini TTS audio.</p>
               </div>
             </div>
             <p>
-              Click <strong>Key</strong> in the top header or in your Profile to paste your key. It is verified live and saved with AES-256-GCM backend encryption.
+              Click <strong>Key</strong> in the top header or in your Profile to paste your key(s). Each key is verified live and saved with AES-256-GCM backend encryption.
             </p>
           </section>
 
@@ -858,34 +862,34 @@ function renderTopicContent(
       return (
         <>
           <section id="gemini-why" className="doc-section">
-            <h2>Why a Gemini API Key is Required</h2>
+            <h2>Why Bring-Your-Own-Key (BYOK) for Gemini &amp; Claude</h2>
             <p>
-              Yulya Studio integrates directly with Google&rsquo;s state-of-the-art <strong>Gemini 3.8 Flash</strong>, <strong>Gemini 3.6 Flash</strong>, and <strong>Gemini 3.5 Flash-Lite</strong> models (plus Nano Banana 2.1 for sprites and Gemini 3.8 TTS for voice audio). Rather than charging creators expensive monthly subscription fees with arbitrary token markups, Yulya Studio uses a direct-to-developer model:
+              Yulya Studio integrates directly with <strong>Google Gemini</strong> and <strong>Anthropic Claude</strong> (plus Nano Banana for sprites and Gemini TTS for voice audio when Gemini is connected). Rather than charging creators monthly subscription markups, Yulya Studio uses a direct-to-developer BYOK model:
             </p>
             <ul>
-              <li>You bring your own API key directly from Google AI Studio.</li>
-              <li>You receive the full speed, unthrottled context window, and quota provided directly by Google.</li>
-              <li>Google AI Studio provides a free tier with high RPM (Requests Per Minute) sufficient for hours of daily game creation.</li>
+              <li>Bring a Google AI Studio key, an Anthropic Console key, or both simultaneously.</li>
+              <li>You receive the full speed, unthrottled context window, and live-discovered model list from each connected provider.</li>
+              <li>Claude works standalone for full Antigravity coding, vision, and playtesting; adding Gemini also unlocks cross-AI delegation, Nano Banana sprites, Google Search grounding, and Gemini TTS.</li>
             </ul>
           </section>
 
           <section id="gemini-how-to-get" className="doc-section">
-            <h2>How to Get a Free Key in 3 Steps</h2>
+            <h2>How to Connect Gemini &amp; Claude Keys in 3 Steps</h2>
             <div className="docs-step-cards">
               <div className="step-card">
                 <span className="step-num">01</span>
-                <h4>Visit Google AI Studio</h4>
-                <p>Go to <a href="https://aistudio.google.com" target="_blank" rel="noreferrer" className="inline-link">aistudio.google.com <ExternalLink size={11} /></a> and sign in with your Google account.</p>
+                <h4>Get a Gemini or Claude Key</h4>
+                <p>Create a free key at <a href="https://aistudio.google.com" target="_blank" rel="noreferrer" className="inline-link">aistudio.google.com <ExternalLink size={11} /></a> (<code>AIzaSy...</code>) and/or a Claude key at <a href="https://console.anthropic.com" target="_blank" rel="noreferrer" className="inline-link">console.anthropic.com <ExternalLink size={11} /></a> (<code>sk-ant-...</code>).</p>
               </div>
               <div className="step-card">
                 <span className="step-num">02</span>
-                <h4>Click &ldquo;Get API Key&rdquo;</h4>
-                <p>In the top left menu, click <strong>Get API key</strong>, then click <strong>Create API key in new project</strong>.</p>
+                <h4>Open API Keys Modal</h4>
+                <p>Click <strong>Key</strong> in the top header or Profile, then select the <strong>Google Gemini</strong> or <strong>Anthropic Claude</strong> tab.</p>
               </div>
               <div className="step-card">
                 <span className="step-num">03</span>
-                <h4>Paste into Yulya Studio</h4>
-                <p>Copy your key string (starts with <code>AIzaSy...</code>), return to Yulya Studio, click <strong>Key</strong> in the top header, paste and click Save.</p>
+                <h4>Verify &amp; Save</h4>
+                <p>Paste your key and click Save. Each key is verified live against its provider API and encrypted server-side with AES-256-GCM.</p>
               </div>
             </div>
           </section>
@@ -943,7 +947,7 @@ function renderTopicContent(
                 </div>
                 <div className="diagram-col col-4">
                   <b>COPILOT / AGENT</b>
-                  <span>Gemini 3.8 / 3.6 Flash</span>
+                  <span>Gemini &amp; Claude AI</span>
                   <span>Streaming SSE</span>
                   <span>AI Playtester</span>
                 </div>
@@ -1569,28 +1573,28 @@ function playLaser() {
       return (
         <>
           <section id="ai-comparison" className="doc-section">
-            <h2>Gemini 3.x Model Comparison</h2>
+            <h2>Multi-AI Models &amp; Cross-AI Teamwork</h2>
             <p>
-              Yulya Studio automatically discovers <strong>every chat model available on your Google Gemini API key</strong> (including paid models, Gemini 2.5/3.x/4.x, Gemma, and newly released models as soon as Google ships them) and preserves your exact chosen model IDs:
+              Yulya Studio automatically discovers <strong>every chat model available on your connected Google Gemini and Anthropic Claude API keys</strong> (including new models the moment Google or Anthropic ships them) and preserves your exact chosen model IDs:
             </p>
             <div className="docs-pillar-grid">
               <div className="pillar-card">
                 <div className="pillar-icon text-lilac"><Zap size={22} /></div>
-                <h3>Gemini 3.8 Flash</h3>
-                <span className="model-badge">DEFAULT RECOMMENDED</span>
-                <p>Flagship speed, deep reasoning with preserved thought signatures, surgical <code>edit_file</code> patching, and true multimodal vision for 90% of game and web app tasks.</p>
+                <h3>Google Gemini</h3>
+                <span className="model-badge">MULTIMODAL + MEDIA</span>
+                <p>High-speed coding, multimodal vision, Google Search grounding, plus Nano Banana sprite generation and Gemini TTS voice synthesis.</p>
               </div>
               <div className="pillar-card">
                 <div className="pillar-icon text-mint"><Sparkles size={22} /></div>
-                <h3>Gemini 3.6 Flash</h3>
-                <span className="model-badge pro">RELIABLE FALLBACK</span>
-                <p>High-throughput secondary coding and architecture model with strong TypeScript, Three.js, and shader generation accuracy.</p>
+                <h3>Anthropic Claude</h3>
+                <span className="model-badge pro">ARCHITECT &amp; CODE</span>
+                <p>Deep software engineering, adaptive extended thinking, surgical code edits, and prompt caching — works standalone or alongside Gemini.</p>
               </div>
               <div className="pillar-card">
                 <div className="pillar-icon text-cyan"><Cpu size={22} /></div>
-                <h3>Gemini 3.5 Flash-Lite</h3>
-                <span className="model-badge lite">HIGH VOLUME</span>
-                <p>Ultra-efficient, low-latency tier for quick edits, boilerplate scaffolding, and uninterrupted waterfall completion.</p>
+                <h3>Cross-AI Delegation</h3>
+                <span className="model-badge lite">AGENT TEAMWORK</span>
+                <p>With Antigravity Agent enabled, Claude can delegate research or reviews to Gemini (and invoke Nano Banana/TTS), and Gemini can ask Claude to audit or architect complex systems.</p>
               </div>
             </div>
           </section>
@@ -1663,10 +1667,10 @@ function playLaser() {
           <section id="playtest-concept" className="doc-section">
             <h2>Headless Game-Only Screen Share &amp; Autonomous Playtesting</h2>
             <p>
-              Yulya Studio streams <strong>only your isolated game preview iframe</strong> headlessly to Gemini—with zero OS screen-picker popups and zero exposure of your desktop, bookmarks, or other tabs.
+              Yulya Studio streams <strong>only your isolated game preview iframe</strong> headlessly to your active AI model (Gemini or Claude)—with zero OS screen-picker popups and zero exposure of your desktop, bookmarks, or other tabs.
             </p>
             <p>
-              Toggle the <strong>Headless Game Stream</strong> icon in the Gemini chat composer (or click <strong>Playtest</strong> in the preview toolbar) to keep a live mini-feed synced with Gemini. Every message automatically includes the current rendered game frame, console errors, and interactive element map.
+              Toggle the <strong>Headless Game Stream</strong> icon in the AI chat composer (or click <strong>Playtest</strong> in the preview toolbar) to keep a live mini-feed synced with the assistant. Every message automatically includes the current rendered game frame, console errors, and interactive element map.
             </p>
           </section>
 
@@ -1945,14 +1949,14 @@ window.addEventListener('click', () => {
           </section>
 
           <section id="faq-gemini-quota" className="doc-section">
-            <h2>Gemini Quota Exceeded or Invalid Key</h2>
+            <h2>AI Quota Exceeded or Invalid API Key</h2>
             <p>
-              If the Copilot reports a rate limit or quota error:
+              If the Copilot reports a rate limit, overload, or quota error:
             </p>
             <ul>
-              <li><strong>Smart Waterfall Cascade:</strong> If you have multiple models configured, Yulya Studio automatically cascades to the next model (e.g. from Flash to Pro or Flash-Lite).</li>
-              <li><strong>Verify in Google AI Studio:</strong> Check <a href="https://aistudio.google.com" target="_blank" rel="noreferrer" className="inline-link">Google AI Studio</a> to ensure your project has not hit account-level RPM thresholds.</li>
-              <li><strong>Update Key:</strong> Click <strong>Key</strong> in the topbar to test or replace your API key at any time.</li>
+              <li><strong>Smart Waterfall Cascade:</strong> With multiple models or providers configured, Yulya Studio automatically cascades to the next model in your priority order (including cross-provider Gemini ⇄ Claude failover).</li>
+              <li><strong>Verify Provider Dashboard:</strong> Check <a href="https://aistudio.google.com" target="_blank" rel="noreferrer" className="inline-link">Google AI Studio</a> or <a href="https://console.anthropic.com" target="_blank" rel="noreferrer" className="inline-link">Anthropic Console</a> to verify credits and RPM limits.</li>
+              <li><strong>Update Key:</strong> Click <strong>Key</strong> in the topbar to test or replace your Gemini or Claude API key at any time.</li>
             </ul>
           </section>
 
@@ -1986,7 +1990,7 @@ window.addEventListener('click', () => {
               </div>
               <div className="faq-item">
                 <h4>Is Yulya Studio free to use?</h4>
-                <p>Yes. Yulya Studio is free to use. You bring your own free Gemini API key from Google AI Studio, meaning you never incur unexpected subscription charges.</p>
+                <p>Yes. Yulya Studio is free to use. You bring your own Google Gemini API key, Anthropic Claude API key, or both—meaning you never pay platform subscription markups.</p>
               </div>
               <div className="faq-item">
                 <h4>Can I import external image assets or sounds?</h4>

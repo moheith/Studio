@@ -495,9 +495,15 @@ export async function bundleProjectToHtml(files: Record<string, string>, parentO
             if (found) return { path: found, namespace: 'yulya-vfs' }
             return { errors: [{ text: `Cannot resolve relative import '${args.path}' from '${args.importer}'` }] }
           }
-          const mapped = args.path === 'react' || args.path.startsWith('react/') || args.path === 'react-dom' || args.path.startsWith('react-dom/')
-            ? `https://esm.sh/${args.path.replace(/^react(?=\/|$)/, 'react@18.3.1').replace(/^react-dom(?=\/|$)/, 'react-dom@18.3.1')}`
-            : `https://esm.sh/${args.path}`
+          const isReactPkg = args.path === 'react' || args.path.startsWith('react/') || args.path === 'react-dom' || args.path.startsWith('react-dom/')
+          const usesReact = entryPath.endsWith('.tsx') || entryPath.endsWith('.jsx')
+          let mapped: string
+          if (isReactPkg) {
+            mapped = `https://esm.sh/${args.path.replace(/^react(?=\/|$)/, 'react@18.3.1').replace(/^react-dom(?=\/|$)/, 'react-dom@18.3.1')}`
+          } else {
+            const sep = args.path.includes('?') ? '&' : '?'
+            mapped = `https://esm.sh/${args.path}${usesReact ? `${sep}deps=react@18.3.1,react-dom@18.3.1` : ''}`
+          }
           return { path: mapped, external: true }
         })
 
@@ -521,28 +527,37 @@ export async function bundleProjectToHtml(files: Record<string, string>, parentO
     const jsOut = result.outputFiles.find((f) => f.path.endsWith('.js') || !f.path.endsWith('.css'))?.text || ''
     const cssOut = result.outputFiles.find((f) => f.path.endsWith('.css'))?.text || ''
     const safeJs = jsOut.replace(/<\/script>/gi, '<\\/script>')
+    const safeCss = cssOut.replace(/<\/style>/gi, '<\\/style>')
+    const normAsset = (p: string) => p.split('?')[0].split('#')[0].replace(/^\.?\//, '')
 
-    let outHtml = indexHtml.replace(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+)["'][^>]*>/gi, (full, href) => {
-      const cleanHref = href.replace(/^\.\//, '')
+    // Match <link> stylesheets regardless of whether rel or href comes first
+    let outHtml = indexHtml.replace(/<link\b[^>]*>/gi, (full) => {
+      if (!/\brel=["']stylesheet["']/i.test(full)) return full
+      const hrefM = full.match(/\bhref=["']([^"']+)["']/i)
+      if (!hrefM) return full
+      const cleanHref = normAsset(hrefM[1])
       if (cleanHref in files) {
-        return `<style>\n${files[cleanHref]}\n</style>`
+        const inlineCss = files[cleanHref].replace(/<\/style>/gi, '<\\/style>')
+        return `<style>\n${inlineCss}\n</style>`
       }
       return full
     })
 
     const bridgeTag = buildSrcdocBridgeScript(parentOrigin || (typeof window !== 'undefined' ? window.location.origin : '*'))
     outHtml = injectBaseTagIfNeeded(outHtml, assetBaseUrl)
-    if (outHtml.includes('</head>')) {
-      outHtml = outHtml.replace('</head>', `${cssOut ? `<style>\n${cssOut}\n</style>\n` : ''}${bridgeTag}\n</head>`)
+    const headPayload = `${safeCss ? `<style>\n${safeCss}\n</style>\n` : ''}${bridgeTag}\n`
+    if (/<\/head>/i.test(outHtml)) {
+      outHtml = outHtml.replace(/<\/head>/i, (m) => `${headPayload}${m}`)
     } else {
-      outHtml = `${bridgeTag}\n${outHtml}`
+      outHtml = `${headPayload}${outHtml}`
     }
 
     const moduleTag = `<script type="module">\n${safeJs}\n</script>`
     if (scriptTagMatch) {
-      outHtml = outHtml.replace(scriptTagMatch[0], moduleTag)
-    } else if (outHtml.includes('</body>')) {
-      outHtml = outHtml.replace('</body>', `${moduleTag}\n</body>`)
+      // Use replacer function so $&, $', $$ inside compiled JS/CSS never trigger String.replace expansion!
+      outHtml = outHtml.replace(scriptTagMatch[0], () => moduleTag)
+    } else if (/<\/body>/i.test(outHtml)) {
+      outHtml = outHtml.replace(/<\/body>/i, (m) => `${moduleTag}\n${m}`)
     } else {
       outHtml += `\n${moduleTag}`
     }
@@ -561,10 +576,16 @@ export async function bundleProjectToHtml(files: Record<string, string>, parentO
  */
 export function buildLocalPreviewFallbackHtml(files: Record<string, string>, parentOrigin?: string, assetBaseUrl?: string): string {
   let html = files['index.html'] || '<!doctype html><html><head><meta charset="UTF-8"><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#101218;color:#e5e7eb;font-family:system-ui,sans-serif}</style></head><body><div>Add content to index.html to preview your project.</div></body></html>'
-  const norm = (p: string) => p.replace(/^\.?\//, '')
-  html = html.replace(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+)["'][^>]*>/gi, (full, href) => {
-    const key = norm(href)
-    if (key in files) return `<style>\n${files[key]}\n</style>`
+  const norm = (p: string) => p.split('?')[0].split('#')[0].replace(/^\.?\//, '')
+  html = html.replace(/<link\b[^>]*>/gi, (full) => {
+    if (!/\brel=["']stylesheet["']/i.test(full)) return full
+    const hrefM = full.match(/\bhref=["']([^"']+)["']/i)
+    if (!hrefM) return full
+    const key = norm(hrefM[1])
+    if (key in files) {
+      const safeStyle = files[key].replace(/<\/style>/gi, '<\\/style>')
+      return `<style>\n${safeStyle}\n</style>`
+    }
     return full
   })
   html = html.replace(/<script\b([^>]*)src=["']([^"']+)["']([^>]*)><\/script>/gi, (full, before, src, after) => {

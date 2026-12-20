@@ -32,10 +32,13 @@ export default function RegisterPage({
     setError(null)
     setBusy(true)
     try {
-      await api('/api/auth/register', {
+      const res = await api<{ development_code?: string; message?: string }>('/api/auth/register', {
         method: 'POST',
         body: JSON.stringify({ email, password })
       })
+      if (res?.development_code) {
+        notify(`Dev verification code: ${res.development_code}`)
+      }
       onRegistered(email.trim().toLowerCase())
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Could not create your account'

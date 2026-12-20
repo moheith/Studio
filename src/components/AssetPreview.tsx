@@ -24,6 +24,10 @@ type AssetPreviewProps = {
 export default function AssetPreview({ projectId, path, cacheKey, onEditCode, onNotify }: AssetPreviewProps) {
   const [zoom, setZoom] = useState(1)
   const [copied, setCopied] = useState(false)
+
+  useEffect(() => {
+    setZoom(1)
+  }, [path])
   const fontId = useId().replace(/[^a-zA-Z0-9]/g, '')
   const lower = path.toLowerCase()
   const baseUrl = getFileRawUrl(projectId, path)

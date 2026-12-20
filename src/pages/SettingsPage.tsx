@@ -39,7 +39,7 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
         <div className="pf-state-center">
           <div className="ar-empty-icon"><Lock size={26} /></div>
           <h1>Sign in required</h1>
-          <p>Sign in to manage your Gemini BYOK encryption, active devices, and account security.</p>
+          <p>Sign in to manage your Gemini &amp; Claude BYOK encryption, active devices, and account security.</p>
           <button type="button" className="lp-btn lp-btn-amber lp-btn-lg" onClick={() => setPage('login')}>
             Sign In
           </button>

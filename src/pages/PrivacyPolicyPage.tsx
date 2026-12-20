@@ -71,7 +71,7 @@ export default function PrivacyPolicyPage({
           <ul>
             <li><strong>Zero Sale of Personal Data:</strong> We do NOT sell, rent, monetize, or trade your personal information, source code, or game assets to data brokers, ad exchanges, or marketing firms.</li>
             <li><strong>Zero Invasive Ad Trackers:</strong> We do not embed Facebook Pixels, Google AdSense, cross-site tracking beacons, or behavioural profiling scripts.</li>
-            <li><strong>End-to-End Cryptographic Security:</strong> Sensitive user-supplied credentials, such as Google Gemini API keys, are protected with military-grade <strong>AES-256-GCM</strong> authenticated encryption.</li>
+            <li><strong>End-to-End Cryptographic Security:</strong> Sensitive user-supplied credentials, such as Google Gemini and Anthropic Claude API keys, are protected with authenticated <strong>AES-256-GCM</strong> encryption bound to your account.</li>
             <li><strong>Full Data Portability:</strong> You can export your entire project source code (.zip) at any time, or request complete account erasure with all associated data permanently deleted.</li>
           </ul>
         </>
@@ -115,9 +115,9 @@ export default function PrivacyPolicyPage({
                   <td>Saving, bundling, compiling, and hosting your game projects in the Studio IDE.</td>
                 </tr>
                 <tr>
-                  <td><strong>Gemini API Key</strong></td>
-                  <td>User-provided Google AI Studio API key (AES-256-GCM encrypted)</td>
-                  <td>Communicating directly with Google Gemini endpoints for code generation on your behalf.</td>
+                  <td><strong>AI Provider API Keys</strong></td>
+                  <td>User-provided Google Gemini and/or Anthropic Claude API keys (AES-256-GCM encrypted)</td>
+                  <td>Communicating directly with Google Gemini and/or Anthropic Claude endpoints for code generation and cross-AI delegation on your behalf.</td>
                 </tr>
               </tbody>
             </table>
@@ -177,7 +177,7 @@ export default function PrivacyPolicyPage({
               and protect creators’ intellectual property rights.
             </li>
             <li>
-              <strong>Consent (Art. 6(1)(a) GDPR):</strong> When you explicitly connect your Gemini API key or choose to
+              <strong>Consent (Art. 6(1)(a) GDPR):</strong> When you explicitly connect a Google Gemini or Anthropic Claude API key or choose to
               publish your creator profile and games publicly to the Arcade. You may revoke consent at any time.
             </li>
             <li>
@@ -192,14 +192,14 @@ export default function PrivacyPolicyPage({
       id: 'how-we-use',
       title: '5. How We Use & Process Your Information',
       plainEnglish:
-        'Your information is used strictly to run your IDE, let you build and play games, connect to Gemini AI, and keep the community secure.',
+        'Your information is used strictly to run your IDE, let you build and play games, connect to your chosen AI providers (Gemini and/or Claude), and keep the community secure.',
       content: (
         <>
           <p>We process the personal information we collect exclusively for the following purposes:</p>
           <ul>
             <li>To provide, operate, maintain, and enhance the browser IDE and Monaco code editor.</li>
             <li>To authenticate you and verify your email address via 6-digit one-time verification passcodes.</li>
-            <li>To encrypt and decrypt your Google Gemini API key on-the-fly during active AI generation turns.</li>
+            <li>To encrypt and decrypt your connected Google Gemini and/or Anthropic Claude API keys on-the-fly during active AI generation turns.</li>
             <li>To render device preview viewports (16:9 HD, Mobile, Tablet, Fullscreen) in isolated sandboxes.</li>
             <li>To capture and composite clean cover snapshots of your games for the Arcade catalog and social preview tags.</li>
             <li>To calculate legitimate, click-only game player totals and display creator achievements.</li>
@@ -234,7 +234,7 @@ export default function PrivacyPolicyPage({
       id: 'subprocessors',
       title: '7. Third-Party Subprocessors & Data Transfers',
       plainEnglish:
-        'We only work with top-tier infrastructure partners like MongoDB for cloud storage, Google Cloud for Gemini AI, and Cloudflare for DDoS protection.',
+        'We only work with top-tier infrastructure partners like MongoDB for cloud storage, Google Cloud and Anthropic for AI inference (only for providers you connect), and Cloudflare for DDoS protection.',
       content: (
         <>
           <p>
@@ -263,9 +263,15 @@ export default function PrivacyPolicyPage({
                 </tr>
                 <tr>
                   <td><strong>Google Cloud / AI Studio</strong></td>
-                  <td>Generative AI Model Inference</td>
-                  <td>User prompt text, code snippets sent to Gemini (only when user prompts AI)</td>
+                  <td>Generative AI Model Inference (Gemini, Nano Banana, TTS)</td>
+                  <td>User prompt text, project files, and preview frames sent to Gemini (only when you connect a Gemini key and prompt AI)</td>
                   <td>United States (SOC 2, ISO 27001, TLS 1.3 in-transit encryption)</td>
+                </tr>
+                <tr>
+                  <td><strong>Anthropic, PBC</strong></td>
+                  <td>Generative AI Model Inference (Claude via <code>api.anthropic.com</code>)</td>
+                  <td>User prompt text, project files, and preview frames sent to Claude (only when you connect an Anthropic key and prompt AI)</td>
+                  <td>United States (SOC 2 Type II, ISO 27001, TLS 1.3 in-transit encryption)</td>
                 </tr>
                 <tr>
                   <td><strong>Cloudflare, Inc.</strong></td>
@@ -322,16 +328,34 @@ export default function PrivacyPolicyPage({
                   <td>Protects against Cross-Site Request Forgery on mutating POST/PUT/DELETE actions.</td>
                 </tr>
                 <tr>
-                  <td><code>yulya-theme</code></td>
+                  <td><code>yulya:selected-model</code></td>
                   <td>LocalStorage</td>
                   <td>Persistent</td>
-                  <td>Remembers your visual interface preference (Dark / High Contrast IDE theme).</td>
+                  <td>Remembers your last selected Gemini or Claude model ID inside the Studio IDE.</td>
+                </tr>
+                <tr>
+                  <td><code>yulya:use-waterfall</code></td>
+                  <td>LocalStorage</td>
+                  <td>Persistent</td>
+                  <td>Remembers whether automatic multi-model Waterfall failover is enabled.</td>
+                </tr>
+                <tr>
+                  <td><code>yulya:skydash-best</code></td>
+                  <td>LocalStorage</td>
+                  <td>Persistent</td>
+                  <td>Stores your local high score for the interactive SkyDash mini-game on the landing page.</td>
                 </tr>
                 <tr>
                   <td><code>yulya-verification-email</code></td>
                   <td>SessionStorage</td>
                   <td>Browser Tab</td>
                   <td>Temporarily preserves email during 6-digit OTP verification flow. Cleared immediately upon login.</td>
+                </tr>
+                <tr>
+                  <td><code>yulya:return-to</code></td>
+                  <td>SessionStorage</td>
+                  <td>Browser Tab</td>
+                  <td>Temporarily remembers an editor URL when redirecting signed-out visitors to sign in. Cleared upon login.</td>
                 </tr>
               </tbody>
             </table>
@@ -352,7 +376,7 @@ export default function PrivacyPolicyPage({
           </p>
           <ul>
             <li><strong>Encryption in Transit:</strong> All web traffic is encrypted using Modern TLS 1.3 / HTTPS with HSTS (HTTP Strict Transport Security) enabled.</li>
-            <li><strong>AES-256-GCM Key Encryption (with AAD):</strong> User-provided Google Gemini API keys are encrypted server-side before database storage using authenticated 256-bit Galois/Counter Mode (AES-256-GCM) with unique 96-bit nonces and Associated Authenticated Data (AAD) bound to your user ID, preventing cross-account ciphertext substitution.</li>
+            <li><strong>AES-256-GCM Key Encryption (with AAD):</strong> User-provided Google Gemini and Anthropic Claude API keys are encrypted server-side before database storage using authenticated 256-bit Galois/Counter Mode (AES-256-GCM) with unique 96-bit nonces and Associated Authenticated Data (AAD) bound to your user ID and provider, preventing cross-account or cross-provider ciphertext substitution.</li>
             <li><strong>One-Way Salted Passwords:</strong> Passwords are never stored in reversible form. We utilize memory-hard, GPU-resistant Argon2id hashing with unique per-user salts.</li>
             <li><strong>Dedicated Sandbox Origin Isolation:</strong> Published games and private previews run on a separate origin (<code>play.yulya.me</code>) inside restricted <code>&lt;iframe sandbox="..."&gt;</code> environments with strict Content Security Policies (CSP) and zero session cookies. Sandboxed games cannot read studio cookies, access studio <code>localStorage</code>, or inspect IDE state.</li>
           </ul>
@@ -390,9 +414,9 @@ export default function PrivacyPolicyPage({
                   <td>Immediately purged from active MongoDB storage upon project deletion.</td>
                 </tr>
                 <tr>
-                  <td><strong>Gemini API Key</strong></td>
+                  <td><strong>AI Provider API Keys (Gemini / Claude)</strong></td>
                   <td>Until deleted by user</td>
-                  <td>Instant cryptographic purge upon clicking "Remove Key" in Studio settings.</td>
+                  <td>Instant cryptographic purge upon clicking "Remove Key" for either provider in Studio settings.</td>
                 </tr>
                 <tr>
                   <td><strong>Security &amp; Web Logs</strong></td>
@@ -433,7 +457,7 @@ export default function PrivacyPolicyPage({
 
           <h4>Your Privacy &amp; Headless Game Preview Sharing</h4>
           <ul>
-            <li><strong>Game-Only Headless Capture:</strong> Headless screen sharing in Yulya Studio captures strictly the isolated game preview iframe (never your desktop, other tabs, or webcam). Frames are ephemeral and only sent to Google Gemini when you explicitly message the assistant or invoke vision playtesting.</li>
+            <li><strong>Game-Only Headless Capture:</strong> Headless screen sharing in Yulya Studio captures strictly the isolated game preview iframe (never your desktop, other tabs, or webcam). Frames are ephemeral and only sent to your active AI provider (Google Gemini or Anthropic Claude) when you explicitly message the assistant or invoke vision playtesting.</li>
             <li><strong>Zero Checkpoints Bloat:</strong> We do not store unnecessary snapshot duplicates; chat history stores only lightweight asset path references.</li>
           </ul>
 
@@ -579,7 +603,7 @@ export default function PrivacyPolicyPage({
           </div>
           <h1>Privacy Policy &amp; Data Transparency</h1>
           <p className="legal-subtitle">
-            Zero ad trackers. Zero data brokering. How we safeguard your creator data, encrypt your Gemini API key with AES-256-GCM, and honor your right to be forgotten.
+            Zero ad trackers. Zero data brokering. How we safeguard your creator data, encrypt your Gemini &amp; Claude API keys with AES-256-GCM, and honor your right to be forgotten.
           </p>
           <div className="legal-highlights-grid">
             <div className="legal-hl-card">
@@ -593,7 +617,7 @@ export default function PrivacyPolicyPage({
               <KeyRound size={16} className="text-mint" />
               <div>
                 <strong>AES-256-GCM Encryption</strong>
-                <span>Gemini API keys are protected with military-grade crypto.</span>
+                <span>Gemini &amp; Claude API keys are protected with authenticated encryption.</span>
               </div>
             </div>
             <div className="legal-hl-card">

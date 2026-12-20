@@ -3,6 +3,12 @@ import type { ActiveSession, GameComment, GameScore, PublicGameMeta, TemplateIte
 const API_ORIGIN = (import.meta.env.VITE_API_ORIGIN as string | undefined)?.replace(/\/$/, '') ?? ''
 let csrfToken = ''
 
+export function resolveApiUrl(url: string): string {
+  if (!url) return ''
+  if (url.startsWith('/api/')) return `${API_ORIGIN}${url}`
+  return url
+}
+
 export function setCsrfToken(value: string) {
   csrfToken = value
 }
@@ -28,6 +34,7 @@ export async function api<T = any>(path: string, options: RequestInit = {}): Pro
 }
 
 const fileEtags = new Map<string, string>()
+const fileSaveQueues = new Map<string, Promise<unknown>>()
 
 export function seedFileEtag(projectId: string, path: string, etag: string) {
   if (projectId && path && etag) {
@@ -35,10 +42,19 @@ export function seedFileEtag(projectId: string, path: string, etag: string) {
   }
 }
 
+export function deleteFileEtag(projectId: string, path: string) {
+  if (projectId && path) {
+    fileEtags.delete(`${projectId}:${path}`)
+  }
+}
+
 export function clearProjectEtags(projectId: string) {
   const prefix = `${projectId}:`
   for (const key of Array.from(fileEtags.keys())) {
     if (key.startsWith(prefix)) fileEtags.delete(key)
+  }
+  for (const key of Array.from(fileSaveQueues.keys())) {
+    if (key.startsWith(prefix)) fileSaveQueues.delete(key)
   }
 }
 
@@ -58,15 +74,25 @@ export function getFileRawUrl(projectId: string, path: string): string {
   return `${API_ORIGIN}/api/projects/${encodeURIComponent(projectId)}/files/${path.split('/').map(encodeURIComponent).join('/')}`
 }
 
-export async function saveFile(projectId: string, path: string, content: string) {
-  return api<{ etag: string }>(`/api/projects/${encodeURIComponent(projectId)}/files/${path.split('/').map(encodeURIComponent).join('/')}`, {
-    method: 'PUT',
-    headers: { 'If-Match': fileEtags.get(`${projectId}:${path}`) ?? '' },
-    body: JSON.stringify({ content }),
-  }).then((result) => {
-    fileEtags.set(`${projectId}:${path}`, result.etag)
-    return result
+export async function saveFile(projectId: string, path: string, content: string): Promise<{ etag: string }> {
+  // Serialize concurrent saves per (projectId, path) so back-to-back keystrokes/Ctrl+S never race ETags (HTTP 412)
+  const queueKey = `${projectId}:${path}`
+  const prev = fileSaveQueues.get(queueKey) ?? Promise.resolve()
+  const run = prev.catch(() => undefined).then(() =>
+    api<{ etag: string }>(`/api/projects/${encodeURIComponent(projectId)}/files/${path.split('/').map(encodeURIComponent).join('/')}`, {
+      method: 'PUT',
+      headers: { 'If-Match': fileEtags.get(queueKey) ?? '' },
+      body: JSON.stringify({ content }),
+    }).then((result) => {
+      fileEtags.set(queueKey, result.etag)
+      return result
+    }),
+  )
+  fileSaveQueues.set(queueKey, run)
+  run.finally(() => {
+    if (fileSaveQueues.get(queueKey) === run) fileSaveQueues.delete(queueKey)
   })
+  return run
 }
 
 export async function deleteFile(projectId: string, path: string) {

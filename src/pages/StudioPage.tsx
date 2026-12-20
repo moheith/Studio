@@ -10,7 +10,26 @@ import {
   Rocket, ScreenShare, ScreenShareOff, Search, Settings2, SlidersHorizontal, Smartphone, Sparkles, Square, StretchHorizontal, Tablet, Terminal, Trash2, Upload, User as UserIcon, Volume2, X, XCircle, Zap,
   Gamepad2, LogOut
 } from 'lucide-react'
-import { api, getFileRawUrl, saveFile, submitAiToolResult } from '../api'
+import { api, getFileRawUrl, resolveApiUrl, saveFile, submitAiToolResult } from '../api'
+
+function isSafeHttpUrl(raw: string): boolean {
+  return /^https?:\/\//i.test((raw || '').trim())
+}
+
+function isSafeMediaUrl(raw: string): boolean {
+  const s = (raw || '').trim()
+  return /^(\/api\/|https?:\/\/|data:(?:image|audio)\/|blob:)/i.test(s)
+}
+
+let _termSeq = 0
+function nextTermId(prefix = 'term'): string {
+  _termSeq += 1
+  return `${prefix}-${Date.now()}-${_termSeq}`
+}
+
+function normalizeWaterfallId(raw: string): string {
+  return raw.replace(/^models\//i, '').replace(/^(?:gemini|anthropic|openai):/i, '').trim().toLowerCase()
+}
 import AssetPreview, { isPreviewableBinaryAsset } from '../components/AssetPreview'
 import CommandPalette from '../components/CommandPalette'
 import { bundleProjectToHtml, buildLocalPreviewFallbackHtml, projectNeedsTranspile } from '../lib/esbuildBundler'
@@ -47,7 +66,7 @@ type StudioProps = {
   setTerminalOpen: (v: boolean) => void
   setChat: (s: string) => void
   handleEditor: (s?: string) => void
-  submitPrompt: (images?: string[]) => void
+  submitPrompt: (images?: string[]) => Promise<boolean> | void
   shareLink: () => void
   notify: (s: string) => void
   setPreviewKey: React.Dispatch<React.SetStateAction<number>>
@@ -78,7 +97,7 @@ type StudioProps = {
   aiMode?: 'build' | 'plan'
   setAiMode?: (mode: 'build' | 'plan') => void
   onRefreshPreviewToken?: () => Promise<void> | void
-  onFlushDirtyFiles?: () => Promise<void> | void
+  onFlushDirtyFiles?: () => Promise<boolean | void> | void
 }
 
 type ActivityTab = 'explorer' | 'search' | 'assets'
@@ -422,13 +441,19 @@ export default function StudioPage(p: StudioProps) {
   // Waterfall Cascade & Telemetry modal state
   const [waterfallModalOpen, setWaterfallModalOpen] = useState(false)
   const [openTelemetryId, setOpenTelemetryId] = useState<string | null>(null)
-  const [customWaterfall, setCustomWaterfall] = useState<string[]>(
-    p.user?.waterfall && p.user.waterfall.length > 0
-      ? p.user.waterfall
-      : ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite']
-  )
+  const defaultWaterfallForUser = () => {
+    if (p.user?.waterfall && p.user.waterfall.length > 0) return p.user.waterfall
+    if (p.user?.connected_providers?.anthropic && !p.user?.connected_providers?.gemini) {
+      return ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5']
+    }
+    return ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite']
+  }
+  const [customWaterfall, setCustomWaterfall] = useState<string[]>(defaultWaterfallForUser)
   const [selectedNewFallback, setSelectedNewFallback] = useState('')
   const [isSavingWaterfall, setIsSavingWaterfall] = useState(false)
+  const inputQueueTokenRef = useRef(0)
+  const inlineEditCancelRef = useRef(false)
+  const coverSnapResolverRef = useRef<(() => void) | null>(null)
 
   // Pro IDE features: Command Palette, Click-to-Edit Picker, Live Perf HUD, esbuild-wasm, Multimodal Chat & Headless Game Screen Share
   const [paletteOpen, setPaletteOpen] = useState(false)
@@ -582,6 +607,7 @@ export default function StudioPage(p: StudioProps) {
     if (urls.length) {
       setPendingChatImages((prev) => [...prev, ...urls].slice(0, 4))
       setAiChatOpen(true)
+      setMobileTab('chat')
     }
   }
 
@@ -605,6 +631,7 @@ export default function StudioPage(p: StudioProps) {
     if (!previewOpen) setPreviewOpen(true)
     setScreenShareActive(true)
     setAiChatOpen(true)
+    setMobileTab('chat')
     p.notify('Headless game screen share ON — streaming ONLY your live game preview to AI')
     window.setTimeout(() => requestHeadlessGameFrame(), previewOpen ? 80 : 450)
   }
@@ -620,16 +647,41 @@ export default function StudioPage(p: StudioProps) {
     return () => window.clearInterval(timer)
   }, [screenShareActive, previewOpen, p.previewKey, effectiveSrcDoc])
 
-  // Reset preview loading state whenever project, previewKey, or previewUrl changes, with automatic black-screen watchdog!
+  // Reset ALL per-project UI & capture state cleanly whenever switching projects (S1-5)
+  useEffect(() => {
+    inputQueueTokenRef.current += 1
+    remoteRetryRef.current = false
+    pendingHeadlessIdsRef.current.clear()
+    pendingChatAttachIdsRef.current.clear()
+    pendingCoverSnapIdsRef.current.clear()
+    pendingVisionCallsRef.current.clear()
+    pendingStateCallsRef.current.clear()
+    pendingAiEvalIdsRef.current.clear()
+    gameErrorCountRef.current = 0
+    setLastSnapshot(null)
+    setSharedGameFrame(null)
+    setScreenShareActive(false)
+    setPendingChatImages([])
+    setTermHistory([])
+    setEmptyFolders(new Set())
+    setCollapsedFolders(new Set())
+    setInspectionPill(null)
+    setIsAiControlling(false)
+    setAiActiveKeys([])
+    setAiCursor({ active: false, x: 0, y: 0, clicking: false, label: '' })
+    setPickerActive(false)
+    setPerfHudActive(false)
+    setPerfStats(null)
+    setSvgCodeMode(false)
+    setUseLocalFallbackPreview(false)
+  }, [p.currentProjectId])
+
+  // Reset preview loading state on project/url/key changes WITHOUT clearing remoteRetryRef during watchdog auto-retry (S1-1)
   useEffect(() => {
     setPreviewLoaded(false)
     setPreviewBridgeReady(false)
     previewBridgeReadyRef.current = false
     setPreviewCrashError(null)
-    if (p.previewUrl) {
-      setUseLocalFallbackPreview(false)
-      remoteRetryRef.current = false
-    }
   }, [p.currentProjectId, p.previewUrl, p.previewKey])
 
   // Watchdog: if remote preview doesn't report ready within 4.5s (e.g., expired token or cold start), auto-renew once, then fall back to instant local srcDoc so preview NEVER gets stuck black!
@@ -664,15 +716,17 @@ export default function StudioPage(p: StudioProps) {
     }, 3800)
   }
 
-  const handleSendChat = () => {
+  const handleSendChat = async () => {
     if (p.isAiGenerating) return
     const imagesToSend = [...pendingChatImages]
     if (screenShareActive && sharedGameFrame?.dataUrl && imagesToSend.length < 4) {
       imagesToSend.push(sharedGameFrame.dataUrl)
     }
     if (!p.chat.trim() && imagesToSend.length === 0) return
-    setPendingChatImages([])
-    p.submitPrompt(imagesToSend)
+    const accepted = await p.submitPrompt(imagesToSend)
+    if (accepted !== false) {
+      setPendingChatImages([])
+    }
   }
 
   const targetPreviewOrigin = useMemo(() => {
@@ -774,7 +828,7 @@ export default function StudioPage(p: StudioProps) {
           setEsbuildStatus('Build error')
           setTermHistory((prev) => [
             ...prev,
-            { id: Date.now().toString(), type: 'error', text: `[esbuild-wasm] ${res.error}`, time: new Date().toLocaleTimeString() },
+            { id: nextTermId('esbuild'), type: 'error', text: `[esbuild-wasm] ${res.error}`, time: new Date().toLocaleTimeString() },
           ])
           p.setTerminalOpen(true)
         }
@@ -784,13 +838,14 @@ export default function StudioPage(p: StudioProps) {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [p.code, p.previewKey, previewAssetBaseUrl])
+  }, [p.code, previewAssetBaseUrl])
 
   useEffect(() => {
-    if (p.user?.waterfall && p.user.waterfall.length > 0) {
-      setCustomWaterfall(p.user.waterfall)
+    if (waterfallModalOpen) {
+      setCustomWaterfall(defaultWaterfallForUser())
+      setSelectedNewFallback('')
     }
-  }, [p.user?.waterfall])
+  }, [waterfallModalOpen, p.user?.waterfall, p.user?.connected_providers?.gemini, p.user?.connected_providers?.anthropic])
 
   // Live stopwatch and duration timer for AI generation
   const [elapsedSeconds, setElapsedSeconds] = useState<number>(0)
@@ -889,7 +944,7 @@ export default function StudioPage(p: StudioProps) {
 
   const copyTerminalLogs = () => {
     const text = termHistory.map(t => `[${t.time || ''}] [${t.type.toUpperCase()}] ${t.text}`).join('\n')
-    navigator.clipboard.writeText(text).then(() => p.notify('Terminal logs copied to clipboard'))
+    navigator.clipboard?.writeText(text)?.then(() => p.notify('Terminal logs copied to clipboard')).catch(() => p.notify('Could not access clipboard'))
   }
 
   const title = p.currentGame?.title ?? 'Opening project'
@@ -998,7 +1053,7 @@ export default function StudioPage(p: StudioProps) {
         const errorText = `[Game Runtime Error] ${msgStr}`
         setTermHistory(prev => [
           ...prev,
-          { id: Date.now().toString(), type: 'error', text: errorText, time: new Date().toLocaleTimeString() }
+          { id: nextTermId('err'), type: 'error', text: errorText, time: new Date().toLocaleTimeString() }
         ])
         curProps.setTerminalOpen(true)
         curProps.notify(`Game Error: ${msgStr}`)
@@ -1007,7 +1062,7 @@ export default function StudioPage(p: StudioProps) {
         setTermHistory(prev => [
           ...prev,
           {
-            id: Date.now().toString(),
+            id: nextTermId('log'),
             type: event.data.level === 'error' ? 'error' : event.data.level === 'warn' ? 'system' : 'output',
             text: logText,
             time: new Date().toLocaleTimeString()
@@ -1026,7 +1081,7 @@ export default function StudioPage(p: StudioProps) {
           setTermHistory(prev => [
             ...prev,
             {
-              id: Date.now().toString(),
+              id: nextTermId('eval'),
               type: event.data.ok ? 'output' : 'error',
               text: event.data.ok ? `➔ ${event.data.output ?? 'undefined'}` : `Error: ${event.data.output || 'Evaluation failed'}`,
               time: new Date().toLocaleTimeString()
@@ -1037,6 +1092,7 @@ export default function StudioPage(p: StudioProps) {
         const el = event.data.element
         setPickerActive(false)
         setAiChatOpen(true)
+        setMobileTab('chat')
         const snippet = `[Selected Element: <${el.tag}> selector="${el.selector}"${el.text ? ` text="${el.text}"` : ''} color=${el.styles?.color || ''} bg=${el.styles?.background || ''}] `
         curProps.setChat(curProps.chat ? `${curProps.chat}\n${snippet}` : snippet)
         curProps.notify(`Attached <${el.tag}> (${el.selector}) to Copilot prompt`)
@@ -1064,6 +1120,7 @@ export default function StudioPage(p: StudioProps) {
           if (rawUrl.length > 500) {
             setPendingChatImages(prev => [...prev, rawUrl].slice(0, 4))
             setAiChatOpen(true)
+            setMobileTab('chat')
             curProps.notify('Attached live preview screenshot to chat')
           } else {
             curProps.notify('Preview frame was empty — ensure your preview is rendered')
@@ -1081,12 +1138,13 @@ export default function StudioPage(p: StudioProps) {
           pendingCoverSnapIdsRef.current.delete(reqId)
           pendingSnapshotRef.current = false
           setIsSnapping(false)
+          coverSnapResolverRef.current?.()
+          coverSnapResolverRef.current = null
           const updateThumbnailFn = curProps.onUpdateThumbnail
           if (rawUrl && rawUrl.length > 500 && targetId && updateThumbnailFn) {
             void compressCoverDataUrl(rawUrl, 960, 540).then((sizedUrl) => {
-              void updateThumbnailFn(targetId, sizedUrl)
+              void updateThumbnailFn(targetId, sizedUrl).catch(() => {})
               setLastSnapshot(sizedUrl)
-              curProps.notify('📸 Game preview cover updated!')
             })
           }
           return
@@ -1153,6 +1211,7 @@ export default function StudioPage(p: StudioProps) {
   }
 
   const stopAiPlaytest = () => {
+    inputQueueTokenRef.current += 1
     setIsAiControlling(false)
     setAiActiveKeys([])
     setAiCursor(prev => ({ ...prev, active: false, clicking: false }))
@@ -1261,17 +1320,20 @@ export default function StudioPage(p: StudioProps) {
       if (snapUrl && p.onUpdateThumbnail) {
         await p.onUpdateThumbnail(targetId, snapUrl)
         setLastSnapshot(snapUrl)
-        p.notify('📸 Game preview cover updated!')
         return
       }
 
-      // Cross-origin isolated iframe capture via origin-verified postMessage bridge (reqId-matched)
+      // Cross-origin isolated iframe capture via origin-verified postMessage bridge (reqId-matched, resolves immediately!)
       const coverReqId = `cover-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
       pendingSnapshotRef.current = true
       pendingCoverSnapIdsRef.current.add(coverReqId)
       postToPreview({ type: 'yulya:capture-screen', reqId: coverReqId })
 
-      await new Promise(resolve => setTimeout(resolve, 2800))
+      await new Promise<void>(resolve => {
+        const timer = window.setTimeout(resolve, 2800)
+        coverSnapResolverRef.current = () => { window.clearTimeout(timer); resolve() }
+      })
+      coverSnapResolverRef.current = null
       if (pendingCoverSnapIdsRef.current.has(coverReqId)) {
         pendingCoverSnapIdsRef.current.delete(coverReqId)
         pendingSnapshotRef.current = false
@@ -1348,9 +1410,13 @@ export default function StudioPage(p: StudioProps) {
         const captureAfter = detail.data?.capture_after !== false
         const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 
+        const myToken = ++inputQueueTokenRef.current
+        const isCancelled = () => inputQueueTokenRef.current !== myToken
         const runPacedInputQueue = async () => {
           await waitForPreviewReady(wasClosed ? 3800 : 2400)
+          if (isCancelled()) return
           for (const action of actions) {
+            if (isCancelled()) return
             const actType = String(action.type || '').toLowerCase()
             const actKind = String(action.action || '').toLowerCase()
             if (actType === 'wait') {
@@ -1439,14 +1505,15 @@ export default function StudioPage(p: StudioProps) {
               await sleep(60)
             }
           }
-          // Automatically capture post-action headless frame back to Gemini via broker!
-          if (callId && captureAfter) {
+          // Automatically capture post-action headless frame back to AI via broker!
+          if (!isCancelled() && callId && captureAfter) {
             await sleep(220)
+            if (isCancelled()) return
             pendingVisionCallsRef.current.set(callId, { forCover: false })
             postToPreview({ type: 'yulya:capture-screen', reqId: callId })
           }
           await sleep(1200)
-          setAiCursor(prev => ({ ...prev, active: false, clicking: false }))
+          if (!isCancelled()) setAiCursor(prev => ({ ...prev, active: false, clicking: false }))
         }
         void runPacedInputQueue()
       } else if (detail.type === 'set_game_device') {
@@ -1534,6 +1601,7 @@ export default function StudioPage(p: StudioProps) {
     const fullPath = parentPath ? `${parentPath}/${clean}` : clean
 
     if (type === 'folder') {
+      const keepPath = `${fullPath}/.keep.json`
       setEmptyFolders(prev => new Set([...prev, fullPath]))
       setCollapsedFolders(prev => {
         const next = new Set(prev)
@@ -1543,7 +1611,8 @@ export default function StudioPage(p: StudioProps) {
       })
       if (p.currentProjectId) {
         try {
-          await saveFile(p.currentProjectId, `${fullPath}/.keep.json`, '{"folder": true}')
+          await saveFile(p.currentProjectId, keepPath, '{"folder": true}')
+          p.setTree(prev => prev.some(f => f.name === keepPath) ? prev : [...prev, { name: keepPath, kind: 'file', language: 'json' }])
         } catch {}
       }
       p.notify(`Folder "${clean}" created`)
@@ -1867,10 +1936,11 @@ export default function StudioPage(p: StudioProps) {
                   autoFocus
                   defaultValue={node.name}
                   onKeyDown={e => {
-                    if (e.key === 'Enter') e.currentTarget.blur()
-                    else if (e.key === 'Escape') setRenamingItem(null)
+                    if (e.key === 'Enter') { inlineEditCancelRef.current = false; e.currentTarget.blur() }
+                    else if (e.key === 'Escape') { inlineEditCancelRef.current = true; setRenamingItem(null) }
                   }}
                   onBlur={e => {
+                    if (inlineEditCancelRef.current) { inlineEditCancelRef.current = false; setRenamingItem(null); return }
                     const val = e.currentTarget.value.trim()
                     setRenamingItem(null)
                     if (val && val !== node.name) {
@@ -1938,10 +2008,11 @@ export default function StudioPage(p: StudioProps) {
                   autoFocus
                   placeholder={creatingItem.type === 'file' ? 'filename.js' : 'folder-name'}
                   onKeyDown={e => {
-                    if (e.key === 'Enter') e.currentTarget.blur()
-                    else if (e.key === 'Escape') setCreatingItem(null)
+                    if (e.key === 'Enter') { inlineEditCancelRef.current = false; e.currentTarget.blur() }
+                    else if (e.key === 'Escape') { inlineEditCancelRef.current = true; setCreatingItem(null) }
                   }}
                   onBlur={e => {
+                    if (inlineEditCancelRef.current) { inlineEditCancelRef.current = false; setCreatingItem(null); return }
                     const val = e.currentTarget.value.trim()
                     const type = creatingItem.type
                     const parent = creatingItem.parentPath
@@ -1998,17 +2069,18 @@ export default function StudioPage(p: StudioProps) {
               autoFocus
               defaultValue={node.name}
               onKeyDown={e => {
-                if (e.key === 'Enter') e.currentTarget.blur()
-                else if (e.key === 'Escape') setRenamingItem(null)
+                if (e.key === 'Enter') { inlineEditCancelRef.current = false; e.currentTarget.blur() }
+                else if (e.key === 'Escape') { inlineEditCancelRef.current = true; setRenamingItem(null) }
               }}
               onBlur={e => {
+                if (inlineEditCancelRef.current) { inlineEditCancelRef.current = false; setRenamingItem(null); return }
                 const val = e.currentTarget.value.trim()
                 setRenamingItem(null)
                 if (val && val !== node.name && p.renameProjectFile) {
                   const parent = node.path.includes('/') ? node.path.slice(0, node.path.lastIndexOf('/')) : ''
                   const newFilePath = parent ? `${parent}/${val}` : val
                   setProcessingPath(node.path)
-                  Promise.resolve(p.renameProjectFile(node.path, newFilePath)).finally(() => setProcessingPath(null))
+                  Promise.resolve(p.renameProjectFile(node.path, newFilePath)).catch(() => {}).finally(() => setProcessingPath(null))
                 }
               }}
               onClick={e => e.stopPropagation()}
@@ -2119,7 +2191,7 @@ export default function StudioPage(p: StudioProps) {
     const time = new Date().toLocaleTimeString()
     const newLogs: TerminalLogEntry[] = [
       ...termHistory,
-      { id: Date.now().toString(), type: 'input', text: `yulya-shell:~$ ${raw}`, time }
+      { id: nextTermId('in'), type: 'input', text: `yulya-shell:~$ ${raw}`, time }
     ]
 
     setHistoryCmds(prev => [raw, ...prev])
@@ -2134,7 +2206,7 @@ export default function StudioPage(p: StudioProps) {
 
     if (cmd === 'help') {
       newLogs.push({
-        id: (Date.now() + 1).toString(),
+        id: nextTermId('out'),
         type: 'output',
         text: 'Commands:\n  help        Display help\n  clear       Clear screen\n  ls          List project files\n  status      Display project status\n  reload      Refresh game preview\n  <js code>   Evaluate any JavaScript expression',
         time
@@ -2142,14 +2214,14 @@ export default function StudioPage(p: StudioProps) {
     } else if (cmd === 'ls' || cmd === 'dir') {
       const fileList = p.tree.map(f => `  ${f.name} (${f.language || 'asset'})`).join('\n')
       newLogs.push({
-        id: (Date.now() + 1).toString(),
+        id: nextTermId('out'),
         type: 'output',
         text: fileList ? `Project Files (${p.tree.length}):\n${fileList}` : 'No files in project.',
         time
       })
     } else if (cmd === 'status') {
       newLogs.push({
-        id: (Date.now() + 1).toString(),
+        id: nextTermId('out'),
         type: 'output',
         text: `Project: ${p.currentGame?.title} (${p.currentGame?.id})\nVisibility: ${p.currentGame?.visibility}\nActive File: ${p.activeFile}`,
         time
@@ -2157,7 +2229,7 @@ export default function StudioPage(p: StudioProps) {
     } else if (cmd === 'reload') {
       p.setPreviewKey(k => k + 1)
       newLogs.push({
-        id: (Date.now() + 1).toString(),
+        id: nextTermId('out'),
         type: 'output',
         text: 'Preview reloaded.',
         time
@@ -2166,13 +2238,13 @@ export default function StudioPage(p: StudioProps) {
       // Evaluate strictly inside the sandboxed preview iframe, NEVER in the parent IDE window (SEC-09)
       if (!previewIframeRef.current?.contentWindow) {
         newLogs.push({
-          id: (Date.now() + 1).toString(),
+          id: nextTermId('err'),
           type: 'error',
           text: 'Preview panel must be open to evaluate JavaScript inside the sandbox.',
           time
         })
       } else {
-        postToPreview({ type: 'yulya:eval-code', evalId: Date.now().toString(), code: raw })
+        postToPreview({ type: 'yulya:eval-code', evalId: nextTermId('eval'), code: raw })
       }
     }
 
@@ -2285,18 +2357,16 @@ export default function StudioPage(p: StudioProps) {
     }
   }
 
-  // Close an editor tab
+  // Close an editor tab (pure state updater — compute next active file outside setOpenFiles)
   const closeFileTab = (e: React.MouseEvent, fileName: string) => {
     e.stopPropagation()
-    p.setOpenFiles(prev => {
-      const next = prev.filter(f => f !== fileName)
-      if (p.activeFile === fileName) {
-        const idx = prev.indexOf(fileName)
-        const nextActive = next[Math.max(0, idx - 1)] || next[0] || ''
-        p.setActiveFile(nextActive)
-      }
-      return next
-    })
+    const next = p.openFiles.filter(f => f !== fileName)
+    p.setOpenFiles(next)
+    if (p.activeFile === fileName) {
+      const idx = p.openFiles.indexOf(fileName)
+      const nextActive = next[Math.max(0, idx - 1)] || next[0] || ''
+      p.setActiveFile(nextActive)
+    }
   }
 
   return (
@@ -2428,7 +2498,7 @@ export default function StudioPage(p: StudioProps) {
                 onClose={() => setIdeProfileMenuOpen(null)}
                 onGoProfile={() => p.setPage('profile')}
                 onOpenSettings={() => p.setModal('api-key')}
-                onOpenArcade={() => window.open('/arcade', '_blank')}
+                onOpenArcade={() => window.open('/arcade', '_blank', 'noopener,noreferrer')}
                 onOpenDocs={() => p.setPage('docs')}
                 onDownloadZip={p.onDownloadZip}
                 onNotify={p.notify}
@@ -2554,7 +2624,7 @@ export default function StudioPage(p: StudioProps) {
                   onClose={() => setIdeProfileMenuOpen(null)}
                   onGoProfile={() => p.setPage('profile')}
                   onOpenSettings={() => p.setModal('api-key')}
-                  onOpenArcade={() => window.open('/arcade', '_blank')}
+                  onOpenArcade={() => window.open('/arcade', '_blank', 'noopener,noreferrer')}
                   onOpenDocs={() => p.setPage('docs')}
                   onDownloadZip={p.onDownloadZip}
                   onNotify={p.notify}
@@ -3170,6 +3240,7 @@ export default function StudioPage(p: StudioProps) {
                                 title="Send error to Copilot for instant fix"
                                 onClick={() => {
                                   setAiChatOpen(true)
+                                  setMobileTab('chat')
                                   p.setChat(`Fix this runtime error cleanly:\n${entry.text}`)
                                   p.notify('Error attached to Copilot prompt — press Enter to fix!')
                                 }}
@@ -3390,7 +3461,7 @@ export default function StudioPage(p: StudioProps) {
                 {useLocalFallbackPreview && p.previewUrl && (
                   <button
                     className="copy-url-btn"
-                    onClick={() => { setUseLocalFallbackPreview(false); void p.onRefreshPreviewToken?.() }}
+                    onClick={() => { remoteRetryRef.current = false; setUseLocalFallbackPreview(false); void p.onRefreshPreviewToken?.() }}
                     title="Reconnect remote play.yulya.me preview"
                     style={{ marginRight: 4, fontSize: 10, padding: '0 6px', width: 'auto' }}
                   >
@@ -3445,7 +3516,9 @@ export default function StudioPage(p: StudioProps) {
                           className="preview-crash-fix-btn"
                           onClick={() => {
                             setAiChatOpen(true)
+                            setMobileTab('chat')
                             p.setChat(`Fix this runtime error in the live preview and verify it renders cleanly:\n${previewCrashError}`)
+                            p.notify('Runtime error loaded in Copilot — press Enter to fix!')
                           }}
                         >
                           Fix with AI
@@ -3628,10 +3701,10 @@ export default function StudioPage(p: StudioProps) {
               <div className="copilot-title-group">
                 <Sparkles size={14} className="copilot-icon" />
                 <span className="copilot-title">COPILOT</span>
-                <span className="copilot-model-badge" title={p.selectedModel || 'Gemini'}>
+                <span className="copilot-model-badge" title={p.selectedModel || 'Copilot'}>
                   {p.isAntigravityMode
                     ? `✦ Antigravity (${p.selectedModel ? p.selectedModel.replace('models/', '').replace('antigravity-', '') : 'auto'})`
-                    : (p.selectedModel ? p.selectedModel.replace('models/', '') : 'Gemini')}
+                    : (p.selectedModel ? p.selectedModel.replace('models/', '') : 'Copilot')}
                 </span>
               </div>
 
@@ -3720,14 +3793,29 @@ export default function StudioPage(p: StudioProps) {
                       <code>/fix</code>
                       <span>Fix bugs</span>
                     </button>
-                    <button onClick={() => p.setChat('Generate a custom pixel-art hero sprite with Nano Banana and wire it into the game')}>
-                      <code>/sprite</code>
-                      <span>Nano Banana art</span>
-                    </button>
-                    <button onClick={() => p.setChat('Generate an energetic arcade voice line ("READY, GO!") using Gemini TTS and play it on start')}>
-                      <code>/voice</code>
-                      <span>Gemini TTS voice</span>
-                    </button>
+                    {p.user?.connected_providers?.gemini !== false ? (
+                      <>
+                        <button onClick={() => p.setChat('Generate a custom transparent hero sprite with Nano Banana 3 and wire it into the game')}>
+                          <code>/sprite</code>
+                          <span>Nano Banana art</span>
+                        </button>
+                        <button onClick={() => p.setChat('Generate an energetic arcade voice line ("READY, GO!") using Gemini TTS and play it on start')}>
+                          <code>/voice</code>
+                          <span>Gemini TTS voice</span>
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button onClick={() => p.setChat('Craft a crisp custom SVG hero sprite + layered Canvas 2D VFX and wire them into the game')}>
+                          <code>/sprite</code>
+                          <span>SVG / Canvas art</span>
+                        </button>
+                        <button onClick={() => p.setChat('Synthesize juicy Web Audio API sound effects (jump, coin, hit, game over) and wire them into the game')}>
+                          <code>/sfx</code>
+                          <span>Web Audio SFX</span>
+                        </button>
+                      </>
+                    )}
                     <button onClick={() => p.setChat('Add responsive touch controls and mobile layout polish')}>
                       <code>/touch</code>
                       <span>Mobile controls</span>
@@ -3759,7 +3847,7 @@ export default function StudioPage(p: StudioProps) {
                           <span className="bubble-name">{isAntigravity ? 'Antigravity Agent' : 'Copilot'}</span>
                           {msg.time && (
                             <span className="bubble-timestamp">
-                              {new Date(msg.time * 1000 > 1e12 ? msg.time : msg.time * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                              {new Date(msg.time > 1e12 ? msg.time : msg.time * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                             </span>
                           )}
                         </>
@@ -3767,7 +3855,7 @@ export default function StudioPage(p: StudioProps) {
                         <>
                           {msg.time && (
                             <span className="bubble-timestamp">
-                              {new Date(msg.time * 1000 > 1e12 ? msg.time : msg.time * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                              {new Date(msg.time > 1e12 ? msg.time : msg.time * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                             </span>
                           )}
                           <span className="bubble-name">{p.user?.username ?? 'You'}</span>
@@ -3878,31 +3966,34 @@ export default function StudioPage(p: StudioProps) {
                     {/* Inline Generated Images (Nano Banana), Captured Previews & TTS Audio Players */}
                     {!isUser && msg.media && msg.media.length > 0 && (
                       <div className="chat-media-gallery">
-                        {msg.media.map((item, mIdx) => (
-                          item.kind === 'audio' ? (
+                        {msg.media.map((item, mIdx) => {
+                          if (!isSafeMediaUrl(item.url)) return null
+                          const resolvedMediaUrl = resolveApiUrl(item.url)
+                          const badgeLabel = item.kind === 'vision' ? 'Vision' : (item.path === 'Arcade Cover' ? 'Arcade Cover' : 'Nano Banana')
+                          return item.kind === 'audio' ? (
                             <div key={mIdx} className="chat-audio-card">
                               <div className="chat-audio-header">
                                 <Volume2 size={13} className="chat-audio-icon" />
                                 <span className="chat-media-path" title={item.path}>{item.path}</span>
-                                <a href={item.url} download={item.path.split('/').pop() || 'voice.wav'} className="chat-media-dl" title="Download WAV">
+                                <a href={resolvedMediaUrl} download={item.path.split('/').pop() || 'voice.wav'} className="chat-media-dl" title="Download WAV">
                                   <Download size={12} />
                                 </a>
                               </div>
                               {item.caption && <div className="chat-media-caption">{item.caption}</div>}
-                              <audio controls preload="metadata" src={item.url} className="chat-audio-player" />
+                              <audio controls preload="metadata" src={resolvedMediaUrl} className="chat-audio-player" />
                             </div>
                           ) : (
                             <div key={mIdx} className={`chat-image-card ${item.kind === 'vision' ? 'is-vision' : ''}`}>
                               <button
                                 type="button"
                                 className="chat-image-preview-btn"
-                                onClick={() => setChatLightboxUrl(item.url)}
+                                onClick={() => setChatLightboxUrl(resolvedMediaUrl)}
                                 title="Click to view full size"
                               >
-                                <img src={item.url} alt={item.caption || item.path} loading="lazy" />
+                                <img src={resolvedMediaUrl} alt={item.caption || item.path} loading="lazy" />
                               </button>
                               <div className="chat-image-meta">
-                                <span className="chat-media-badge">{item.kind === 'vision' ? 'Vision' : 'Nano Banana'}</span>
+                                <span className="chat-media-badge">{badgeLabel}</span>
                                 <span className="chat-media-path" title={item.path}>{item.path}</span>
                                 {item.kind !== 'vision' && item.path !== 'Arcade Cover' && (
                                   <button
@@ -3917,7 +4008,7 @@ export default function StudioPage(p: StudioProps) {
                               </div>
                             </div>
                           )
-                        ))}
+                        })}
                       </div>
                     )}
 
@@ -3939,7 +4030,7 @@ export default function StudioPage(p: StudioProps) {
                         )}
                         {msg.grounding.sources && msg.grounding.sources.length > 0 && (
                           <div className="grounding-sources-list">
-                            {msg.grounding.sources.map((src, sIdx) => (
+                            {msg.grounding.sources.filter((src) => isSafeHttpUrl(src.url)).map((src, sIdx) => (
                               <a
                                 key={sIdx}
                                 href={src.url}
@@ -4249,7 +4340,9 @@ export default function StudioPage(p: StudioProps) {
                       }
                     }}
                     placeholder={p.isAntigravityMode
-                      ? "Ask Antigravity… paste/drop images, request Nano Banana art or TTS voice"
+                      ? (p.user?.connected_providers?.gemini === false
+                        ? "Ask Antigravity (Claude)… paste/drop screenshots, build SVG/Canvas games & Web Audio SFX"
+                        : "Ask Antigravity… paste/drop images, request Nano Banana art or TTS voice")
                       : "Chat with Copilot… paste images, ask for sprites/audio or code changes"}
                     rows={2}
                   />
@@ -4260,7 +4353,7 @@ export default function StudioPage(p: StudioProps) {
                       <button
                         type="button"
                         className="vsc-chat-send-btn stop"
-                        onClick={p.stopAiGeneration}
+                        onClick={() => { inputQueueTokenRef.current += 1; p.stopAiGeneration?.() }}
                         title="Stop generation"
                       >
                         <Square size={8} fill="currentColor" />
@@ -4269,9 +4362,9 @@ export default function StudioPage(p: StudioProps) {
                       <button
                         type="button"
                         className="vsc-chat-send-btn"
-                        disabled={(!p.chat.trim() && pendingChatImages.length === 0 && !screenShareActive) || !p.selectedModel}
-                        onClick={handleSendChat}
-                        title="Send message (Enter)"
+                        disabled={(!p.chat.trim() && pendingChatImages.length === 0 && !(screenShareActive && sharedGameFrame?.dataUrl)) || (Boolean(p.user?.has_api_key) && !p.selectedModel)}
+                        onClick={() => void handleSendChat()}
+                        title={!p.user?.has_api_key ? 'Connect Gemini or Claude key to send' : 'Send message (Enter)'}
                       >
                         <ArrowUp size={12} strokeWidth={2.2} />
                       </button>
@@ -4342,28 +4435,17 @@ export default function StudioPage(p: StudioProps) {
                   </div>
 
                   <div className="vsc-toolbar-row vsc-toolbar-row-model">
-                    {/* AI Model Selector (Automatically displays ALL live Gemini & Anthropic Claude chat models) */}
-                    <div className="vsc-chat-model-wrapper" title="Select any live Google Gemini or Anthropic Claude model">
-                      <Sparkles size={10} className="vsc-model-icon" />
-                      <select
-                        className="vsc-chat-model-select"
-                        value={p.selectedModel}
-                        onChange={e => {
-                          if (e.target.value === 'connect-key') {
-                            p.setModal('api-key')
-                          } else {
-                            p.setSelectedModel(e.target.value)
-                          }
-                        }}
-                        onClick={() => {
-                          if (!p.models.length) {
-                            p.setModal('api-key')
-                          }
-                        }}
-                        aria-label="AI Model"
-                      >
-                        {p.models.length ? (
-                          (() => {
+                    {/* AI Model Selector (or accessible Connect Key button when 0 keys are connected!) */}
+                    {p.user?.has_api_key && p.models.length > 0 ? (
+                      <div className="vsc-chat-model-wrapper" title="Select any live Google Gemini or Anthropic Claude model">
+                        <Sparkles size={10} className="vsc-model-icon" />
+                        <select
+                          className="vsc-chat-model-select"
+                          value={p.selectedModel}
+                          onChange={e => p.setSelectedModel(e.target.value)}
+                          aria-label="AI Model"
+                        >
+                          {(() => {
                             const dynamicModels = p.models.filter((m) => m.dynamic)
                             const geminiModels = p.models.filter((m) => !m.dynamic && (m.provider === 'gemini' || (!m.provider && !m.id.toLowerCase().startsWith('claude-'))))
                             const claudeModels = p.models.filter((m) => !m.dynamic && (m.provider === 'anthropic' || m.id.toLowerCase().startsWith('claude-')))
@@ -4401,19 +4483,28 @@ export default function StudioPage(p: StudioProps) {
                                 )}
                               </>
                             )
-                          })()
-                        ) : (
-                          <option value="connect-key">Connect AI Key (Gemini / Claude)</option>
-                        )}
-                      </select>
-                      <ChevronDown size={9} className="vsc-model-chevron" />
-                    </div>
+                          })()}
+                        </select>
+                        <ChevronDown size={9} className="vsc-model-chevron" />
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="vsc-chat-pill-btn"
+                        onClick={() => p.setModal('api-key')}
+                        title="Connect a Google Gemini or Anthropic Claude API key"
+                        style={{ flex: 1, justifyContent: 'center', gap: 5 }}
+                      >
+                        <Sparkles size={10} />
+                        <span>Connect AI Key (Gemini / Claude)</span>
+                      </button>
+                    )}
                     {p.onRefreshModels && p.user?.has_api_key && (
                       <button
                         type="button"
                         className="vsc-chat-pill-btn"
                         onClick={() => void p.onRefreshModels?.()}
-                        title="Refresh live chat models from your Google Gemini API key"
+                        title="Refresh live chat models from connected AI provider(s)"
                         aria-label="Refresh live chat models"
                         style={{ padding: '3px 6px', flexShrink: 0 }}
                       >
@@ -4513,37 +4604,21 @@ export default function StudioPage(p: StudioProps) {
             <span>Ln {cursorPos.line}, Col {cursorPos.col}</span>
           </button>
 
-          <button
-            type="button"
-            className="vsc-footer-item vsc-footer-hide-mobile"
-            title="Indentation: 2 spaces"
-          >
+          <span className="vsc-footer-item vsc-footer-hide-mobile" title="Indentation: 2 spaces">
             <span>Spaces: 2</span>
-          </button>
+          </span>
 
-          <button
-            type="button"
-            className="vsc-footer-item vsc-footer-hide-mobile"
-            title="File Encoding"
-          >
+          <span className="vsc-footer-item vsc-footer-hide-mobile" title="File Encoding">
             <span>UTF-8</span>
-          </button>
+          </span>
 
-          <button
-            type="button"
-            className="vsc-footer-item vsc-footer-hide-mobile"
-            title="End of Line Sequence"
-          >
+          <span className="vsc-footer-item vsc-footer-hide-mobile" title="End of Line Sequence">
             <span>LF</span>
-          </button>
+          </span>
 
-          <button
-            type="button"
-            className="vsc-footer-item vsc-footer-hide-mobile"
-            title={`Language Mode: ${activeLangLabel}`}
-          >
+          <span className="vsc-footer-item vsc-footer-hide-mobile" title={`Language Mode: ${activeLangLabel}`}>
             <span>{activeLangLabel}</span>
-          </button>
+          </span>
 
           <button
             type="button"
@@ -4813,72 +4888,81 @@ export default function StudioPage(p: StudioProps) {
                 <span className="waterfall-count">{customWaterfall.length} model{customWaterfall.length === 1 ? '' : 's'}</span>
               </div>
               <div className="waterfall-list">
-                {customWaterfall.map((modName, idx) => (
-                  <div key={`${modName}-${idx}`} className="waterfall-item-row">
-                    <span className="waterfall-alias-tag">M{idx + 1}</span>
-                    <span className="waterfall-model-name">
-                      {modName}{' '}
-                      <small style={{ opacity: 0.65, fontSize: 10 }}>
-                        ({modName.toLowerCase().startsWith('claude-') || modName.toLowerCase().startsWith('anthropic:') ? 'Claude' : 'Gemini'})
-                      </small>
-                    </span>
-                    <div className="waterfall-item-actions">
-                      <button
-                        type="button"
-                        className="wf-action-btn"
-                        title="Move Up"
-                        disabled={idx === 0}
-                        onClick={() => {
-                          if (idx === 0) return
-                          const next = [...customWaterfall]
-                          const temp = next[idx - 1]
-                          next[idx - 1] = next[idx]
-                          next[idx] = temp
-                          setCustomWaterfall(next)
-                        }}
-                      >
-                        ▲
-                      </button>
-                      <button
-                        type="button"
-                        className="wf-action-btn"
-                        title="Move Down"
-                        disabled={idx === customWaterfall.length - 1}
-                        onClick={() => {
-                          if (idx === customWaterfall.length - 1) return
-                          const next = [...customWaterfall]
-                          const temp = next[idx + 1]
-                          next[idx + 1] = next[idx]
-                          next[idx] = temp
-                          setCustomWaterfall(next)
-                        }}
-                      >
-                        ▼
-                      </button>
-                      <button
-                        type="button"
-                        className="wf-action-btn delete"
-                        title="Remove from Waterfall"
-                        disabled={customWaterfall.length <= 1}
-                        onClick={() => {
-                          if (customWaterfall.length <= 1) return
-                          setCustomWaterfall(customWaterfall.filter((_, i) => i !== idx))
-                        }}
-                      >
-                        ✕
-                      </button>
+                {customWaterfall.map((modName, idx) => {
+                  const isClaudeMod = modName.toLowerCase().startsWith('claude-') || modName.toLowerCase().startsWith('anthropic:')
+                  const provConnected = isClaudeMod ? Boolean(p.user?.connected_providers?.anthropic) : Boolean(p.user?.connected_providers?.gemini)
+                  return (
+                    <div key={`${modName}-${idx}`} className="waterfall-item-row">
+                      <span className="waterfall-alias-tag">M{idx + 1}</span>
+                      <span className="waterfall-model-name">
+                        {modName}{' '}
+                        <small style={{ opacity: 0.65, fontSize: 10 }}>
+                          ({isClaudeMod ? 'Claude' : 'Gemini'})
+                        </small>
+                        {!provConnected && (
+                          <small style={{ marginLeft: 6, color: '#fbbf24', fontSize: 10, fontWeight: 600 }}>
+                            · Disconnected
+                          </small>
+                        )}
+                      </span>
+                      <div className="waterfall-item-actions">
+                        <button
+                          type="button"
+                          className="wf-action-btn"
+                          title="Move Up"
+                          disabled={idx === 0}
+                          onClick={() => {
+                            if (idx === 0) return
+                            const next = [...customWaterfall]
+                            const temp = next[idx - 1]
+                            next[idx - 1] = next[idx]
+                            next[idx] = temp
+                            setCustomWaterfall(next)
+                          }}
+                        >
+                          ▲
+                        </button>
+                        <button
+                          type="button"
+                          className="wf-action-btn"
+                          title="Move Down"
+                          disabled={idx === customWaterfall.length - 1}
+                          onClick={() => {
+                            if (idx === customWaterfall.length - 1) return
+                            const next = [...customWaterfall]
+                            const temp = next[idx + 1]
+                            next[idx + 1] = next[idx]
+                            next[idx] = temp
+                            setCustomWaterfall(next)
+                          }}
+                        >
+                          ▼
+                        </button>
+                        <button
+                          type="button"
+                          className="wf-action-btn delete"
+                          title="Remove from Waterfall"
+                          disabled={customWaterfall.length <= 1}
+                          onClick={() => {
+                            if (customWaterfall.length <= 1) return
+                            setCustomWaterfall(customWaterfall.filter((_, i) => i !== idx))
+                          }}
+                        >
+                          ✕
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  )
+                })}
               </div>
             </div>
 
             <div className="waterfall-add-section">
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
                 <label className="wf-add-label" style={{ marginBottom: 0 }}>
-                  Add Fallback Model ({p.models.filter(m => !m.dynamic).length} live chat models)
+                  Add Fallback Model ({p.models.filter(m => !m.dynamic).length} live chat models · max 15)
                 </label>
-                {p.onRefreshModels && (
+                {p.onRefreshModels && p.user?.has_api_key && (
                   <button
                     type="button"
                     className="button button-outline button-small"
@@ -4894,10 +4978,15 @@ export default function StudioPage(p: StudioProps) {
                   className="wf-select-model"
                   value={selectedNewFallback}
                   onChange={e => setSelectedNewFallback(e.target.value)}
+                  disabled={customWaterfall.length >= 15}
                 >
-                  <option value="">-- Select model to add --</option>
+                  <option value="">{customWaterfall.length >= 15 ? '-- Maximum 15 models reached --' : '-- Select model to add --'}</option>
                   {p.models
-                    .filter(m => !m.dynamic && !customWaterfall.includes(m.id.replace('models/', '')))
+                    .filter(m => {
+                      if (m.dynamic) return false
+                      const normCandidate = normalizeWaterfallId(m.id)
+                      return !customWaterfall.some(existing => normalizeWaterfallId(existing) === normCandidate)
+                    })
                     .map(m => {
                       const provTag = m.provider === 'anthropic' || m.id.toLowerCase().startsWith('claude-') ? 'Claude' : 'Gemini'
                       const cleanId = m.id.replace('models/', '')
@@ -4912,9 +5001,11 @@ export default function StudioPage(p: StudioProps) {
                 <button
                   type="button"
                   className="button button-outline button-small wf-add-btn"
-                  disabled={!selectedNewFallback || customWaterfall.includes(selectedNewFallback)}
+                  disabled={!selectedNewFallback || customWaterfall.length >= 15 || customWaterfall.some(existing => normalizeWaterfallId(existing) === normalizeWaterfallId(selectedNewFallback))}
                   onClick={() => {
-                    if (!selectedNewFallback || customWaterfall.includes(selectedNewFallback)) return
+                    if (!selectedNewFallback || customWaterfall.length >= 15) return
+                    const normSel = normalizeWaterfallId(selectedNewFallback)
+                    if (customWaterfall.some(existing => normalizeWaterfallId(existing) === normSel)) return
                     setCustomWaterfall(prev => [...prev, selectedNewFallback])
                     setSelectedNewFallback('')
                   }}
@@ -4943,6 +5034,8 @@ export default function StudioPage(p: StudioProps) {
                       await p.updateWaterfall(customWaterfall)
                     }
                     setWaterfallModalOpen(false)
+                  } catch {
+                    // Error toast already emitted by updateWaterfall
                   } finally {
                     setIsSavingWaterfall(false)
                   }
@@ -5126,7 +5219,7 @@ function IdeProfileMenu({
           <Settings2 size={15} />
           <div className="vsc-popover-item-text">
             <span>AI Keys &amp; Models</span>
-            <small>Configure Gemini / Claude keys &amp; waterfall</small>
+            <small>Connect &amp; manage Google Gemini &amp; Anthropic Claude keys</small>
           </div>
         </button>
 

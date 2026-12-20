@@ -13,8 +13,10 @@ type PlayGamePageProps = {
   username: string
   slug: string
   user: User | null
+  hasKey: boolean
   playOrigin: string
   setPage: (page: Page) => void
+  onOpenKeyModal: () => void
   onOpenCreatorProfile: (username: string) => void
   onOpenRemixedProject: (project: Record<string, unknown>) => void
   notify: (msg: string) => void
@@ -24,8 +26,10 @@ export default function PlayGamePage({
   username,
   slug,
   user,
+  hasKey,
   playOrigin,
   setPage,
+  onOpenKeyModal,
   onOpenCreatorProfile,
   onOpenRemixedProject,
   notify,
@@ -105,7 +109,8 @@ export default function PlayGamePage({
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== resolvedPlayOrigin) return
-      if (iframeRef.current && event.source !== iframeRef.current.contentWindow) return
+      const win = iframeRef.current?.contentWindow
+      if (!win || event.source !== win) return
       const data = event.data
       if (!data || typeof data !== 'object') return
       if (data.type === 'yulya:submit-score' && typeof data.score === 'number' && Number.isFinite(data.score)) {
@@ -171,13 +176,20 @@ export default function PlayGamePage({
       setPage('login')
       return
     }
+    if (!hasKey) {
+      notify('Connect a Gemini or Anthropic Claude API key to remix projects')
+      onOpenKeyModal()
+      return
+    }
     setRemixing(true)
     try {
       const res = await remixPublicGame(username, slug)
       notify('Remixed into your Studio workspace!')
       onOpenRemixedProject(res.project)
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Could not remix project')
+      const msg = err instanceof Error ? err.message : 'Could not remix project'
+      notify(msg)
+      if (/api key|428|connect/i.test(msg)) onOpenKeyModal()
     } finally {
       setRemixing(false)
     }
@@ -340,6 +352,7 @@ export default function PlayGamePage({
               src={iframeSrc}
               sandbox="allow-scripts allow-same-origin allow-pointer-lock allow-forms"
               allow="fullscreen; gamepad"
+              referrerPolicy="no-referrer"
               className="pg-iframe"
             />
           </div>
@@ -533,7 +546,7 @@ export default function PlayGamePage({
                 <span>yulya<span className="lp-brand-light">studio</span></span>
               </a>
               <p className="lp-footer-tagline">
-                Browser-native game IDE, multimodal Gemini copilot, and isolated online arcade.
+                Browser-native game IDE, multi-AI Gemini &amp; Claude copilot, and isolated online arcade.
               </p>
               <div className="lp-footer-pills">
                 <a href="mailto:support@yulya.me" className="lp-footer-pill">

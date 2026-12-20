@@ -14,6 +14,8 @@ export type Game = {
   likes_count?: number
   play_url?: string
   share_url?: string
+  created_at?: number
+  updated_at?: number
 }
 
 export type FileEntry = { name: string; kind: 'file' | 'folder'; language?: string }

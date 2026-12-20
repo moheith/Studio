@@ -7,10 +7,11 @@ import {
   X, Zap,
 } from 'lucide-react'
 import {
-  api, deleteFile, downloadProjectZip, getFile, renameProjectFileApi, saveFile,
-  saveProjectThumbnail, seedFileEtag, setCsrfToken, streamSse, trackGamePlay,
-  updateProjectDetails, uploadAsset
+  api, clearProjectEtags, deleteFile, deleteFileEtag, downloadProjectZip, getFile,
+  renameProjectFileApi, resolveApiUrl, saveFile, saveProjectThumbnail, seedFileEtag,
+  setCsrfToken, streamSse, trackGamePlay, updateProjectDetails, uploadAsset
 } from './api'
+import { projectNeedsTranspile } from './lib/esbuildBundler'
 import LoginPage from './pages/LoginPage'
 import RegisterPage from './pages/RegisterPage'
 import VerifyEmailPage from './pages/VerifyEmailPage'
@@ -31,9 +32,18 @@ import ProfileMenu from './components/ProfileMenu'
 import type { AiModelOption, ChatMessage, ChatToolAction, ConnectedProviders, FileEntry, Game, Page, User } from './types'
 
 const Hero3DCanvas = lazy(() => import('./components/Hero3DCanvas'))
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
 function projectToGame(value: Record<string, unknown>): Game {
   const id = String(value.slug ?? value.id ?? 'project')
   const username = String(value.username ?? 'creator')
+  const rawThumb = value.thumbnail_url ?? value.thumbnail
   return {
     id,
     projectId: String(value.id ?? ''),
@@ -45,11 +55,13 @@ function projectToGame(value: Record<string, unknown>): Game {
     plays: String(value.plays ?? 0),
     description: String(value.description ?? 'A game made in Yulya Studio.'),
     visibility: value.visibility === 'public' ? 'public' : 'private',
-    thumbnail: value.thumbnail ? String(value.thumbnail) : undefined,
+    thumbnail: rawThumb ? resolveApiUrl(String(rawThumb)) : undefined,
     allow_remix: Boolean(value.allow_remix),
     likes_count: Number(value.likes_count ?? 0),
     play_url: value.play_url ? String(value.play_url) : undefined,
     share_url: value.share_url ? String(value.share_url) : undefined,
+    created_at: typeof value.created_at === 'number' ? value.created_at : undefined,
+    updated_at: typeof value.updated_at === 'number' ? value.updated_at : undefined,
   }
 }
 function publicGameUrl(username: string, slug: string) {
@@ -75,7 +87,9 @@ function inferMonacoLanguage(path: string): string {
 
 const RESERVED_TOP_ROUTES = new Set([
   'api', 'arcade', 'templates', 'settings', 'docs', 'terms', 'privacy',
-  'login', 'register', 'verify-email', 'setup-profile', 'profile', 'studio', 'not-found',
+  'login', 'register', 'verify-email', 'reset-password', 'setup-profile',
+  'profile', 'studio', 'not-found', 'auth', 'assets', 'static', 'play',
+  'og', 'admin', 'health', 'legal',
 ])
 
 function editorPath(username: string, slug: string) {
@@ -83,7 +97,7 @@ function editorPath(username: string, slug: string) {
 }
 
 function editorRoute() {
-  const parts = window.location.pathname.split('/').filter(Boolean).map(decodeURIComponent)
+  const parts = window.location.pathname.split('/').filter(Boolean).map(safeDecodeURIComponent)
   return parts.length === 3 && parts[2] === 'edit' ? { username: parts[0].toLowerCase(), slug: parts[1].toLowerCase() } : null
 }
 
@@ -167,13 +181,10 @@ export default function App() {
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([])
   const [modal, setModal] = useState<'new-project' | 'api-key' | 'new-file' | 'game' | null>(null)
   const [toast, setToast] = useState('')
-  const [apiKey, setApiKey] = useState('')
   const [hasKey, setHasKey] = useState(false)
   const [connectedProviders, setConnectedProviders] = useState<ConnectedProviders>({ gemini: false, anthropic: false })
-  const [models, setModels] = useState<AiModelOption[]>([
-    { id: 'antigravity-auto', display_name: '✦ Antigravity Auto (Best Model)', dynamic: true },
-  ])
-  const [selectedModel, setSelectedModel] = useState<string>(() => localStorage.getItem('yulya:selected-model') || 'antigravity-auto')
+  const [models, setModels] = useState<AiModelOption[]>([])
+  const [selectedModel, setSelectedModel] = useState<string>('')
   const [isAntigravityMode, setIsAntigravityMode] = useState<boolean>(true)
   const [aiMode, setAiMode] = useState<'build' | 'plan'>('build')
   const [playOrigin, setPlayOrigin] = useState<string>('')
@@ -195,6 +206,10 @@ export default function App() {
   const [aiStatusText, setAiStatusText] = useState('')
   const aiAbortController = useRef<AbortController | null>(null)
   const saveTimersRef = useRef<Map<string, number>>(new Map())
+  const fileEditRevRef = useRef<Map<string, number>>(new Map())
+  const loadProjectSeqRef = useRef(0)
+  const refreshModelsSeqRef = useRef(0)
+  const modelsLoadedOnceRef = useRef(false)
   const codeRef = useRef(code)
   codeRef.current = code
   const dirtyFilesRef = useRef(dirtyFiles)
@@ -209,30 +224,35 @@ export default function App() {
     saveTimersRef.current.clear()
   }
 
-  const flushDirtyFiles = async (projectIdOverride?: string) => {
+  const flushDirtyFiles = async (projectIdOverride?: string): Promise<boolean> => {
     const pid = projectIdOverride || currentProjectIdRef.current
-    if (!pid) return
+    if (!pid) return true
     const pendingPaths = Array.from(dirtyFilesRef.current)
     clearAllSaveTimers()
-    if (pendingPaths.length === 0) return
+    if (pendingPaths.length === 0) return true
     setSaveState('Saving…')
     let hadError = false
     for (const filePath of pendingPaths) {
       const content = codeRef.current[filePath]
       if (content === undefined) continue
+      const revKey = `${pid}:${filePath}`
+      const revAtStart = fileEditRevRef.current.get(revKey) ?? 0
       try {
         await saveFile(pid, filePath, content)
-        setDirtyFiles((prev) => {
-          const next = new Set(prev)
-          next.delete(filePath)
-          return next
-        })
+        if ((fileEditRevRef.current.get(revKey) ?? 0) === revAtStart) {
+          setDirtyFiles((prev) => {
+            const next = new Set(prev)
+            next.delete(filePath)
+            return next
+          })
+        }
       } catch (err) {
         hadError = true
         notify(err instanceof Error ? err.message : `Could not save ${filePath}`)
       }
     }
     setSaveState(hadError ? 'Save failed' : 'Saved')
+    return !hadError
   }
 
   const stopAiGeneration = () => {
@@ -240,7 +260,6 @@ export default function App() {
       aiAbortController.current.abort()
       aiAbortController.current = null
       setIsAiGenerating(false)
-      notify('AI generation cancelled')
     }
   }
 
@@ -264,9 +283,17 @@ export default function App() {
         ? `${currentGame.title} — Yulya Studio IDE & Game Engine`
         : 'Studio IDE — Next-Gen Web Game Engine'
     } else if (page === 'profile') {
-      document.title = user?.username
-        ? `@${user.username} — Creator Profile | Yulya Studio`
+      const routeU = safeDecodeURIComponent(window.location.pathname.split('/').filter(Boolean)[0] ?? '').replace(/^@/, '')
+      const displayHandle = (routeU && routeU !== 'profile') ? routeU : user?.username
+      document.title = displayHandle
+        ? `@${displayHandle} — Creator Profile | Yulya Studio`
         : 'My Studio Profile — Yulya Studio'
+    } else if (page === 'templates') {
+      document.title = 'Starter Game Templates — Yulya Studio'
+    } else if (page === 'settings') {
+      document.title = 'Account & Security — Yulya Studio'
+    } else if (page === 'docs') {
+      document.title = 'Documentation & Guides — Yulya Studio'
     } else if (page === 'terms') {
       document.title = 'Terms of Service & Conditions — Yulya Studio'
     } else if (page === 'privacy') {
@@ -275,6 +302,8 @@ export default function App() {
       document.title = 'Sign In — Yulya Studio Game Maker'
     } else if (page === 'register') {
       document.title = 'Create Account — Yulya Studio Game Maker'
+    } else if (page === 'not-found') {
+      document.title = 'Page Not Found — Yulya Studio'
     } else {
       document.title = 'Yulya Studio — Next-Gen Game Maker, Browser IDE & Online Arcade'
     }
@@ -282,7 +311,11 @@ export default function App() {
 
   const selectModelPersisted = (nextId: string) => {
     setSelectedModel(nextId)
-    if (nextId && nextId !== 'connect-key') localStorage.setItem('yulya:selected-model', nextId)
+    if (nextId && nextId !== 'connect-key') {
+      localStorage.setItem('yulya:selected-model', nextId)
+    } else {
+      localStorage.removeItem('yulya:selected-model')
+    }
   }
 
   const syncConnectedProvidersState = (nextMap: ConnectedProviders) => {
@@ -293,29 +326,40 @@ export default function App() {
   }
 
   const refreshModels = async (silent = true, preferredModel?: string) => {
+    const reqSeq = ++refreshModelsSeqRef.current
     try {
       const result = await api<{
         models: AiModelOption[]
+        connected?: boolean
         total_chat_models?: number
         connected_providers?: ConnectedProviders
       }>('/api/models')
+      if (reqSeq !== refreshModelsSeqRef.current) return
+      modelsLoadedOnceRef.current = true
       if (result.connected_providers) {
         syncConnectedProvidersState(result.connected_providers)
       }
       setModels(result.models)
       setSelectedModel((curr) => {
         const saved = preferredModel || curr || localStorage.getItem('yulya:selected-model') || ''
-        if (saved && result.models.some((m) => m.id === saved)) return saved
-        return result.models[0]?.id ?? ''
+        const resolved = (saved && result.models.some((m) => m.id === saved)) ? saved : (result.models[0]?.id ?? '')
+        if (resolved) localStorage.setItem('yulya:selected-model', resolved)
+        else localStorage.removeItem('yulya:selected-model')
+        return resolved
       })
       if (!silent) {
-        const provs: string[] = []
-        if (result.connected_providers?.gemini) provs.push('Gemini')
-        if (result.connected_providers?.anthropic) provs.push('Claude')
-        const provLabel = provs.length ? provs.join(' + ') : 'connected AI'
-        notify(`Synced ${result.total_chat_models ?? Math.max(0, result.models.length - 1)} live chat models from ${provLabel}`)
+        if (!result.connected || result.models.length === 0) {
+          notify('Connect a Gemini or Anthropic Claude API key first to sync live models')
+        } else {
+          const provs: string[] = []
+          if (result.connected_providers?.gemini) provs.push('Gemini')
+          if (result.connected_providers?.anthropic) provs.push('Claude')
+          const provLabel = provs.length ? provs.join(' + ') : 'connected AI'
+          notify(`Synced ${result.total_chat_models ?? Math.max(0, result.models.length - 1)} live chat models from ${provLabel}`)
+        }
       }
     } catch (err) {
+      if (reqSeq !== refreshModelsSeqRef.current) return
       if (!silent) notify(err instanceof Error ? err.message : 'Could not refresh AI models')
     }
   }
@@ -340,10 +384,16 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    if (page === 'studio' && hasKey) {
+    if (page === 'studio' && hasKey && !modelsLoadedOnceRef.current) {
       void refreshModels(true)
     }
   }, [page, hasKey])
+
+  useEffect(() => {
+    if (sessionReady && page === 'setup-profile' && !user) {
+      setPage('login')
+    }
+  }, [sessionReady, page, user])
 
   useEffect(() => {
     // Keep the old profile route as a compatible entry point, but expose the
@@ -372,8 +422,24 @@ export default function App() {
           window.clearTimeout(existingTimer)
           saveTimersRef.current.delete(activeFile)
         }
+        const savingPid = currentProjectId
+        const savingFile = activeFile
+        const revKey = `${savingPid}:${savingFile}`
+        const revAtStart = fileEditRevRef.current.get(revKey) ?? 0
         setSaveState('Saving…')
-        saveFile(currentProjectId, activeFile, code[activeFile]).then(() => { setSaveState('Saved'); setDirtyFiles(prev => { const next = new Set(prev); next.delete(activeFile); return next }); setPreviewKey(value => value + 1); setToast('Project saved') }).catch(error => { setSaveState('Save failed'); setToast(error instanceof Error ? error.message : 'Could not save project') })
+        saveFile(savingPid, savingFile, code[savingFile]).then(() => {
+          if (currentProjectIdRef.current !== savingPid) return
+          if ((fileEditRevRef.current.get(revKey) ?? 0) === revAtStart) {
+            setDirtyFiles((prev) => {
+              const next = new Set(prev)
+              next.delete(savingFile)
+              setSaveState(next.size === 0 ? 'Saved' : 'Unsaved')
+              return next
+            })
+          }
+          if (!projectNeedsTranspile(codeRef.current)) setPreviewKey((value) => value + 1)
+          setToast('Project saved')
+        }).catch(error => { setSaveState('Save failed'); setToast(error instanceof Error ? error.message : 'Could not save project') })
       }
       if (event.key === 'Escape') { setModal(null); setMobileNav(false) }
     }
@@ -392,12 +458,19 @@ export default function App() {
 
   const language = useMemo(() => inferMonacoLanguage(activeFile), [activeFile])
   const openStudio = async (game?: Game) => {
+    if (!user) { setPage('login'); setModal(null); return }
     if (game) { setCurrentGame(game); setCurrentProjectId('') }
     const project = game ?? currentGame
-    if (project && user?.username) setPage('studio', editorPath(user.username, project.id))
-    else setPage('studio')
+    if (project && user.username) {
+      setPage('studio', editorPath(user.username, project.id))
+      setModal(null)
+      if (game?.projectId) await loadProject(game.projectId, game)
+      return
+    }
     setModal(null)
-    if (game?.projectId) await loadProject(game.projectId, game)
+    if (!user.username) { setPage('setup-profile'); return }
+    setPage('profile', `/${encodeURIComponent(user.username)}`)
+    setModal('new-project')
   }
   const notify = (message: string) => setToast(message)
   const handleEditor = (value?: string) => {
@@ -405,6 +478,9 @@ export default function App() {
     const fileToSave = activeFile
     const projectToSave = currentProjectId
     if (!fileToSave) return
+    const revKey = `${projectToSave}:${fileToSave}`
+    const nextRev = (fileEditRevRef.current.get(revKey) ?? 0) + 1
+    fileEditRevRef.current.set(revKey, nextRev)
     setCode((previous) => ({ ...previous, [fileToSave]: content }))
     setDirtyFiles((prev) => new Set(prev).add(fileToSave))
     setSaveState('Unsaved')
@@ -414,16 +490,24 @@ export default function App() {
       saveTimersRef.current.delete(fileToSave)
       if (projectToSave && currentProjectIdRef.current === projectToSave) {
         saveFile(projectToSave, fileToSave, content).then(() => {
-          setDirtyFiles((prev) => {
-            const next = new Set(prev)
-            next.delete(fileToSave)
-            if (next.size === 0) setSaveState('Saved')
-            return next
-          })
-          setPreviewKey((v) => v + 1)
+          if (currentProjectIdRef.current !== projectToSave) return
+          if ((fileEditRevRef.current.get(revKey) ?? 0) === nextRev) {
+            setDirtyFiles((prev) => {
+              const next = new Set(prev)
+              next.delete(fileToSave)
+              if (next.size === 0) setSaveState('Saved')
+              return next
+            })
+          }
+          // Skip redundant iframe reload when esbuild-wasm already hot-compiles on code change
+          if (!projectNeedsTranspile(codeRef.current)) {
+            setPreviewKey((v) => v + 1)
+          }
         }).catch((error) => {
-          setSaveState('Save failed')
-          notify(error.message)
+          if (currentProjectIdRef.current === projectToSave) {
+            setSaveState('Save failed')
+            notify(error.message)
+          }
         })
       } else if (!projectToSave) {
         setSaveState('Local preview')
@@ -455,11 +539,12 @@ export default function App() {
       notify(error instanceof Error ? error.message : 'Could not create project')
     }
   }
-  const submitPrompt = async (attachedImages?: string[]) => {
+  const submitPrompt = async (attachedImages?: string[]): Promise<boolean> => {
     const cleanImgs = (attachedImages || []).filter((u) => typeof u === 'string' && u.startsWith('data:image/')).slice(0, 4)
-    if (!chat.trim() && cleanImgs.length === 0) return
-    if (!hasKey) { setModal('api-key'); notify('Connect a Google Gemini or Anthropic Claude API key to use AI Copilot'); return }
-    if (!selectedModel) { notify('Choose an available AI model first'); return }
+    if (!chat.trim() && cleanImgs.length === 0) return false
+    if (!hasKey) { setModal('api-key'); notify('Connect a Google Gemini or Anthropic Claude API key to use AI Copilot'); return false }
+    if (!selectedModel) { notify('Choose an available AI model first'); return false }
+    const activePid = currentProjectId
     const prompt = chat.trim() || 'Inspect the attached image(s) and help me with this.'
     setChat('')
     const userMsgId = Date.now().toString()
@@ -472,14 +557,15 @@ export default function App() {
       { id: userMsgId, role: 'user', text: prompt, images: cleanImgs.length ? cleanImgs : undefined, time: Date.now() },
       { id: aiMsgId, role: 'ai', text: 'Thinking…', time: Date.now(), tools: [], media: [], model: modelTag }
     ])
-    if (!currentProjectId) {
+    if (!activePid) {
       setChatMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, text: 'Studio AI: Open a project to start an AI coding session.' } : m))
-      return
+      return true
     }
     // Flush any pending unsaved edits before starting AI turn so debounced saves never race with AI tools
     if (dirtyFilesRef.current.size > 0) {
-      await flushDirtyFiles(currentProjectId)
+      await flushDirtyFiles(activePid)
     }
+    if (currentProjectIdRef.current !== activePid) return true
     const controller = new AbortController()
     aiAbortController.current = controller
     setIsAiGenerating(true)
@@ -491,7 +577,9 @@ export default function App() {
       if (activityTimer) window.clearTimeout(activityTimer)
       activityTimer = window.setTimeout(() => {
         controller.abort()
-        setChatMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, text: 'Studio AI: Request timed out after 5 minutes with no response from the model.' } : m))
+        if (currentProjectIdRef.current === activePid) {
+          setChatMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, text: 'Studio AI: Request timed out after 5 minutes with no response from the model.' } : m))
+        }
         notify('AI request timed out')
       }, 300 * 1000)
     }
@@ -502,9 +590,22 @@ export default function App() {
       let anyFileMutated = false
       const toolsUsed: Array<{ name: string; path: string }> = []
       const syncChangedFiles = async (paths: string[], deleted: string[]) => {
-        if (!currentProjectId) return
+        if (!activePid || currentProjectIdRef.current !== activePid) return
         if (deleted.length > 0) {
           const delSet = new Set(deleted)
+          for (const dp of delSet) {
+            deleteFileEtag(activePid, dp)
+            const tid = saveTimersRef.current.get(dp)
+            if (tid) {
+              window.clearTimeout(tid)
+              saveTimersRef.current.delete(dp)
+            }
+          }
+          setDirtyFiles(prev => {
+            const next = new Set(prev)
+            for (const dp of delSet) next.delete(dp)
+            return next
+          })
           setCode(prev => {
             const copy = { ...prev }
             for (const dp of delSet) delete copy[dp]
@@ -522,10 +623,11 @@ export default function App() {
           for (const pth of paths) {
             if (TEXT_FILE_EXT_RE.test(pth)) {
               try {
-                fetchedUpdates[pth] = (await getFile(currentProjectId, pth)).content
+                fetchedUpdates[pth] = (await getFile(activePid, pth)).content
               } catch {}
             }
           }
+          if (currentProjectIdRef.current !== activePid) return
           if (Object.keys(fetchedUpdates).length > 0) {
             setCode(prev => ({ ...prev, ...fetchedUpdates }))
           }
@@ -539,11 +641,12 @@ export default function App() {
         }
       }
       for await (const event of streamSse(
-        `/api/projects/${currentProjectId}/ai/stream`,
+        `/api/projects/${activePid}/ai/stream`,
         { prompt, model: selectedModel, antigravity: isAntigravityMode, waterfall: useWaterfall, mode: aiMode, images: cleanImgs },
         controller.signal,
         resetActivityTimer,
       )) {
+        if (currentProjectIdRef.current !== activePid) break
         resetActivityTimer()
         if (event.type === 'status' && event.data?.message) {
           setAiStatusText(String(event.data.message))
@@ -576,6 +679,18 @@ export default function App() {
         if (event.type === 'tool') {
           const actionName = event.data.name || 'write_file'
           const actionPath = String(event.data.path || '')
+          if (actionName === 'update_project_metadata' && event.data?.metadata) {
+            const metaPatch = event.data.metadata
+            setCurrentGame(prev => prev ? { ...prev, ...metaPatch } : prev)
+            setProjects(prev => prev.map(p => (p.projectId === activePid ? { ...p, ...metaPatch } : p)))
+            setGames(prev => prev.map(g => (g.projectId === activePid ? { ...g, ...metaPatch } : g)))
+          }
+          if (actionName === 'capture_cover_snapshot' && event.data?.thumbnail_url) {
+            const thumbResolved = resolveApiUrl(String(event.data.thumbnail_url))
+            setCurrentGame(prev => prev ? { ...prev, thumbnail: thumbResolved } : prev)
+            setProjects(prev => prev.map(p => (p.projectId === activePid ? { ...p, thumbnail: thumbResolved } : p)))
+            setGames(prev => prev.map(g => (g.projectId === activePid ? { ...g, thumbnail: thumbResolved } : g)))
+          }
           const label = actionName === 'create_folder'
             ? `Created folder ${actionPath}`
             : actionName === 'create_file'
@@ -678,15 +793,17 @@ export default function App() {
           const errMsg = event.data.message || event.data.text || (typeof event.data === 'string' ? event.data : JSON.stringify(event.data))
           setChatMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, text: `Error: ${errMsg}` } : m))
           notify(`AI Error: ${errMsg}`)
-          return
+          return false
         }
       }
-      if (anyFileMutated) {
-        const current = await api<{ files: Array<{ path: string }> }>(`/api/projects/${currentProjectId}/files`)
+      if (anyFileMutated && currentProjectIdRef.current === activePid) {
+        const current = await api<{ files: Array<{ path: string }> }>(`/api/projects/${activePid}/files`)
+        if (currentProjectIdRef.current !== activePid) return true
         const textFiles = current.files.filter(f => TEXT_FILE_EXT_RE.test(f.path))
         const fetched = await Promise.all(
-          textFiles.map(f => getFile(currentProjectId, f.path).then(res => ({ path: f.path, content: res.content })).catch(() => null))
+          textFiles.map(f => getFile(activePid, f.path).then(res => ({ path: f.path, content: res.content })).catch(() => null))
         )
+        if (currentProjectIdRef.current !== activePid) return true
         const nextCode: Record<string, string> = {}
         for (const item of fetched) {
           if (item) nextCode[item.path] = item.content
@@ -701,19 +818,26 @@ export default function App() {
         })))
         setPreviewKey(v => v + 1)
       }
+      return true
     } catch (error: any) {
       if (error?.name === 'AbortError') {
-        notify('AI generation stopped')
+        if (currentProjectIdRef.current === activePid) {
+          setChatMessages(prev => prev.map(m => m.id === aiMsgId && m.text === 'Thinking…' ? { ...m, text: 'Generation stopped.' } : m))
+          notify('AI generation stopped')
+        }
       } else {
         const errorMsg = error instanceof Error ? error.message : String(error)
-        setChatMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, text: `Error: ${errorMsg}` } : m))
+        if (currentProjectIdRef.current === activePid) {
+          setChatMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, text: `Error: ${errorMsg}` } : m))
+        }
         notify(`Error: ${errorMsg}`)
       }
+      return true
     } finally {
       if (activityTimer) window.clearTimeout(activityTimer)
       setIsAiGenerating(false)
       setAiStatusText('')
-      aiAbortController.current = null
+      if (aiAbortController.current === controller) aiAbortController.current = null
     }
   }
   const shareLink = async () => {
@@ -856,6 +980,41 @@ export default function App() {
       throw err
     }
   }
+  const resetSessionState = () => {
+    if (aiAbortController.current) {
+      aiAbortController.current.abort()
+      aiAbortController.current = null
+    }
+    clearAllSaveTimers()
+    if (currentProjectIdRef.current) clearProjectEtags(currentProjectIdRef.current)
+    fileEditRevRef.current.clear()
+    loadProjectSeqRef.current += 1
+    refreshModelsSeqRef.current += 1
+    modelsLoadedOnceRef.current = false
+    setIsAiGenerating(false)
+    setAiStatusText('')
+    setCsrfToken('')
+    setUser(null)
+    setProjects([])
+    setCurrentGame(null)
+    setCurrentProjectId('')
+    setCode(starterFiles)
+    setTree(initialTree)
+    setOpenFiles(['index.html', 'style.css', 'app.js'])
+    setActiveFile('app.js')
+    setChat('')
+    setChatMessages([])
+    setPreviewUrl('')
+    setDirtyFiles(new Set())
+    setSaveState('Saved')
+    setHasKey(false)
+    setConnectedProviders({ gemini: false, anthropic: false })
+    setModels([])
+    setSelectedModel('')
+    setModal(null)
+    localStorage.removeItem('yulya:selected-model')
+  }
+
   const saveProviderKey = async (provider: 'gemini' | 'anthropic', rawKey: string) => {
     const clean = rawKey.trim()
     if (provider === 'anthropic') {
@@ -865,26 +1024,28 @@ export default function App() {
         { method: 'POST', body: JSON.stringify({ api_key: clean }) },
       )
       const nextMap = verified.connected_providers || { ...connectedProviders, anthropic: true }
+      modelsLoadedOnceRef.current = true
       syncConnectedProvidersState(nextMap)
       notify(`Anthropic Claude connected (${verified.total_models ?? 'live'} models verified via ${verified.verified_model ?? 'Claude'})`)
       try {
-        await refreshModels(true, 'antigravity-auto')
+        await refreshModels(true, selectedModel || 'antigravity-auto')
       } catch {
         notify('Claude key connected. Models could not be loaded yet; try again shortly.')
       }
       return
     }
     if (clean.length < 12) throw new Error('Enter a valid Gemini API key')
-    const verified = await api<{ verified_model?: string; fallback_used?: boolean }>(
+    const verified = await api<{ verified_model?: string; fallback_used?: boolean; connected_providers?: ConnectedProviders }>(
       '/api/keys/gemini',
       { method: 'POST', body: JSON.stringify({ api_key: clean }) },
     )
-    const nextMap = { ...connectedProviders, gemini: true }
+    const nextMap = verified.connected_providers || { ...connectedProviders, gemini: true }
+    modelsLoadedOnceRef.current = true
     syncConnectedProvidersState(nextMap)
-    setApiKey('')
     notify(verified.fallback_used ? `Gemini key connected with ${verified.verified_model ?? 'Gemma'} fallback` : 'Gemini key verified and connected')
     try {
-      await refreshModels(true, verified.verified_model || 'antigravity-auto')
+      const preferred = selectedModel || (verified.fallback_used ? verified.verified_model : 'antigravity-auto') || 'antigravity-auto'
+      await refreshModels(true, preferred)
     } catch {
       notify('Key connected. Models could not be loaded yet; try again shortly.')
     }
@@ -898,8 +1059,10 @@ export default function App() {
       if (stillHasAny) {
         await refreshModels(true, 'antigravity-auto')
       } else {
+        modelsLoadedOnceRef.current = false
         setModels([])
         setSelectedModel('')
+        localStorage.removeItem('yulya:selected-model')
       }
       notify(provider === 'anthropic' ? 'Anthropic Claude key removed' : 'Gemini key removed')
     } catch (error) {
@@ -908,7 +1071,9 @@ export default function App() {
   }
   const logout = async () => {
     try { await api('/api/auth/logout', { method: 'POST', body: '{}' }) } catch { /* clear the local view even if the API is offline */ }
-    setCsrfToken(''); setUser(null); setProjects([]); setHasKey(false); setConnectedProviders({ gemini: false, anthropic: false }); setModels([]); setSelectedModel(''); setPage('home'); notify('Signed out')
+    resetSessionState()
+    setPage('home')
+    notify('Signed out')
   }
   const completeLogin = (nextUser: User, csrf: string, needsUsername?: boolean) => {
     setCsrfToken(csrf)
@@ -935,8 +1100,16 @@ export default function App() {
       notify('Use Upload Asset for binary images, audio, fonts, or 3D models')
       return
     }
-    setTree((items) => items.some((file) => file.name === name) ? items : [...items, { name, kind: 'file', language: inferMonacoLanguage(name) }])
-    setCode((files) => ({ ...files, [name]: files[name] ?? '' }))
+    if (tree.some((file) => file.name === name) || codeRef.current[name] !== undefined) {
+      notify(`File "${name}" already exists`)
+      setActiveFile(name)
+      setOpenFiles((tabs) => tabs.includes(name) ? tabs : [...tabs, name])
+      setNewFileName('')
+      setModal(null)
+      return
+    }
+    setTree((items) => [...items, { name, kind: 'file', language: inferMonacoLanguage(name) }])
+    setCode((files) => ({ ...files, [name]: '' }))
     setActiveFile(name)
     setOpenFiles((tabs) => tabs.includes(name) ? tabs : [...tabs, name])
     setNewFileName('')
@@ -967,7 +1140,10 @@ export default function App() {
     try {
       // Flush any unsaved text edits before server-side atomic rename so latest content is preserved
       if (dirtyFilesRef.current.size > 0) {
-        await flushDirtyFiles(currentProjectId)
+        const flushedOk = await flushDirtyFiles(currentProjectId)
+        if (!flushedOk) {
+          throw new Error('Could not save pending changes before renaming')
+        }
       }
       const res = await renameProjectFileApi(currentProjectId, oldPath, clean, isFolder)
       const movedMap = new Map<string, string>()
@@ -977,6 +1153,12 @@ export default function App() {
       if (movedMap.size === 0 && !isFolder) {
         movedMap.set(oldPath, clean)
       }
+      setDirtyFiles((prev) => {
+        if (prev.size === 0) return prev
+        const next = new Set<string>()
+        for (const pth of prev) next.add(movedMap.get(pth) ?? pth)
+        return next
+      })
       setCode((files) => {
         const copy = { ...files }
         for (const [src, dst] of movedMap.entries()) {
@@ -1061,11 +1243,22 @@ export default function App() {
   }
 
   const loadProject = async (id: string, meta: Game) => {
+    const loadSeq = ++loadProjectSeqRef.current
     try {
-      // Cancel any pending debounced saves from a previously open project and reset dirty indicators
-      if (currentProjectIdRef.current && currentProjectIdRef.current !== id && dirtyFilesRef.current.size > 0) {
-        await flushDirtyFiles(currentProjectIdRef.current)
+      // Abort any in-flight AI stream when switching projects so events from Project A never corrupt Project B
+      if (currentProjectIdRef.current && currentProjectIdRef.current !== id) {
+        if (aiAbortController.current) {
+          aiAbortController.current.abort()
+          aiAbortController.current = null
+          setIsAiGenerating(false)
+          setAiStatusText('')
+        }
+        setChatMessages([])
+        if (dirtyFilesRef.current.size > 0) {
+          await flushDirtyFiles(currentProjectIdRef.current)
+        }
       }
+      if (loadProjectSeqRef.current !== loadSeq) return
       clearAllSaveTimers()
       setDirtyFiles(new Set())
       setSaveState('Saved')
@@ -1086,6 +1279,7 @@ export default function App() {
           play_origin?: string
         }>(`/api/projects/${id}/bundle`)
 
+        if (loadProjectSeqRef.current !== loadSeq) return
         if (bundle.play_origin) setPlayOrigin(bundle.play_origin)
         precomputedPreview = bundle.preview_url || ''
         for (const file of bundle.files) {
@@ -1102,6 +1296,7 @@ export default function App() {
       } catch {
         // Fallback: parallel fetch if bundle endpoint is unavailable
         const result = await api<{ files: Array<{ path: string }> }>(`/api/projects/${id}/files`)
+        if (loadProjectSeqRef.current !== loadSeq) return
         treeList = result.files.map(file => ({
           name: file.path,
           kind: 'file',
@@ -1109,11 +1304,13 @@ export default function App() {
         }))
         const textFiles = result.files.filter(f => TEXT_FILE_EXT_RE.test(f.path))
         const fetched = await Promise.all(textFiles.map(f => getFile(id, f.path).then(res => ({ path: f.path, content: res.content })).catch(() => ({ path: f.path, content: '' }))))
+        if (loadProjectSeqRef.current !== loadSeq) return
         for (const f of fetched) {
           loaded[f.path] = f.content
         }
       }
 
+      if (loadProjectSeqRef.current !== loadSeq) return
       // Immediately activate project state
       const isSameProject = currentProjectIdRef.current === id
       const treePathSet = new Set(treeList.map(f => f.name))
@@ -1137,12 +1334,17 @@ export default function App() {
         setPreviewUrl(`${origin}/api/games/${encodeURIComponent(meta.creator)}/${encodeURIComponent(meta.id)}/index.html`)
       } else {
         api<{ url: string; play_origin?: string }>(`/api/projects/${id}/preview-token`, { method: 'POST', body: '{}' })
-          .then(res => { if (res.play_origin) setPlayOrigin(res.play_origin); setPreviewUrl(res.url) })
+          .then(res => {
+            if (loadProjectSeqRef.current !== loadSeq) return
+            if (res.play_origin) setPlayOrigin(res.play_origin)
+            setPreviewUrl(res.url)
+          })
           .catch(() => {})
       }
 
       // Populate AI history when the concurrent request finishes
       historyPromise.then(historyData => {
+        if (loadProjectSeqRef.current !== loadSeq) return
         if (historyData?.conversations) {
           const msgs: ChatMessage[] = []
           for (const conv of historyData.conversations) {
@@ -1202,14 +1404,15 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (page !== 'studio' || !sessionReady || currentProjectId || currentGame) return
-    const route = editorRoute()
-    if (!route) { setPage(user ? 'profile' : 'home'); return }
+    if (page !== 'studio' || !sessionReady) return
     if (!user) {
-      sessionStorage.setItem('yulya:return-to', window.location.pathname)
+      if (editorRoute()) sessionStorage.setItem('yulya:return-to', window.location.pathname)
       setPage('login')
       return
     }
+    if (currentProjectId || currentGame) return
+    const route = editorRoute()
+    if (!route) { setPage('profile'); return }
     if (user.username.toLowerCase() !== route.username) { setPageState('not-found'); return }
     api<{ projects: Array<Record<string, unknown>> }>('/api/projects')
       .then((result) => {
@@ -1222,8 +1425,7 @@ export default function App() {
       .catch(() => setPageState('not-found'))
   }, [page, sessionReady, user, currentProjectId, currentGame])
 
-  if (page === 'studio' && !currentProjectId) {
-    if (sessionReady && !editorRoute()) { setPage(user ? 'profile' : 'home'); return null }
+  if (page === 'studio' && (!user || !currentProjectId)) {
     return (
       <StudioBootLoader
         game={currentGame}
@@ -1248,7 +1450,7 @@ export default function App() {
     {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}
   </>
   if (page === 'play') {
-    const parts = window.location.pathname.split('/').filter(Boolean).map(decodeURIComponent)
+    const parts = window.location.pathname.split('/').filter(Boolean).map(safeDecodeURIComponent)
     const targetUser = (parts[0] || currentGame?.creator || '').replace(/^@/, '')
     const targetSlug = parts[1] || currentGame?.id || ''
     return (
@@ -1257,8 +1459,10 @@ export default function App() {
           username={targetUser}
           slug={targetSlug}
           user={user}
+          hasKey={hasKey}
           playOrigin={playOrigin}
           setPage={setPage}
+          onOpenKeyModal={() => setModal('api-key')}
           onOpenCreatorProfile={(u) => setPage('profile', `/@${encodeURIComponent(u)}`)}
           onOpenRemixedProject={async (proj) => {
             const game = projectToGame(proj)
@@ -1267,6 +1471,7 @@ export default function App() {
           }}
           notify={notify}
         />
+        {modal === 'api-key' && <KeyModal close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />}
         {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}
       </>
     )
@@ -1282,7 +1487,7 @@ export default function App() {
           }}
           notify={notify}
         />
-        {modal === 'api-key' && <KeyModal geminiValue={apiKey} setGeminiValue={setApiKey} close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />}
+        {modal === 'api-key' && <KeyModal close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />}
         {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}
       </>
     )
@@ -1296,22 +1501,23 @@ export default function App() {
           setPage={setPage}
           onOpenKeyModal={() => setModal('api-key')}
           onAccountDeleted={() => {
-            setCsrfToken(''); setUser(null); setProjects([]); setHasKey(false); setModels([]); setSelectedModel(''); setPage('home')
+            resetSessionState()
+            setPage('home')
           }}
           notify={notify}
         />
-        {modal === 'api-key' && <KeyModal geminiValue={apiKey} setGeminiValue={setApiKey} close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />}
+        {modal === 'api-key' && <KeyModal close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />}
         {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}
       </>
     )
   }
   if (page === 'profile') {
     // Strip leading '@' so /@username links resolve cleanly (BUG-02)
-    const routeUsername = decodeURIComponent(window.location.pathname.split('/').filter(Boolean)[0] ?? '').replace(/^@/, '')
+    const routeUsername = safeDecodeURIComponent(window.location.pathname.split('/').filter(Boolean)[0] ?? '').replace(/^@/, '')
     const isOwnProfile = window.location.pathname === '/profile' || Boolean(user?.username && routeUsername.toLowerCase() === user.username.toLowerCase())
     if (!isOwnProfile && routeUsername) {
       if (!sessionReady) return <main className="public-profile-shell"><div className="public-profile-loading">Loading creator profile…</div></main>
-      return <PublicProfilePage username={routeUsername} onHome={() => setPage('home')} onArcade={() => setPage('arcade')}/>
+      return <PublicProfilePage username={routeUsername} onHome={() => setPage('home')} onArcade={() => setPage('arcade')} setPage={setPage}/>
     }
     return <>
     <ProfilePage
@@ -1348,7 +1554,7 @@ export default function App() {
     notify={notify}
     />
     {modal === 'new-project' && <NewProjectModal name={projectName} setName={setProjectName} visibility={visibility} setVisibility={setVisibility} templateId={projectTemplate} setTemplateId={setProjectTemplate} close={() => setModal(null)} create={handleNewProject}/>}
-    {modal === 'api-key' && <KeyModal geminiValue={apiKey} setGeminiValue={setApiKey} close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />}
+    {modal === 'api-key' && <KeyModal close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />}
     {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}
     </>
   }
@@ -1385,14 +1591,17 @@ export default function App() {
   }
   if (page === 'docs') {
     return (
-      <DocsPage
-        user={user}
-        setPage={setPage}
-        onOpenStudio={() => openStudio()}
-        onLogin={completeLogin}
-        onLogout={logout}
-        notify={notify}
-      />
+      <>
+        <DocsPage
+          user={user}
+          setPage={setPage}
+          onOpenStudio={() => openStudio()}
+          onLogin={completeLogin}
+          onLogout={logout}
+          notify={notify}
+        />
+        {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}
+      </>
     )
   }
   if (page === 'arcade') {
@@ -1406,7 +1615,12 @@ export default function App() {
             setPage('play', `/${encodeURIComponent(game.creator)}/${encodeURIComponent(game.id)}`)
           }}
           onTrackPlay={handleTrackPlay}
-          onOpenStudio={(game) => openStudio(game)}
+          onOpenStudio={(game) => {
+            if (game) { void openStudio(game); return }
+            if (!user) { setPage('login'); return }
+            if (!user.username) { setPage('setup-profile'); return }
+            setModal('new-project')
+          }}
           onLogout={logout}
           setPage={setPage}
           onLogin={completeLogin}
@@ -1429,8 +1643,8 @@ export default function App() {
           />
         )}
         {modal === 'new-project' && <NewProjectModal name={projectName} setName={setProjectName} visibility={visibility} setVisibility={setVisibility} templateId={projectTemplate} setTemplateId={setProjectTemplate} close={() => setModal(null)} create={handleNewProject}/>}
-        {modal === 'api-key' && <KeyModal geminiValue={apiKey} setGeminiValue={setApiKey} close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />}
-        {toast && <div className="toast"><Check size={15}/>{toast}</div>}
+        {modal === 'api-key' && <KeyModal close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />}
+        {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}
       </>
     )
   }
@@ -1449,7 +1663,7 @@ export default function App() {
     onUpdateProjectDetails: handleUpdateProjectDetails,
     onRefreshPreviewToken: refreshPreviewToken,
     onFlushDirtyFiles: () => flushDirtyFiles(),
-  }} />{modal === 'new-file' && <Modal close={() => setModal(null)}><div className="eyebrow">PROJECT FILE</div><h2>Create a browser asset</h2><label>File path<input autoFocus value={newFileName} onChange={e => setNewFileName(e.target.value)} placeholder="assets/scene.js" /></label><button className="button button-primary modal-submit" onClick={() => addFile()}>Create file</button></Modal>}{modal === 'api-key' && <KeyModal geminiValue={apiKey} setGeminiValue={setApiKey} close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />} {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}</>
+  }} />{modal === 'new-file' && <Modal close={() => setModal(null)}><div className="eyebrow">PROJECT FILE</div><h2>Create a browser asset</h2><label>File path<input autoFocus value={newFileName} onChange={e => setNewFileName(e.target.value)} placeholder="assets/scene.js" /></label><button className="button button-primary modal-submit" onClick={() => addFile()}>Create file</button></Modal>}{modal === 'api-key' && <KeyModal close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />} {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}</>
 
   const filteredGames = selectedGenre === 'ALL' ? games : games.filter(g => g.genre.toUpperCase() === selectedGenre.toUpperCase())
   const engineStarters = [
@@ -1543,7 +1757,7 @@ export default function App() {
 
             <p className="lp-hero-desc">
               Build 2D arcade hits, Three.js 3D worlds, or interactive web apps directly in your browser.
-              Code with Monaco, generate sprites &amp; voiceovers with Gemini, let the AI headlessly playtest your game—and ship one link on isolated <code>play.yulya.me</code>.
+              Code with Monaco, build with Google Gemini &amp; Anthropic Claude multi-AI teamwork, let the AI headlessly playtest your game—and ship one link on isolated <code>play.yulya.me</code>.
             </p>
 
             <div className="lp-hero-ctas">
@@ -1642,13 +1856,13 @@ export default function App() {
           </article>
           <article className="lp-feature-card">
             <div className="lp-feature-icon"><Wand2 size={18} /></div>
-            <h3>Multimodal Gemini Chat</h3>
-            <p>Bring your own Google AI Studio key for every live Gemini model, inline Nano Banana 2.1 game art, Gemini 3.8 TTS voice lines, and pasted visual mockups.</p>
+            <h3>Multi-AI Gemini &amp; Claude Chat</h3>
+            <p>Connect Google AI Studio (Gemini), Anthropic (Claude), or both for cross-AI delegation, inline Nano Banana 3 transparent sprites, Gemini TTS voices, and cross-provider Waterfall failover.</p>
           </article>
           <article className="lp-feature-card">
             <div className="lp-feature-icon"><Eye size={18} /></div>
             <h3>Headless Game Playtester</h3>
-            <p>Stream only your game canvas headlessly to Gemini so it can press keys, click menus, inspect runtime state, and squash visual bugs without leaving the IDE.</p>
+            <p>Stream only your game canvas headlessly to Gemini or Claude so the AI can press keys, click menus, inspect runtime state, and squash visual bugs without leaving the IDE.</p>
           </article>
           <article className="lp-feature-card">
             <div className="lp-feature-icon"><ShieldCheck size={18} /></div>
@@ -1758,7 +1972,7 @@ export default function App() {
           <div className="lp-step-card">
             <span className="lp-step-num">01</span>
             <h3>Start from a game engine or prompt</h3>
-            <p>Launch Canvas 2D, Three.js, Phaser 3, GLSL, or React + TypeScript—or describe your game idea to Gemini with reference art.</p>
+            <p>Launch Canvas 2D, Three.js, Phaser 3, GLSL, or React + TypeScript—or describe your game idea to Gemini or Claude with reference art.</p>
           </div>
           <div className="lp-step-card">
             <span className="lp-step-num">02</span>
@@ -1779,7 +1993,7 @@ export default function App() {
           <div className="lp-cta-copy">
             <div className="lp-eyebrow">FREE TO START · ZERO VENDOR LOCK-IN</div>
             <h2>Ready to build your first playable world?</h2>
-            <p>Open the browser IDE in seconds, bring your own Google AI Studio key, and export your full source code whenever you want.</p>
+            <p>Open the browser IDE in seconds, bring your own Gemini and/or Claude API keys, and export your full source code whenever you want.</p>
           </div>
           <div className="lp-cta-actions">
             <button className="lp-btn lp-btn-amber lp-btn-lg" onClick={() => setPage(user ? 'profile' : 'login')}>
@@ -1802,7 +2016,7 @@ export default function App() {
               <span>yulya<span className="lp-brand-light">studio</span></span>
             </a>
             <p className="lp-footer-tagline">
-              Browser-native game IDE, multimodal Gemini copilot, and isolated online arcade.
+              Browser-native game IDE, multi-AI Gemini &amp; Claude copilot, and isolated online arcade.
             </p>
             <div className="lp-footer-pills">
               <a href="mailto:support@yulya.me" className="lp-footer-pill">
@@ -1853,8 +2067,8 @@ export default function App() {
       />
     )}
     {modal === 'new-project' && <NewProjectModal name={projectName} setName={setProjectName} visibility={visibility} setVisibility={setVisibility} templateId={projectTemplate} setTemplateId={setProjectTemplate} close={() => setModal(null)} create={handleNewProject}/>}
-    {modal === 'api-key' && <KeyModal geminiValue={apiKey} setGeminiValue={setApiKey} close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />}
-    {toast && <div className="toast"><Check size={15}/>{toast}</div>}
+    {modal === 'api-key' && <KeyModal close={() => setModal(null)} saveProviderKey={saveProviderKey} removeProviderKey={removeProviderKey} connectedProviders={connectedProviders} />}
+    {toast && <div className="toast" role="status" aria-live="polite"><Check size={15}/>{toast}</div>}
   </div>
 }
 
@@ -1888,15 +2102,11 @@ function NewProjectModal({ name, setName, visibility, setVisibility, templateId,
   )
 }
 function KeyModal({
-  geminiValue,
-  setGeminiValue,
   close,
   saveProviderKey,
   removeProviderKey,
   connectedProviders,
 }: {
-  geminiValue: string
-  setGeminiValue: (s: string) => void
   close: () => void
   saveProviderKey: (provider: 'gemini' | 'anthropic', key: string) => Promise<void>
   removeProviderKey: (provider: 'gemini' | 'anthropic') => Promise<void>
@@ -1905,6 +2115,8 @@ function KeyModal({
   const [activeTab, setActiveTab] = useState<'gemini' | 'anthropic'>(
     connectedProviders.anthropic && !connectedProviders.gemini ? 'anthropic' : 'gemini',
   )
+  // Keep plaintext API keys strictly scoped inside KeyModal so they never linger in App state across close/logout (S0-2)
+  const [geminiValue, setGeminiValue] = useState('')
   const [claudeValue, setClaudeValue] = useState('')
   const [checking, setChecking] = useState(false)
   const [removing, setRemoving] = useState(false)
@@ -1916,13 +2128,20 @@ function KeyModal({
   const bothConnected = connectedProviders.gemini && connectedProviders.anthropic
   const busy = checking || removing
 
+  const handleClose = () => {
+    setGeminiValue('')
+    setClaudeValue('')
+    close()
+  }
+
   const verify = async () => {
     if (busy) return
     setChecking(true)
     setError('')
     try {
       await saveProviderKey(activeTab, currentValue)
-      if (!isGemini) setClaudeValue('')
+      setGeminiValue('')
+      setClaudeValue('')
       close()
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not verify this key. Please try again.')
@@ -1943,7 +2162,7 @@ function KeyModal({
   }
 
   return (
-    <Modal close={close}>
+    <Modal close={handleClose}>
       <div className="modal-icon key-modal-icon"><Zap size={18} /></div>
       <div className="eyebrow">MULTI-AI BYOK (AES-256-GCM ENCRYPTED)</div>
       <h2>Connect Gemini, Claude, or both.</h2>

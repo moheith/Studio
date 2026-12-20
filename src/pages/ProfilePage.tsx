@@ -274,8 +274,7 @@ export default function ProfilePage({
               type="button"
               className="lp-btn lp-btn-amber lp-btn-sm pf-new-btn"
               onClick={onCreate}
-              disabled={!user?.username}
-              title={!user?.username ? 'Claim a handle first' : 'Create a new project'}
+              title={!user?.username ? 'Claim a handle first to create a project' : 'Create a new project'}
             >
               <Plus size={14} />
               <span>New Game</span>
@@ -312,7 +311,6 @@ export default function ProfilePage({
                 type="button"
                 className="lp-btn lp-btn-amber lp-btn-full"
                 onClick={() => { setMobileMenuOpen(false); onCreate() }}
-                disabled={!user?.username}
               >
                 <Plus size={15} /> Create New Game
               </button>
@@ -848,7 +846,7 @@ export default function ProfilePage({
                     : 'Create your first game from Canvas 2D, Three.js, Phaser 3, GLSL Shaders, or React + TypeScript.'}
                 </p>
                 {!(searchQuery || projectFilter !== 'all') ? (
-                  <button type="button" className="lp-btn lp-btn-amber lp-btn-lg" onClick={onCreate} disabled={!user?.username}>
+                  <button type="button" className="lp-btn lp-btn-amber lp-btn-lg" onClick={onCreate}>
                     <Plus size={15} /> Create First Game
                   </button>
                 ) : (
@@ -872,7 +870,7 @@ export default function ProfilePage({
                 <span>yulya<span className="lp-brand-light">studio</span></span>
               </a>
               <p className="lp-footer-tagline">
-                Browser-native game IDE, multimodal Gemini copilot, and isolated online arcade.
+                Browser-native game IDE, multi-AI Gemini &amp; Claude copilot, and isolated online arcade.
               </p>
               <div className="lp-footer-pills">
                 <a href="mailto:support@yulya.me" className="lp-footer-pill">
@@ -1012,6 +1010,8 @@ export default function ProfilePage({
                     await onUpdateProjectDetails(id, { title: editTitle.trim(), description: editDesc.trim(), genre: editGenre, allow_remix: editAllowRemix })
                   }
                   setEditingProject(null)
+                } catch {
+                  // Parent handler already notifies the error; keep modal open so edits aren't lost
                 } finally {
                   setSavingDetails(false)
                 }

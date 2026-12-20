@@ -3,8 +3,8 @@ import {
   ArrowLeft, ArrowUpRight, Award, Calendar, Check, Gamepad2, GitFork,
   Globe, Heart, Home, Mail, Menu, Play, Share2, Sparkles, X,
 } from 'lucide-react'
-import type { Game } from '../types'
-import { api } from '../api'
+import type { Game, Page } from '../types'
+import { api, resolveApiUrl } from '../api'
 
 type PublicCreator = {
   username: string
@@ -43,10 +43,12 @@ export default function PublicProfilePage({
   username,
   onHome,
   onArcade,
+  setPage,
 }: {
   username: string
   onHome: () => void
   onArcade?: () => void
+  setPage?: (page: Page, pathOverride?: string) => void
 }) {
   const [creator, setCreator] = useState<PublicCreator | null>(null)
   const [games, setGames] = useState<Game[]>([])
@@ -83,7 +85,9 @@ export default function PublicProfilePage({
               allow_remix: Boolean(project.allow_remix),
               description: String(project.description ?? 'Playable experience built in Yulya Studio.'),
               visibility: 'public',
-              thumbnail: project.thumbnail ? String(project.thumbnail) : undefined,
+              thumbnail: (project.thumbnail_url || project.thumbnail)
+                ? resolveApiUrl(String(project.thumbnail_url ?? project.thumbnail))
+                : undefined,
             }
           })
         )
@@ -257,6 +261,12 @@ export default function PublicProfilePage({
                 <a
                   className="lp-btn lp-btn-amber lp-btn-sm"
                   href={`/${encodeURIComponent(creator.username)}/${encodeURIComponent(topGame.id)}`}
+                  onClick={(e) => {
+                    if (setPage) {
+                      e.preventDefault()
+                      setPage('play', `/${encodeURIComponent(creator.username)}/${encodeURIComponent(topGame.id)}`)
+                    }
+                  }}
                 >
                   <Play size={13} fill="currentColor" /> Play Top Game
                 </a>
@@ -328,6 +338,12 @@ export default function PublicProfilePage({
                 <a
                   className="pf-spotlight-thumb"
                   href={`/${encodeURIComponent(creator.username)}/${encodeURIComponent(topGame.id)}`}
+                  onClick={(e) => {
+                    if (setPage) {
+                      e.preventDefault()
+                      setPage('play', `/${encodeURIComponent(creator.username)}/${encodeURIComponent(topGame.id)}`)
+                    }
+                  }}
                 >
                   {topGame.thumbnail ? (
                     <img src={topGame.thumbnail} alt={topGame.title} />
@@ -353,6 +369,12 @@ export default function PublicProfilePage({
                     <a
                       className="lp-btn lp-btn-amber lp-btn-sm"
                       href={`/${encodeURIComponent(creator.username)}/${encodeURIComponent(topGame.id)}`}
+                      onClick={(e) => {
+                        if (setPage) {
+                          e.preventDefault()
+                          setPage('play', `/${encodeURIComponent(creator.username)}/${encodeURIComponent(topGame.id)}`)
+                        }
+                      }}
                     >
                       <Play size={13} fill="currentColor" /> Play Now
                     </a>
@@ -390,6 +412,12 @@ export default function PublicProfilePage({
                     className="ar-card arc-card-link"
                     key={game.projectId || game.id}
                     href={`/${encodeURIComponent(creator.username)}/${encodeURIComponent(game.id)}`}
+                    onClick={(e) => {
+                      if (setPage) {
+                        e.preventDefault()
+                        setPage('play', `/${encodeURIComponent(creator.username)}/${encodeURIComponent(game.id)}`)
+                      }
+                    }}
                   >
                     <div className="ar-card-media">
                       {game.thumbnail ? (
@@ -445,7 +473,7 @@ export default function PublicProfilePage({
                 <span>yulya<span className="lp-brand-light">studio</span></span>
               </a>
               <p className="lp-footer-tagline">
-                Browser-native game IDE, multimodal Gemini copilot, and isolated online arcade.
+                Browser-native game IDE, multi-AI Gemini &amp; Claude copilot, and isolated online arcade.
               </p>
               <div className="lp-footer-pills">
                 <a href="mailto:support@yulya.me" className="lp-footer-pill">
@@ -461,10 +489,14 @@ export default function PublicProfilePage({
               <h4>Platform</h4>
               <a href="/" onClick={(e) => { e.preventDefault(); onHome() }}>Studio Home</a>
               {onArcade && <a href="/arcade" onClick={(e) => { e.preventDefault(); onArcade() }}>Community Arcade</a>}
+              {setPage && <a href="/templates" onClick={(e) => { e.preventDefault(); setPage('templates') }}>Starter Templates</a>}
+              {setPage && <a href="/docs" onClick={(e) => { e.preventDefault(); setPage('docs') }}>Documentation</a>}
             </div>
 
             <div className="lp-footer-col">
-              <h4>Support</h4>
+              <h4>Legal &amp; Support</h4>
+              {setPage && <a href="/terms" onClick={(e) => { e.preventDefault(); setPage('terms') }}>Terms of Service</a>}
+              {setPage && <a href="/privacy" onClick={(e) => { e.preventDefault(); setPage('privacy') }}>Privacy Policy</a>}
               <a href="mailto:support@yulya.me">support@yulya.me</a>
               <a href="https://moheith.tech" target="_blank" rel="noreferrer">moheith.tech</a>
             </div>
