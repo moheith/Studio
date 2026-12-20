@@ -32,7 +32,7 @@ function normalizeWaterfallId(raw: string): string {
 }
 import AssetPreview, { isPreviewableBinaryAsset } from '../components/AssetPreview'
 import CommandPalette from '../components/CommandPalette'
-import { bundleProjectToHtml, buildLocalPreviewFallbackHtml, projectNeedsTranspile } from '../lib/esbuildBundler'
+import { bundleProjectToHtml, buildCompileErrorHtml, buildLocalPreviewFallbackHtml, projectNeedsTranspile } from '../lib/esbuildBundler'
 import type { AiModelOption, ChatMessage, FileEntry, Game, Page, User } from '../types'
 
 type StudioProps = {
@@ -141,7 +141,7 @@ function buildTreeHierarchy(entries: FileEntry[], emptyFolders: Set<string>): Fi
     let accumulated = ''
     for (const part of parts) {
       accumulated = accumulated ? `${accumulated}/${part}` : part
-      if (!curr[part]) {
+      if (!curr[part] || !curr[part].__isFolder) {
         curr[part] = {
           __isFolder: true,
           __path: accumulated,
@@ -167,9 +167,16 @@ function buildTreeHierarchy(entries: FileEntry[], emptyFolders: Set<string>): Fi
     if (parts.length > 0) ensureBranch(parts)
     if (fileName === '.keep.json') continue
     let curr = root
+    let validParent = true
     for (const part of parts) {
+      if (!curr[part] || !curr[part].__isFolder || !curr[part].__children) {
+        validParent = false
+        break
+      }
       curr = curr[part].__children
     }
+    if (!validParent) continue
+    if (curr[fileName]?.__isFolder) continue
     curr[fileName] = {
       __isFolder: false,
       __path: file.name,
@@ -334,7 +341,9 @@ function MarkdownBody({ text, projectId, onOpenImage }: { text: string; projectI
               if (imgMatch) {
                 const altText = imgMatch[1] || 'Generated image'
                 const rawSrc = imgMatch[2].trim()
-                const resolvedSrc = /^https?:\/\/|^data:image\/|^\/api\//i.test(rawSrc)
+                const resolvedSrc = /^\/api\//i.test(rawSrc)
+                  ? resolveApiUrl(rawSrc)
+                  : /^https?:\/\/|^data:image\//i.test(rawSrc)
                   ? rawSrc
                   : (projectId ? getFileRawUrl(projectId, rawSrc.replace(/^\.\//, '')) : rawSrc)
                 return (
@@ -483,6 +492,8 @@ export default function StudioPage(p: StudioProps) {
   const pendingCoverSnapIdsRef = useRef<Set<string>>(new Set())
   const remoteRetryRef = useRef(false)
   const pendingAiEvalIdsRef = useRef<Set<string>>(new Set())
+  const esbuildCompilingRef = useRef(false)
+  const dragCleanupRef = useRef<(() => void) | null>(null)
   const propsRef = useRef(p)
   propsRef.current = p
   const previewOpenRef = useRef(previewOpen)
@@ -557,11 +568,11 @@ export default function StudioPage(p: StudioProps) {
       img.src = rawUrl
     })
 
-  // Wait until preview iframe reports bridge-ready (or timeout) so AI tools right after request_reload never capture black frames
+  // Wait until esbuild finishes compiling (if active) and preview iframe reports bridge-ready (or timeout) so AI tools never capture stale or black frames
   const waitForPreviewReady = async (maxMs = 3500): Promise<void> => {
     const start = Date.now()
     while (Date.now() - start < maxMs) {
-      if (previewBridgeReadyRef.current && previewIframeRef.current?.contentWindow) {
+      if (!esbuildCompilingRef.current && previewBridgeReadyRef.current && previewIframeRef.current?.contentWindow) {
         await new Promise((r) => window.setTimeout(r, 120))
         return
       }
@@ -674,17 +685,20 @@ export default function StudioPage(p: StudioProps) {
     setPerfStats(null)
     setSvgCodeMode(false)
     setUseLocalFallbackPreview(false)
+    setCompiledSrcDoc(null)
+    setEsbuildStatus('')
+    esbuildCompilingRef.current = false
   }, [p.currentProjectId])
 
-  // Reset preview loading state on project/url/key changes WITHOUT clearing remoteRetryRef during watchdog auto-retry (S1-1)
+  // Reset preview loading state on project/url/key/srcDoc changes WITHOUT clearing remoteRetryRef during watchdog auto-retry (S1-1 & S1-03)
   useEffect(() => {
     setPreviewLoaded(false)
     setPreviewBridgeReady(false)
     previewBridgeReadyRef.current = false
     setPreviewCrashError(null)
-  }, [p.currentProjectId, p.previewUrl, p.previewKey])
+  }, [p.currentProjectId, p.previewUrl, p.previewKey, effectiveSrcDoc])
 
-  // Watchdog: if remote preview doesn't report ready within 4.5s (e.g., expired token or cold start), auto-renew once, then fall back to instant local srcDoc so preview NEVER gets stuck black!
+  // Watchdog: if remote preview doesn't report bridge-ready within 4.5s (e.g., expired token, cold start, or 403/500 error page), auto-renew once, then fall back to instant local srcDoc so preview NEVER gets stuck!
   useEffect(() => {
     if (!previewOpen || effectiveSrcDoc || previewBridgeReady) return
     if (!p.previewUrl) return
@@ -692,12 +706,12 @@ export default function StudioPage(p: StudioProps) {
       if (!remoteRetryRef.current && p.onRefreshPreviewToken) {
         remoteRetryRef.current = true
         void p.onRefreshPreviewToken()
-      } else if (!previewLoaded) {
+      } else if (!previewBridgeReady) {
         setUseLocalFallbackPreview(true)
       }
     }, 4500)
     return () => window.clearTimeout(t)
-  }, [previewOpen, effectiveSrcDoc, previewBridgeReady, previewLoaded, p.previewUrl, p.previewKey])
+  }, [previewOpen, effectiveSrcDoc, previewBridgeReady, p.previewUrl, p.previewKey])
 
   const attachPreviewFrameToChat = () => {
     const wasClosed = !previewOpenRef.current
@@ -746,19 +760,25 @@ export default function StudioPage(p: StudioProps) {
     try { win.postMessage(payload, dest) } catch {}
   }
 
-  // Global Ctrl+K / Ctrl+P Command Palette & Shift+Alt+F Format Document shortcuts
+  // Global Ctrl+K / Ctrl+P Command Palette, Ctrl+` Terminal toggle & Shift+Alt+F Format Document shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'p')) {
         e.preventDefault()
         setPaletteOpen((prev) => !prev)
+      } else if ((e.ctrlKey || e.metaKey) && (e.key === '`' || e.code === 'Backquote')) {
+        e.preventDefault()
+        propsRef.current.setTerminalOpen(!propsRef.current.terminalOpen)
       } else if (e.shiftKey && e.altKey && e.key.toLowerCase() === 'f') {
         e.preventDefault()
         void formatDocumentRef.current()
       }
     }
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      dragCleanupRef.current?.()
+    }
   }, [])
 
   // Dispose cached Monaco models when switching projects so memory & undo stacks stay strictly scoped per project
@@ -812,30 +832,47 @@ export default function StudioPage(p: StudioProps) {
   // In-browser esbuild-wasm bundler for TypeScript / JSX / TSX projects (lazy-loaded only when needed)
   useEffect(() => {
     if (!projectNeedsTranspile(p.code)) {
+      esbuildCompilingRef.current = false
       setCompiledSrcDoc(null)
       setEsbuildStatus('')
       return
     }
     let cancelled = false
+    esbuildCompilingRef.current = true
     const timer = window.setTimeout(() => {
       setEsbuildStatus('Bundling TS/JSX…')
-      bundleProjectToHtml(p.code, window.location.origin, previewAssetBaseUrl).then((res) => {
-        if (cancelled) return
-        if (res.ok) {
-          setCompiledSrcDoc(res.html)
-          setEsbuildStatus(`esbuild ${res.buildMs}ms`)
-        } else {
+      bundleProjectToHtml(p.code, window.location.origin, previewAssetBaseUrl)
+        .then((res) => {
+          if (cancelled) return
+          if (res.ok) {
+            setCompiledSrcDoc(res.html)
+            setPreviewCrashError(null)
+            setEsbuildStatus(`esbuild ${res.buildMs}ms`)
+          } else {
+            setEsbuildStatus('Build error')
+            setPreviewCrashError(res.error)
+            setCompiledSrcDoc(buildCompileErrorHtml(res.error, window.location.origin))
+            setTermHistory((prev) => [
+              ...prev,
+              { id: nextTermId('esbuild'), type: 'error', text: `[esbuild-wasm] ${res.error}`, time: new Date().toLocaleTimeString() },
+            ])
+            p.setTerminalOpen(true)
+          }
+        })
+        .catch((err) => {
+          if (cancelled) return
+          const msg = err instanceof Error ? err.message : String(err)
           setEsbuildStatus('Build error')
-          setTermHistory((prev) => [
-            ...prev,
-            { id: nextTermId('esbuild'), type: 'error', text: `[esbuild-wasm] ${res.error}`, time: new Date().toLocaleTimeString() },
-          ])
-          p.setTerminalOpen(true)
-        }
-      })
+          setPreviewCrashError(msg)
+          setCompiledSrcDoc(buildCompileErrorHtml(msg, window.location.origin))
+        })
+        .finally(() => {
+          if (!cancelled) esbuildCompilingRef.current = false
+        })
     }, 350)
     return () => {
       cancelled = true
+      esbuildCompilingRef.current = false
       window.clearTimeout(timer)
     }
   }, [p.code, previewAssetBaseUrl])
@@ -1203,6 +1240,7 @@ export default function StudioPage(p: StudioProps) {
 
   // Start & Stop AI Playtest handlers
   const startAiPlaytest = () => {
+    if (!previewOpen) setPreviewOpen(true)
     prevViewSettingsRef.current = { device, previewWidth }
     setIsAiControlling(true)
     setDevice('desktop')
@@ -1371,6 +1409,7 @@ export default function StudioPage(p: StudioProps) {
         }
         const callId = String(detail.data?.call_id || `vis-${Date.now()}`)
         pendingVisionCallsRef.current.set(callId, { forCover: Boolean(detail.data?.for_cover) })
+        window.setTimeout(() => { pendingVisionCallsRef.current.delete(callId) }, 25000)
         void (async () => {
           await waitForPreviewReady(wasClosed ? 3800 : 2800)
           postToPreview({ type: 'yulya:capture-screen', reqId: callId })
@@ -1381,6 +1420,7 @@ export default function StudioPage(p: StudioProps) {
         const cid = String(detail.data?.call_id || '')
         if (cid) {
           pendingStateCallsRef.current.add(cid)
+          window.setTimeout(() => { pendingStateCallsRef.current.delete(cid) }, 25000)
           void (async () => {
             await waitForPreviewReady(wasClosed ? 3500 : 2400)
             postToPreview({ type: 'yulya:get-state', reqId: cid })
@@ -1393,6 +1433,7 @@ export default function StudioPage(p: StudioProps) {
         const codeStr = String(detail.data?.code || '')
         if (cid && codeStr) {
           pendingAiEvalIdsRef.current.add(cid)
+          window.setTimeout(() => { pendingAiEvalIdsRef.current.delete(cid) }, 25000)
           void (async () => {
             await waitForPreviewReady(wasClosed ? 3500 : 2400)
             postToPreview({ type: 'yulya:eval-code', evalId: cid, code: codeStr })
@@ -1465,10 +1506,30 @@ export default function StudioPage(p: StudioProps) {
               continue
             }
 
+            const isKeyAction = actType === 'key' || (Boolean(action.key) && actType !== 'mouse')
             const hasCoords = typeof action.x === 'number' && typeof action.y === 'number'
             const isClickOrMove = actType === 'mouse' || ['click', 'double_click', 'right_click', 'down', 'up', 'move'].includes(actKind) || Boolean(action.selector || action.text)
 
-            if (hasCoords || isClickOrMove) {
+            if (isKeyAction && action.key) {
+              const keyLabel = String(action.key).toUpperCase()
+              if (actKind === 'up') {
+                postToPreview({ type: 'yulya:simulate-input', inputKind: 'keyup', key: action.key })
+                setAiActiveKeys(prev => prev.filter(k => k !== keyLabel))
+                await sleep(60)
+              } else if (actKind === 'down' && !(action.duration_ms && action.duration_ms > 0)) {
+                setAiActiveKeys(prev => prev.includes(keyLabel) ? prev : [...prev, keyLabel])
+                postToPreview({ type: 'yulya:simulate-input', inputKind: 'keydown', key: action.key })
+                await sleep(80)
+              } else {
+                setAiActiveKeys(prev => prev.includes(keyLabel) ? prev : [...prev, keyLabel])
+                postToPreview({ type: 'yulya:simulate-input', inputKind: 'keydown', key: action.key })
+                const holdTime = action.duration_ms && action.duration_ms > 0 ? Math.min(3000, action.duration_ms) : 200
+                await sleep(holdTime)
+                postToPreview({ type: 'yulya:simulate-input', inputKind: 'keyup', key: action.key })
+                setAiActiveKeys(prev => prev.filter(k => k !== keyLabel))
+                await sleep(60)
+              }
+            } else if (hasCoords || isClickOrMove) {
               const targetX = typeof action.x === 'number' ? action.x : 640
               const targetY = typeof action.y === 'number' ? action.y : 360
               const actionLabel = action.label || (actKind === 'right_click' ? 'Right-clicking…' : actKind === 'double_click' ? 'Double-clicking…' : actKind === 'move' ? 'Moving…' : 'Clicking…')
@@ -1495,15 +1556,6 @@ export default function StudioPage(p: StudioProps) {
                 await sleep(120)
                 setAiCursor(prev => ({ ...prev, clicking: false }))
               }
-            } else if (actType === 'key' || action.key) {
-              const keyLabel = String(action.key).toUpperCase()
-              setAiActiveKeys(prev => prev.includes(keyLabel) ? prev : [...prev, keyLabel])
-              postToPreview({ type: 'yulya:simulate-input', inputKind: 'keydown', key: action.key })
-              const holdTime = action.duration_ms && action.duration_ms > 0 ? Math.min(3000, action.duration_ms) : 200
-              await sleep(holdTime)
-              postToPreview({ type: 'yulya:simulate-input', inputKind: 'keyup', key: action.key })
-              setAiActiveKeys(prev => prev.filter(k => k !== keyLabel))
-              await sleep(60)
             }
           }
           // Automatically capture post-action headless frame back to AI via broker!
@@ -1511,6 +1563,7 @@ export default function StudioPage(p: StudioProps) {
             await sleep(220)
             if (isCancelled()) return
             pendingVisionCallsRef.current.set(callId, { forCover: false })
+            window.setTimeout(() => { pendingVisionCallsRef.current.delete(callId) }, 25000)
             postToPreview({ type: 'yulya:capture-screen', reqId: callId })
           }
           await sleep(1200)
@@ -1814,7 +1867,7 @@ export default function StudioPage(p: StudioProps) {
       document.body.appendChild(a)
       a.click()
       document.body.removeChild(a)
-      URL.revokeObjectURL(url)
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
       p.notify(`Downloaded ${filePath}`)
     } catch (err: any) {
       p.notify(err?.message || `Could not download ${filePath}`)
@@ -1838,8 +1891,8 @@ export default function StudioPage(p: StudioProps) {
   const handleContextMenu = (e: React.MouseEvent, node: FileNode | null) => {
     e.preventDefault()
     e.stopPropagation()
-    const x = Math.min(e.clientX, window.innerWidth - 220)
-    const y = Math.min(e.clientY, window.innerHeight - 270)
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - 220))
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - 270))
     setContextMenu({
       x,
       y,
@@ -1850,7 +1903,12 @@ export default function StudioPage(p: StudioProps) {
   useEffect(() => {
     const handleGlobalClick = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null
-      if (target?.closest('.vsc-menu-container') || target?.closest('.vsc-context-menu') || target?.closest('.vsc-profile-menu-container')) {
+      if (
+        target?.closest('.vsc-menu-container') ||
+        target?.closest('.vsc-context-menu') ||
+        target?.closest('.vsc-profile-menu-container') ||
+        target?.closest('.bubble-telemetry-corner')
+      ) {
         return
       }
       setContextMenu(null)
@@ -1858,6 +1916,7 @@ export default function StudioPage(p: StudioProps) {
       setAiMenuOpen(false)
       setTopMenuOpen(false)
       setIdeProfileMenuOpen(null)
+      setOpenTelemetryId(null)
     }
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -1866,8 +1925,13 @@ export default function StudioPage(p: StudioProps) {
         setAiMenuOpen(false)
         setTopMenuOpen(false)
         setIdeProfileMenuOpen(null)
+        setOpenTelemetryId(null)
         setCreatingItem(null)
         setRenamingItem(null)
+        setMoveModalItem(null)
+        setWaterfallModalOpen(false)
+        setShowCoverModal(false)
+        setChatLightboxUrl(null)
       }
     }
     window.addEventListener('click', handleGlobalClick)
@@ -2131,6 +2195,7 @@ export default function StudioPage(p: StudioProps) {
   // Drag resizers
   const startDrag = (kind: 'left' | 'ai' | 'preview' | 'bottom', e: React.MouseEvent) => {
     e.preventDefault()
+    dragCleanupRef.current?.()
     setDragging(true)
     const move = (event: MouseEvent) => {
       if (kind === 'left') {
@@ -2139,7 +2204,7 @@ export default function StudioPage(p: StudioProps) {
         const maxWidth = Math.max(450, window.innerWidth - (p.sidebarOpen ? leftWidth + 48 : 48) - 160)
         setAiPanelWidth(Math.max(240, Math.min(maxWidth, window.innerWidth - event.clientX)))
       } else if (kind === 'preview') {
-        const editorAreaWidth = window.innerWidth - (p.sidebarOpen ? leftWidth + 48 : 48) - (aiChatOpen ? aiPanelWidth : 0)
+        const editorAreaWidth = Math.max(120, window.innerWidth - (p.sidebarOpen ? leftWidth + 48 : 48) - (aiChatOpen ? aiPanelWidth : 0))
         const pct = Math.max(25, Math.min(75, ((event.clientX - (p.sidebarOpen ? leftWidth + 48 : 48)) / editorAreaWidth) * 100))
         setPreviewWidth(100 - pct)
       } else if (kind === 'bottom') {
@@ -2150,9 +2215,13 @@ export default function StudioPage(p: StudioProps) {
       setDragging(false)
       window.removeEventListener('mousemove', move)
       window.removeEventListener('mouseup', up)
+      window.removeEventListener('blur', up)
+      dragCleanupRef.current = null
     }
+    dragCleanupRef.current = up
     window.addEventListener('mousemove', move)
     window.addEventListener('mouseup', up)
+    window.addEventListener('blur', up)
   }
 
   // Format document action (reads live propsRef so Shift+Alt+F never captures a stale file!)
@@ -2292,6 +2361,7 @@ export default function StudioPage(p: StudioProps) {
     }
     p.setActiveFile(fileName)
     p.setOpenFiles(prev => (prev.includes(fileName) ? prev : [...prev, fileName]))
+    setMobileTab('code')
   }
 
   // Run fast local diagnostics and print summary into the integrated terminal
@@ -2487,7 +2557,7 @@ export default function StudioPage(p: StudioProps) {
               aria-expanded={ideProfileMenuOpen === 'top'}
             >
               {p.user?.avatar ? (
-                <img src={p.user.avatar} alt={p.user?.username || 'Profile'} className="vsc-avatar-img" />
+                <img src={p.user.avatar} alt={p.user?.username || 'Profile'} className="vsc-avatar-img" referrerPolicy="no-referrer" />
               ) : (
                 p.user?.username?.[0]?.toUpperCase() ?? 'Y'
               )}
@@ -2798,10 +2868,11 @@ export default function StudioPage(p: StudioProps) {
                         autoFocus
                         placeholder={creatingItem.type === 'file' ? 'filename.js' : 'folder-name'}
                         onKeyDown={e => {
-                          if (e.key === 'Enter') e.currentTarget.blur()
-                          else if (e.key === 'Escape') setCreatingItem(null)
+                          if (e.key === 'Enter') { inlineEditCancelRef.current = false; e.currentTarget.blur() }
+                          else if (e.key === 'Escape') { inlineEditCancelRef.current = true; setCreatingItem(null) }
                         }}
                         onBlur={e => {
+                          if (inlineEditCancelRef.current) { inlineEditCancelRef.current = false; setCreatingItem(null); return }
                           const val = e.currentTarget.value.trim()
                           const type = creatingItem.type
                           setCreatingItem(null)
@@ -3436,7 +3507,15 @@ export default function StudioPage(p: StudioProps) {
                   <button
                     className="device-btn"
                     title="Fullscreen"
-                    onClick={() => previewWrapRef.current?.requestFullscreen().catch(() => p.notify('Fullscreen not supported'))}
+                    onClick={() => {
+                      const el = previewWrapRef.current as (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void }) | null
+                      const req = el?.requestFullscreen || el?.webkitRequestFullscreen
+                      if (typeof req === 'function') {
+                        Promise.resolve(req.call(el)).catch(() => p.notify('Fullscreen not supported'))
+                      } else {
+                        p.notify('Fullscreen not supported on this browser')
+                      }
+                    }}
                   >
                     <Maximize2 size={13} />
                   </button>
@@ -3534,147 +3613,109 @@ export default function StudioPage(p: StudioProps) {
                         {perfStats.fps} FPS · {perfStats.domNodes} DOM{perfStats.memMb !== null ? ` · ${perfStats.memMb} MB` : ''}
                       </div>
                     )}
-                    {device === 'responsive' || !currentSpec ? (
-                      <div className="preview-viewport-container device-responsive">
-                        {effectiveSrcDoc ? (
-                          <iframe
-                            ref={previewIframeRef}
-                            key={`srcdoc-${p.previewKey}-${useLocalFallbackPreview ? 'fb' : 'esb'}`}
-                            title={compiledSrcDoc ? 'Compiled TypeScript/React preview' : 'Local sandbox game preview'}
-                            className="vsc-game-iframe"
-                            sandbox="allow-scripts allow-modals allow-forms allow-pointer-lock"
-                            srcDoc={effectiveSrcDoc}
-                            onLoad={() => setPreviewLoaded(true)}
-                            referrerPolicy="no-referrer"
-                          />
-                        ) : p.previewUrl ? (
-                          <iframe
-                            ref={previewIframeRef}
-                            key={p.previewKey}
-                            title="Isolated game preview"
-                            className="vsc-game-iframe"
-                            sandbox="allow-scripts allow-same-origin allow-modals allow-forms allow-pointer-lock allow-popups"
-                            src={`${p.previewUrl}${p.previewUrl.includes('?') ? '&' : '?'}t=${p.previewKey}`}
-                            onLoad={() => setPreviewLoaded(true)}
-                            referrerPolicy="no-referrer"
-                          />
-                        ) : (
-                          <div className="preview-loading-box">
-                            <span className="loading-spinner" />
-                            <p>Opening preview…</p>
-                          </div>
-                        )}
-                        {/* AI Virtual Cursor Overlay in Responsive Mode */}
-                        {aiCursor.active && (
-                          <div
-                            className={`vsc-virtual-ai-cursor ${aiCursor.clicking ? 'clicking' : ''}`}
-                            style={{
-                              transform: `translate3d(${aiCursor.x}px, ${aiCursor.y}px, 0)`,
-                            }}
-                          >
-                            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" className="ai-cursor-svg">
-                              <path d="M4.5 3L11.5 21L14.5 13.5L22 10.5L4.5 3Z" fill="#a855f7" stroke="#ffffff" strokeWidth="1.5" strokeLinejoin="round" />
-                            </svg>
-                            <span className="ai-cursor-tag">{aiCursor.label || 'Antigravity AI'}</span>
-                            {aiCursor.clicking && <span className="ai-cursor-ripple" />}
-                          </div>
-                        )}
-                        {/* Active simulated keys HUD in Responsive Mode */}
-                        {aiActiveKeys.length > 0 && (
-                          <div className="vsc-preview-keys-hud">
-                            <span className="keys-hud-label">AI Input:</span>
-                            {aiActiveKeys.map(k => (
-                              <kbd key={k} className="keys-hud-key">{k}</kbd>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    ) : (
-                      <div
-                        className={`vsc-virtual-device-outer device-${device} ${isAiControlling ? 'ai-controlling' : ''}`}
-                        style={{
-                          width: displayW > 0 ? `${displayW}px` : `${Math.min(currentSpec.width, 420)}px`,
-                          height: displayH > 0 ? `${displayH}px` : `${Math.min(currentSpec.height, 300)}px`,
-                        }}
-                      >
+                    {(() => {
+                      const isResponsive = device === 'responsive' || !currentSpec
+                      return (
                         <div
-                          className="vsc-virtual-device-inner"
-                          style={{
-                            width: `${currentSpec.width}px`,
-                            height: `${currentSpec.height}px`,
-                            transform: `scale(${scale})`,
-                            transformOrigin: '0 0',
-                          }}
+                          className={
+                            isResponsive
+                              ? 'preview-viewport-container device-responsive'
+                              : `vsc-virtual-device-outer device-${device} ${isAiControlling ? 'ai-controlling' : ''}`
+                          }
+                          style={
+                            isResponsive
+                              ? undefined
+                              : {
+                                  width: displayW > 0 ? `${displayW}px` : `${Math.min(currentSpec.width, 420)}px`,
+                                  height: displayH > 0 ? `${displayH}px` : `${Math.min(currentSpec.height, 300)}px`,
+                                }
+                          }
                         >
-                          {device === 'mobile' && (
-                            <div className="phone-notch">
-                              <span className="phone-speaker" />
-                            </div>
-                          )}
-                          {effectiveSrcDoc ? (
-                            <iframe
-                              ref={previewIframeRef}
-                              key={`srcdoc-${p.previewKey}-${useLocalFallbackPreview ? 'fb' : 'esb'}`}
-                              title={compiledSrcDoc ? 'Compiled TypeScript/React preview' : 'Local sandbox game preview'}
-                              className="vsc-game-iframe"
-                              sandbox="allow-scripts allow-modals allow-forms allow-pointer-lock"
-                              srcDoc={effectiveSrcDoc}
-                              onLoad={() => setPreviewLoaded(true)}
-                              referrerPolicy="no-referrer"
-                            />
-                          ) : p.previewUrl ? (
-                            <iframe
-                              ref={previewIframeRef}
-                              key={p.previewKey}
-                              title="Isolated game preview"
-                              className="vsc-game-iframe"
-                              sandbox="allow-scripts allow-same-origin allow-modals allow-forms allow-pointer-lock allow-popups"
-                              src={`${p.previewUrl}${p.previewUrl.includes('?') ? '&' : '?'}t=${p.previewKey}`}
-                              onLoad={() => setPreviewLoaded(true)}
-                              referrerPolicy="no-referrer"
-                            />
-                          ) : (
-                            <div className="preview-loading-box">
-                              <span className="loading-spinner" />
-                              <p>Opening preview…</p>
-                            </div>
-                          )}
+                          <div
+                            className={isResponsive ? 'vsc-virtual-device-inner is-responsive-fill' : 'vsc-virtual-device-inner'}
+                            style={
+                              isResponsive
+                                ? { width: '100%', height: '100%', position: 'relative' }
+                                : {
+                                    width: `${currentSpec.width}px`,
+                                    height: `${currentSpec.height}px`,
+                                    transform: `scale(${scale})`,
+                                    transformOrigin: '0 0',
+                                  }
+                            }
+                          >
+                            {!isResponsive && device === 'mobile' && (
+                              <div className="phone-notch">
+                                <span className="phone-speaker" />
+                              </div>
+                            )}
+                            {effectiveSrcDoc ? (
+                              <iframe
+                                ref={previewIframeRef}
+                                key={`srcdoc-${p.previewKey}-${useLocalFallbackPreview ? 'fb' : 'esb'}`}
+                                title={compiledSrcDoc ? 'Compiled TypeScript/React preview' : 'Local sandbox game preview'}
+                                className="vsc-game-iframe"
+                                sandbox="allow-scripts allow-modals allow-forms allow-pointer-lock"
+                                srcDoc={effectiveSrcDoc}
+                                onLoad={() => setPreviewLoaded(true)}
+                                referrerPolicy="no-referrer"
+                              />
+                            ) : p.previewUrl ? (
+                              <iframe
+                                ref={previewIframeRef}
+                                key={p.previewKey}
+                                title="Isolated game preview"
+                                className="vsc-game-iframe"
+                                sandbox="allow-scripts allow-same-origin allow-modals allow-forms allow-pointer-lock allow-popups"
+                                src={`${p.previewUrl}${p.previewUrl.includes('?') ? '&' : '?'}t=${p.previewKey}`}
+                                onLoad={() => setPreviewLoaded(true)}
+                                referrerPolicy="no-referrer"
+                              />
+                            ) : (
+                              <div className="preview-loading-box">
+                                <span className="loading-spinner" />
+                                <p>Opening preview…</p>
+                              </div>
+                            )}
 
-                          {/* AI Virtual Cursor Overlay */}
-                          {aiCursor.active && (
-                            <div
-                              className={`vsc-virtual-ai-cursor ${aiCursor.clicking ? 'clicking' : ''}`}
-                              style={{
-                                transform: `translate3d(${aiCursor.x}px, ${aiCursor.y}px, 0)`,
-                              }}
-                            >
-                              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" className="ai-cursor-svg">
-                                <path d="M4.5 3L11.5 21L14.5 13.5L22 10.5L4.5 3Z" fill="#a855f7" stroke="#ffffff" strokeWidth="1.5" strokeLinejoin="round" />
-                              </svg>
-                              <span className="ai-cursor-tag">{aiCursor.label || 'Antigravity AI'}</span>
-                              {aiCursor.clicking && <span className="ai-cursor-ripple" />}
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Resolution & Scale Badge */}
-                        <div className="vsc-resolution-pill" title={`Virtual Canvas: ${currentSpec.width}×${currentSpec.height}px (Render scale: ${Math.round(scale * 100)}%)`}>
-                          <span>{currentSpec.width}×{currentSpec.height}</span>
-                          <span className="res-sep">•</span>
-                          <span>{Math.round(scale * 100)}%</span>
-                        </div>
-
-                        {/* Active simulated keys HUD */}
-                        {aiActiveKeys.length > 0 && (
-                          <div className="vsc-preview-keys-hud">
-                            <span className="keys-hud-label">AI Input:</span>
-                            {aiActiveKeys.map(k => (
-                              <kbd key={k} className="keys-hud-key">{k}</kbd>
-                            ))}
+                            {/* AI Virtual Cursor Overlay (persistent across responsive & device frames) */}
+                            {aiCursor.active && (
+                              <div
+                                className={`vsc-virtual-ai-cursor ${aiCursor.clicking ? 'clicking' : ''}`}
+                                style={{
+                                  transform: `translate3d(${aiCursor.x}px, ${aiCursor.y}px, 0)`,
+                                }}
+                              >
+                                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" className="ai-cursor-svg">
+                                  <path d="M4.5 3L11.5 21L14.5 13.5L22 10.5L4.5 3Z" fill="#a855f7" stroke="#ffffff" strokeWidth="1.5" strokeLinejoin="round" />
+                                </svg>
+                                <span className="ai-cursor-tag">{aiCursor.label || 'Antigravity AI'}</span>
+                                {aiCursor.clicking && <span className="ai-cursor-ripple" />}
+                              </div>
+                            )}
                           </div>
-                        )}
-                      </div>
-                    )}
+
+                          {/* Resolution & Scale Badge */}
+                          {!isResponsive && currentSpec && (
+                            <div className="vsc-resolution-pill" title={`Virtual Canvas: ${currentSpec.width}×${currentSpec.height}px (Render scale: ${Math.round(scale * 100)}%)`}>
+                              <span>{currentSpec.width}×{currentSpec.height}</span>
+                              <span className="res-sep">•</span>
+                              <span>{Math.round(scale * 100)}%</span>
+                            </div>
+                          )}
+
+                          {/* Active simulated keys HUD */}
+                          {aiActiveKeys.length > 0 && (
+                            <div className="vsc-preview-keys-hud">
+                              <span className="keys-hud-label">AI Input:</span>
+                              {aiActiveKeys.map(k => (
+                                <kbd key={k} className="keys-hud-key">{k}</kbd>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })()}
                   </div>
                 )
               })()}
@@ -4340,11 +4381,15 @@ export default function StudioPage(p: StudioProps) {
                         handleSendChat()
                       }
                     }}
-                    placeholder={p.isAntigravityMode
-                      ? (p.user?.connected_providers?.gemini === false
-                        ? "Ask Antigravity (Claude)… paste/drop screenshots, build SVG/Canvas games & Web Audio SFX"
-                        : "Ask Antigravity… paste/drop images, request Nano Banana art or TTS voice")
-                      : "Chat with Copilot… paste images, ask for sprites/audio or code changes"}
+                    placeholder={
+                      !p.user?.has_api_key
+                        ? "Connect a Gemini or Claude API key to chat and build games with AI…"
+                        : p.isAntigravityMode
+                        ? (p.user?.connected_providers?.anthropic && !p.user?.connected_providers?.gemini
+                          ? "Ask Antigravity (Claude)… paste/drop screenshots, build SVG/Canvas games & Web Audio SFX"
+                          : "Ask Antigravity… paste/drop images, request Nano Banana art or TTS voice")
+                        : "Chat with Copilot… paste images, ask for sprites/audio or code changes"
+                    }
                     rows={2}
                   />
 
@@ -4488,6 +4533,17 @@ export default function StudioPage(p: StudioProps) {
                         </select>
                         <ChevronDown size={9} className="vsc-model-chevron" />
                       </div>
+                    ) : p.user?.has_api_key ? (
+                      <button
+                        type="button"
+                        className="vsc-chat-pill-btn"
+                        onClick={() => (p.onRefreshModels ? void p.onRefreshModels() : p.setModal('api-key'))}
+                        title="No chat models loaded yet — click to retry syncing from your connected AI provider"
+                        style={{ flex: 1, justifyContent: 'center', gap: 5 }}
+                      >
+                        <RefreshCw size={10} />
+                        <span>Sync / Retry AI Models</span>
+                      </button>
                     ) : (
                       <button
                         type="button"
@@ -4778,8 +4834,14 @@ export default function StudioPage(p: StudioProps) {
 
       {/* Move to Folder Modal */}
       {moveModalItem && (
-        <div className="vsc-move-modal-backdrop" onClick={() => setMoveModalItem(null)}>
-          <div className="vsc-move-modal" onClick={e => e.stopPropagation()}>
+        <div
+          className="vsc-move-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Move item to folder"
+          onMouseDown={(e) => e.target === e.currentTarget && setMoveModalItem(null)}
+        >
+          <div className="vsc-move-modal">
             <div className="vsc-modal-header">
               <div className="vsc-modal-title">
                 <FolderInput size={15} className="text-accent" />
@@ -4872,7 +4934,13 @@ export default function StudioPage(p: StudioProps) {
 
       {/* Configure Model Waterfall Modal */}
       {waterfallModalOpen && (
-        <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && setWaterfallModalOpen(false)}>
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Configure Model Waterfall"
+          onMouseDown={(e) => e.target === e.currentTarget && setWaterfallModalOpen(false)}
+        >
           <div className="modal-card modal-waterfall">
             <button className="modal-close" onClick={() => setWaterfallModalOpen(false)} aria-label="Close">
               <X size={17} />
@@ -5050,8 +5118,14 @@ export default function StudioPage(p: StudioProps) {
       )}
 
       {showCoverModal && (
-        <div className="vsc-modal-overlay" onClick={() => setShowCoverModal(false)}>
-          <div className="vsc-modal-box cover-preview-dialog" onClick={e => e.stopPropagation()}>
+        <div
+          className="vsc-modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Game Cover Preview"
+          onMouseDown={(e) => e.target === e.currentTarget && setShowCoverModal(false)}
+        >
+          <div className="vsc-modal-box cover-preview-dialog">
             <div className="vsc-modal-header">
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                 <Camera size={16} className="text-lilac" />
@@ -5115,8 +5189,14 @@ export default function StudioPage(p: StudioProps) {
 
       {/* Full-Screen Chat Image Lightbox */}
       {chatLightboxUrl && (
-        <div className="chat-lightbox-backdrop" onClick={() => setChatLightboxUrl(null)}>
-          <div className="chat-lightbox-content" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="chat-lightbox-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Full-size image preview"
+          onMouseDown={(e) => e.target === e.currentTarget && setChatLightboxUrl(null)}
+        >
+          <div className="chat-lightbox-content">
             <button type="button" className="chat-lightbox-close" onClick={() => setChatLightboxUrl(null)} aria-label="Close image preview">
               <X size={18} />
             </button>
@@ -5170,7 +5250,7 @@ function IdeProfileMenu({
       <div className="vsc-popover-header">
         <div className="vsc-popover-avatar">
           {user?.avatar ? (
-            <img src={user.avatar} alt={displayName} className="vsc-popover-avatar-img" />
+            <img src={user.avatar} alt={displayName} className="vsc-popover-avatar-img" referrerPolicy="no-referrer" />
           ) : (
             <span>{initial}</span>
           )}
