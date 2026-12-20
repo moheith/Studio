@@ -322,9 +322,9 @@ export default function App() {{
             value={{draft}}
             onChange={{(e) => setDraft(e.target.value)}}
             placeholder="Add a feature idea..."
-            className="flex-1 px-4 py-2 rounded-xl bg-slate-950 border border-slate-700 focus:outline-none focus:border-violet-500"
+            className="flex-1 min-w-0 px-4 py-2 rounded-xl bg-slate-950 border border-slate-700 focus:outline-none focus:border-violet-500"
           />
-          <button type="submit" className="px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 font-semibold">Add</button>
+          <button type="submit" className="shrink-0 px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 font-semibold">Add</button>
         </form>
         <ul className="space-y-2">
           {{items.map((item, i) => (

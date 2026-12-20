@@ -118,8 +118,10 @@ function buildSrcdocBridgeScript(parentOrigin: string, assetBaseUrl?: string): s
   function resolveAssetUrl(raw) {
     if (!ASSET_BASE || typeof raw !== 'string') return raw;
     var s = raw.trim();
-    if (!s || /^(?:https?:|\/\/|data:|blob:|about:|javascript:|mailto:|#)/i.test(s)) return raw;
-    return ASSET_BASE + s.replace(/^\\.?\//, '');
+    if (!s || s.indexOf('//') === 0 || /^(?:https?:|data:|blob:|about:|javascript:|mailto:|#)/i.test(s)) return raw;
+    if (s.indexOf('./') === 0) s = s.slice(2);
+    while (s.charAt(0) === '/') s = s.slice(1);
+    return ASSET_BASE + s;
   }
   if (ASSET_BASE) {
     try {
