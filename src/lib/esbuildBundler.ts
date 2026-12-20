@@ -50,7 +50,18 @@ function resolveVirtualPath(fromFile: string, specifier: string, files: Record<s
     else resolved.push(part)
   }
   const base = resolved.join('/')
-  const candidates = [base, `${base}.tsx`, `${base}.ts`, `${base}.jsx`, `${base}.js`, `${base}/index.tsx`, `${base}/index.ts`, `${base}/index.js`]
+  const candidates = [
+    base,
+    `${base}.tsx`,
+    `${base}.ts`,
+    `${base}.jsx`,
+    `${base}.js`,
+    `${base}.mjs`,
+    `${base}/index.tsx`,
+    `${base}/index.ts`,
+    `${base}/index.jsx`,
+    `${base}/index.js`,
+  ]
   for (const cand of candidates) {
     if (cand in files) return cand
   }
@@ -58,38 +69,85 @@ function resolveVirtualPath(fromFile: string, specifier: string, files: Record<s
 }
 
 function inferLoader(path: string): EsbuildTypes.Loader {
-  if (path.endsWith('.tsx')) return 'tsx'
-  if (path.endsWith('.ts')) return 'ts'
-  if (path.endsWith('.jsx')) return 'jsx'
-  if (path.endsWith('.css')) return 'css'
-  if (path.endsWith('.json')) return 'json'
+  const lp = path.toLowerCase()
+  if (lp.endsWith('.tsx')) return 'tsx'
+  if (lp.endsWith('.ts')) return 'ts'
+  if (lp.endsWith('.jsx')) return 'jsx'
+  if (lp.endsWith('.css')) return 'css'
+  if (lp.endsWith('.json')) return 'json'
+  if (/\.(glsl|vert|frag|txt|md|svg|csv|obj|mtl)$/.test(lp)) return 'text'
   return 'js'
 }
 
-function escapeHtmlAttr(val: string): string {
-  return val.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-}
-
-function injectBaseTagIfNeeded(html: string, assetBaseUrl?: string): string {
+function normalizeAssetBase(assetBaseUrl?: string): string {
   const cleanBase = (assetBaseUrl || '').trim()
-  if (!cleanBase || !/^https?:\/\//i.test(cleanBase)) return html
-  const baseHref = cleanBase.endsWith('/') ? cleanBase : `${cleanBase}/`
-  const baseTag = `<base href="${escapeHtmlAttr(baseHref)}">`
-  if (/<base\b[^>]*>/i.test(html)) {
-    return html.replace(/<base\b[^>]*>/i, baseTag)
-  }
-  if (/<head(?:\s[^>]*)?>/i.test(html)) {
-    return html.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}\n${baseTag}`)
-  }
-  return `${baseTag}\n${html}`
+  if (!cleanBase || !/^https?:\/\//i.test(cleanBase)) return ''
+  return cleanBase.endsWith('/') ? cleanBase : `${cleanBase}/`
 }
 
-function buildSrcdocBridgeScript(parentOrigin: string): string {
+function rewriteRelativeAssetsInHtml(html: string, assetBaseUrl?: string): string {
+  const baseHref = normalizeAssetBase(assetBaseUrl)
+  if (!baseHref) return html
+  const resolveRel = (raw: string): string => {
+    const t = raw.trim()
+    if (!t || /^(?:https?:|\/\/|data:|blob:|mailto:|javascript:|#)/i.test(t)) return raw
+    return `${baseHref}${t.replace(/^\.?\//, '')}`
+  }
+  // Rewrite relative src/href attributes on media/asset tags without injecting cross-origin <base> (respects Studio base-uri 'self')
+  let out = html.replace(
+    /(<(?:img|audio|video|source|link|track)\b[^<>]*\b(?:src|href)=)(["'])([^"'<>]+)\2/gi,
+    (_full, prefix, quote, val) => `${prefix}${quote}${resolveRel(val)}${quote}`,
+  )
+  // Rewrite relative CSS url(...) references inside inline <style> blocks
+  out = out.replace(/url\(\s*(["']?)([^)"']+)\1\s*\)/gi, (full, quote, val) => {
+    const resolved = resolveRel(val)
+    return resolved === val ? full : `url(${quote}${resolved}${quote})`
+  })
+  return out
+}
+
+function buildSrcdocBridgeScript(parentOrigin: string, assetBaseUrl?: string): string {
   const safeOrigin = JSON.stringify(parentOrigin || '*')
+  const safeAssetBase = JSON.stringify(normalizeAssetBase(assetBaseUrl))
   return `
 <script src="https://cdn.jsdelivr.net/npm/modern-screenshot@4.7.0/dist/index.js" defer></script>
 <script>
 (function() {
+  // Resolve relative fetch/Image/Audio URLs against isolated play origin without violating Studio CSP base-uri 'self'
+  var ASSET_BASE = ${safeAssetBase};
+  function resolveAssetUrl(raw) {
+    if (!ASSET_BASE || typeof raw !== 'string') return raw;
+    var s = raw.trim();
+    if (!s || /^(?:https?:|\/\/|data:|blob:|about:|javascript:|mailto:|#)/i.test(s)) return raw;
+    return ASSET_BASE + s.replace(/^\\.?\//, '');
+  }
+  if (ASSET_BASE) {
+    try {
+      var _origFetch = window.fetch;
+      if (typeof _origFetch === 'function') {
+        window.fetch = function(input, init) {
+          if (typeof input === 'string') return _origFetch.call(window, resolveAssetUrl(input), init);
+          return _origFetch.call(window, input, init);
+        };
+      }
+      var _origAudio = window.Audio;
+      if (typeof _origAudio === 'function') {
+        window.Audio = function(src) { return new _origAudio(typeof src === 'string' ? resolveAssetUrl(src) : src); };
+        window.Audio.prototype = _origAudio.prototype;
+      }
+      [HTMLImageElement, HTMLAudioElement, HTMLVideoElement, HTMLSourceElement].forEach(function(Ctor) {
+        if (!Ctor || !Ctor.prototype) return;
+        var desc = Object.getOwnPropertyDescriptor(Ctor.prototype, 'src');
+        if (desc && desc.set && desc.configurable) {
+          Object.defineProperty(Ctor.prototype, 'src', {
+            get: desc.get,
+            set: function(v) { desc.set.call(this, typeof v === 'string' ? resolveAssetUrl(v) : v); },
+            configurable: true
+          });
+        }
+      });
+    } catch (_assetErr) {}
+  }
   // Opaque-origin srcDoc polyfill for localStorage & sessionStorage so games never crash with SecurityError
   try {
     var _lsProbe = window.localStorage;
@@ -269,7 +327,15 @@ function buildSrcdocBridgeScript(parentOrigin: string): string {
       function fmtVal(v) { if (v === undefined) return 'undefined'; try { return typeof v === 'object' ? JSON.stringify(v, null, 2) : String(v); } catch(_) { return String(v); } }
       try {
         var rawCode = String(e.data.code || '');
-        var res = /\\bawait\\b/.test(rawCode) ? (new Function('return (async function(){ ' + rawCode + ' })()'))() : (0, eval)(rawCode);
+        var res;
+        if (/\\bawait\\b/.test(rawCode)) {
+          var asyncFn;
+          try { asyncFn = new Function('return (async function(){ return (' + rawCode + '); })()'); }
+          catch (_) { asyncFn = new Function('return (async function(){ ' + rawCode + ' })()'); }
+          res = asyncFn();
+        } else {
+          res = (0, eval)(rawCode);
+        }
         if (res && typeof res.then === 'function') {
           res.then(function(val) { postToHost({ type: 'yulya:eval-result', evalId: evalId, ok: true, output: fmtVal(val) }); })
              .catch(function(err) { postToHost({ type: 'yulya:eval-result', evalId: evalId, ok: false, output: String(err && err.message || err) }); });
@@ -304,7 +370,9 @@ function buildSrcdocBridgeScript(parentOrigin: string): string {
         return;
       }
       if (kind === 'type') {
-        var inp = d.selector ? document.querySelector(d.selector) : document.activeElement;
+        var inp = null;
+        if (d.selector) { try { inp = document.querySelector(d.selector); } catch (_) {} }
+        if (!inp) inp = document.activeElement;
         if (inp && (inp.tagName === 'INPUT' || inp.tagName === 'TEXTAREA' || inp.isContentEditable)) {
           try {
             inp.focus();
@@ -323,7 +391,9 @@ function buildSrcdocBridgeScript(parentOrigin: string): string {
       }
       if (kind === 'scroll') {
         var sx = Number(d.deltaX || 0), sy = Number(d.deltaY || 240);
-        var scEl = (d.selector ? document.querySelector(d.selector) : null) || document.elementFromPoint(d.x || window.innerWidth/2, d.y || window.innerHeight/2) || document.body;
+        var scEl = null;
+        if (d.selector) { try { scEl = document.querySelector(d.selector); } catch (_) {} }
+        scEl = scEl || document.elementFromPoint(d.x || window.innerWidth/2, d.y || window.innerHeight/2) || document.body;
         try { scEl.dispatchEvent(new WheelEvent('wheel', { deltaX: sx, deltaY: sy, clientX: d.x || window.innerWidth/2, clientY: d.y || window.innerHeight/2, bubbles: true, cancelable: true })); } catch(_) {}
         try { window.scrollBy(sx, sy); } catch(_) {}
         return;
@@ -344,13 +414,15 @@ function buildSrcdocBridgeScript(parentOrigin: string): string {
       if (kind === 'drag') {
         var x1 = Number(d.x || 100), y1 = Number(d.y || 100), x2 = Number(d.toX || 300), y2 = Number(d.toY || 100);
         var steps = Math.max(4, Math.min(20, Number(d.steps || 10)));
-        var dt = (d.selector ? document.querySelector(d.selector) : null) || document.elementFromPoint(x1, y1) || document.querySelector('canvas') || document.body;
+        var dt = null;
+        if (d.selector) { try { dt = document.querySelector(d.selector); } catch (_) {} }
+        dt = dt || document.elementFromPoint(x1, y1) || document.querySelector('canvas') || document.body;
         try { dt.dispatchEvent(new PointerEvent('pointerdown', { clientX: x1, clientY: y1, button: 0, buttons: 1, bubbles: true })); } catch(_) {}
         try { dt.dispatchEvent(new MouseEvent('mousedown', { clientX: x1, clientY: y1, button: 0, buttons: 1, bubbles: true })); } catch(_) {}
         for (var si = 1; si <= steps; si++) {
           (function(idx) {
             var mx = x1 + ((x2 - x1) * idx) / steps, my = y1 + ((y2 - y1) * idx) / steps;
-            setTimeout(function() {
+            var dragTid = setTimeout(function() {
               try { dt.dispatchEvent(new PointerEvent('pointermove', { clientX: mx, clientY: my, buttons: 1, bubbles: true })); } catch(_) {}
               try { dt.dispatchEvent(new MouseEvent('mousemove', { clientX: mx, clientY: my, buttons: 1, bubbles: true })); } catch(_) {}
               if (idx === steps) {
@@ -358,6 +430,7 @@ function buildSrcdocBridgeScript(parentOrigin: string): string {
                 try { dt.dispatchEvent(new MouseEvent('mouseup', { clientX: x2, clientY: y2, button: 0, bubbles: true })); } catch(_) {}
               }
             }, idx * 18);
+            activeTimers.push(dragTid);
           })(si);
         }
         return;
@@ -368,11 +441,26 @@ function buildSrcdocBridgeScript(parentOrigin: string): string {
       if (d.selector) { try { target = document.querySelector(d.selector); } catch (_) {} }
       if (!target && d.text) {
         var needle = String(d.text).toLowerCase().trim();
-        var els = document.querySelectorAll('button, a, input, [role="button"], span, div');
-        for (var i = 0; i < els.length; i++) {
-          var t = (els[i].innerText || '').toLowerCase().trim();
-          if (t === needle || (needle.length >= 2 && t.indexOf(needle) !== -1)) { target = els[i]; break; }
+        function findBestTextNode(selectorList, pickDeepest) {
+          var els = document.querySelectorAll(selectorList);
+          var exactBest = null, subBest = null, bestArea = Infinity;
+          for (var i = 0; i < els.length; i++) {
+            var elC = els[i];
+            var rc = elC.getBoundingClientRect();
+            if (rc.width < 2 || rc.height < 2) continue;
+            var t = (elC.innerText || elC.value || elC.textContent || '').toLowerCase().trim();
+            var area = rc.width * rc.height;
+            if (t === needle) {
+              if (!pickDeepest) return elC;
+              if (!exactBest || area <= bestArea) { exactBest = elC; bestArea = area; }
+            } else if (needle.length >= 2 && t.indexOf(needle) !== -1) {
+              if (!pickDeepest && !subBest) subBest = elC;
+              else if (pickDeepest && (!subBest || area <= bestArea)) { subBest = elC; bestArea = area; }
+            }
+          }
+          return exactBest || subBest;
         }
+        target = findBestTextNode('button, a, input, select, [role="button"]', false) || findBestTextNode('h1, h2, h3, h4, span, p, div', true);
       }
       if (target && typeof target.closest === 'function') { var btn = target.closest('button, a, input, [role="button"]'); if (btn) target = btn; }
       if (target) { var r = target.getBoundingClientRect(); x = r.left + r.width / 2; y = r.top + r.height / 2; postToHost({ type: 'yulya:target-located', x: x, y: y, label: d.label || d.text || d.selector || 'Element' }); }
@@ -478,6 +566,10 @@ export async function bundleProjectToHtml(files: Record<string, string>, parentO
     return { ok: true, html: buildLocalPreviewFallbackHtml(files, parentOrigin, assetBaseUrl), buildMs: 0 }
   }
 
+  const usesReact = Object.keys(files).some(
+    (k) => /\.(tsx|jsx)$/i.test(k) || /\bfrom\s+['"]react(?:-dom)?(?:\/|['"])/.test(files[k] || ''),
+  )
+
   try {
     const esbuild = await getEsbuild()
     const virtualPlugin: EsbuildTypes.Plugin = {
@@ -496,7 +588,6 @@ export async function bundleProjectToHtml(files: Record<string, string>, parentO
             return { errors: [{ text: `Cannot resolve relative import '${args.path}' from '${args.importer}'` }] }
           }
           const isReactPkg = args.path === 'react' || args.path.startsWith('react/') || args.path === 'react-dom' || args.path.startsWith('react-dom/')
-          const usesReact = entryPath.endsWith('.tsx') || entryPath.endsWith('.jsx')
           let mapped: string
           if (isReactPkg) {
             mapped = `https://esm.sh/${args.path.replace(/^react(?=\/|$)/, 'react@18.3.1').replace(/^react-dom(?=\/|$)/, 'react-dom@18.3.1')}`
@@ -543,10 +634,12 @@ export async function bundleProjectToHtml(files: Record<string, string>, parentO
       return full
     })
 
-    const bridgeTag = buildSrcdocBridgeScript(parentOrigin || (typeof window !== 'undefined' ? window.location.origin : '*'))
-    outHtml = injectBaseTagIfNeeded(outHtml, assetBaseUrl)
-    const headPayload = `${safeCss ? `<style>\n${safeCss}\n</style>\n` : ''}${bridgeTag}\n`
-    if (/<\/head>/i.test(outHtml)) {
+    const bridgeTag = buildSrcdocBridgeScript(parentOrigin || (typeof window !== 'undefined' ? window.location.origin : '*'), assetBaseUrl)
+    outHtml = rewriteRelativeAssetsInHtml(outHtml, assetBaseUrl)
+    const headPayload = `${bridgeTag}\n${safeCss ? `<style>\n${safeCss}\n</style>\n` : ''}`
+    if (/<head(?:\s[^<>]*)?>/i.test(outHtml)) {
+      outHtml = outHtml.replace(/<head(?:\s[^<>]*)?>/i, (m) => `${m}\n${headPayload}`)
+    } else if (/<\/head>/i.test(outHtml)) {
       outHtml = outHtml.replace(/<\/head>/i, (m) => `${headPayload}${m}`)
     } else {
       outHtml = `${headPayload}${outHtml}`
@@ -588,7 +681,7 @@ export function buildLocalPreviewFallbackHtml(files: Record<string, string>, par
     }
     return full
   })
-  html = html.replace(/<script\b([^>]*)src=["']([^"']+)["']([^>]*)><\/script>/gi, (full, before, src, after) => {
+  html = html.replace(/<script\b([^<>]*)src=["']([^"'<>]+)["']([^<>]*)>\s*<\/script>/gi, (full, before, src, after) => {
     if (/^https?:\/\//i.test(src)) return full
     const key = norm(src)
     if (key in files) {
@@ -598,12 +691,24 @@ export function buildLocalPreviewFallbackHtml(files: Record<string, string>, par
     }
     return full
   })
-  html = injectBaseTagIfNeeded(html, assetBaseUrl)
-  const bridgeTag = buildSrcdocBridgeScript(parentOrigin || (typeof window !== 'undefined' ? window.location.origin : '*'))
-  if (/<head(?:\s[^>]*)?>/i.test(html)) {
-    html = html.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}\n${bridgeTag}`)
+  html = rewriteRelativeAssetsInHtml(html, assetBaseUrl)
+  const bridgeTag = buildSrcdocBridgeScript(parentOrigin || (typeof window !== 'undefined' ? window.location.origin : '*'), assetBaseUrl)
+  if (/<head(?:\s[^<>]*)?>/i.test(html)) {
+    html = html.replace(/<head(?:\s[^<>]*)?>/i, (m) => `${m}\n${bridgeTag}`)
   } else {
     html = `${bridgeTag}\n${html}`
   }
   return html
+}
+
+/**
+ * Render an error-overlay srcDoc WITH the Studio runtime bridge attached so both the user AND AI
+ * vision/state tools see esbuild TypeScript/JSX compile failures instead of a stale working build.
+ */
+export function buildCompileErrorHtml(errorMessage: string, parentOrigin?: string): string {
+  const safeOrigin = parentOrigin || (typeof window !== 'undefined' ? window.location.origin : '*')
+  const bridgeTag = buildSrcdocBridgeScript(safeOrigin)
+  const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  const errJson = JSON.stringify(errorMessage || 'TypeScript / JSX compile failed')
+  return `<!doctype html><html><head><meta charset="UTF-8">${bridgeTag}<style>body{margin:0;min-height:100vh;background:#0e1017;color:#fda4af;font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;padding:20px;box-sizing:border-box}h2{margin:0 0 10px;font-size:15px;color:#fb7185}pre{margin:0;white-space:pre-wrap;word-break:break-word;background:#161925;border:1px solid rgba(244,63,94,.4);border-radius:10px;padding:14px}</style></head><body><h2>TypeScript / JSX Compile Error</h2><pre>${esc(errorMessage)}</pre><script>console.error('[esbuild] ' + ${errJson});</script></body></html>`
 }

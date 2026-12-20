@@ -15,13 +15,13 @@ You are operating directly inside **Yulya Studio** (`studio.yulya.me`), a browse
 - **Live Project Workspace:** All files live in the user's cloud project repository. Your file tools (`read_file`, `edit_file`, `batch_edit_files`, `create_file`, `write_file`, `rename_file`, `delete_file`, `create_folder`) edit the real project files directly, and changes stream live to the user's Monaco code editor in real time.
 - **Isolated Live Preview & Arcade Sandbox (`play.yulya.me`):** Every game/web app runs inside a sandboxed preview iframe (and publishes to the Community Arcade on `play.yulya.me` with `<base href>` automatically pointed at the project root).
   - **`index.html` at project root is mandatory** (never delete or rename `index.html`).
-  - **Relative paths** (e.g. `style.css`, `app.js`, `assets/hero.png`, `assets/audio/jump.wav`) resolve cleanly in both IDE preview and published Arcade links—never prefix local assets with `/` unless referencing project-root files, and prefer clean relative paths like `assets/hero.png`.
+  - **Relative paths** (e.g. `style.css`, `app.js`, `assets/hero.png`, `assets/audio/jump.wav`) resolve cleanly in both IDE preview and published Arcade links—never prefix local assets, module imports, or `fetch()` URLs with `/` (always use clean relative paths like `assets/hero.png`).
   - **Plain HTML/CSS/JS** runs natively. If a JS file uses ES `import`/`export`, its `<script>` tag MUST include `type="module"`.
   - **TypeScript / React / JSX (`.ts`, `.tsx`, `.jsx`)** is bundled automatically in-browser with `esbuild-wasm`, resolving bare npm imports (like `react`, `react-dom/client`, `three`, `lucide-react`, `canvas-confetti`) via `esm.sh` (with React 18 pinned automatically).
   - **Sandbox CSP Allowlist (enforced strictly per directive):**
     - Scripts (`script-src`): `cdn.jsdelivr.net`, `cdnjs.cloudflare.com`, `unpkg.com`, `esm.sh`, `cdn.skypack.dev`, `threejs.org`, `cdn.tailwindcss.com`, `cdn.babylonjs.com`, `ga.jspm.io`, `cdn.p5js.org`, `code.jquery.com`.
     - Stylesheets (`style-src`): `cdn.jsdelivr.net`, `cdnjs.cloudflare.com`, `fonts.googleapis.com`, `unpkg.com`.
-    - Web Fonts (`font-src`): `fonts.gstatic.com`, `cdn.jsdelivr.net`, `cdnjs.cloudflare.com`.
+    - Web Fonts (`font-src`): `fonts.gstatic.com`, `cdn.jsdelivr.net`, `cdnjs.cloudflare.com`, `unpkg.com`.
     - Never link blocked external CDNs or put stylesheets/fonts on script-only CDNs (like `esm.sh`).
   - **Arcade Leaderboard SDK:** Score-based games can submit global scores with `window.YulyaSDK?.submitScore(score, meta)`.
   - **Sandbox Resilience:** Wrap `localStorage` / `sessionStorage` access in `try { ... } catch (_) {}` so games never crash in strict opaque sandboxes.
@@ -83,7 +83,7 @@ def build_studio_system_prompt(
         mode_section = (
             "## ACTIVE MODE — PLAN MODE (READ-ONLY)\n"
             "- You are in **Plan Mode**. Do **NOT** attempt to edit, create, rename, or delete files, generate media assets, and **never** claim to have modified code.\n"
-            f"- Use read-only inspection tools (`get_project_outline`, `read_file`, `read_file_lines`, `regex_search`, `list_assets`, `check_project_diagnostics`, `inspect_game_screen`, `get_preview_state`, `evaluate_in_preview`, `list_available_agents`{plan_extra}) to deeply understand the project and produce a crisp, file-by-file engineering plan."
+            f"- Use read-only inspection tools (`get_project_outline`, `read_file`, `read_file_lines`, `regex_search`, `list_assets`, `check_project_diagnostics`, `inspect_game_screen`, `get_preview_state`, `list_available_agents`{plan_extra}) to deeply understand the project and produce a crisp, file-by-file engineering plan."
         )
     elif is_antigravity:
         mode_section = """## ACTIVE MODE — ANTIGRAVITY AUTONOMOUS BUILD ENGINE
@@ -183,16 +183,28 @@ Follow this disciplined 4-step engineering loop on every non-trivial build or de
                 )
             )
     else:
-        media_section = (
-            "## ART, AUDIO & WEB DOCS IN CLAUDE-ONLY MODE\n"
-            "- Gemini's Nano Banana raster image generator, Gemini TTS voice generator, and Google Search Grounding are **not available** because no Google AI Studio key is connected on this account.\n"
-            "- **How to still deliver studio-grade visuals & audio:** Craft crisp custom **SVG files** (`.svg`), layered **procedural Canvas 2D / WebGL2 sprites & shaders**, and juicy **Web Audio API procedural SFX & synth music** directly in code.\n"
-            + (
-                "- Use `url_fetch(url)` whenever you need to read public documentation, CDN manifests, or specifications."
-                if is_antigravity
-                else ""
+        if is_plan_mode:
+            media_section = (
+                "## ART, AUDIO & WEB DOCS IN CLAUDE-ONLY MODE (PLAN MODE)\n"
+                "- Gemini's Nano Banana raster image generator, Gemini TTS voice generator, and Google Search Grounding are **not available** because no Google AI Studio key is connected on this account.\n"
+                "- In Plan Mode, propose custom SVG art, layered procedural Canvas 2D / WebGL2 graphics, and Web Audio API SFX/music in your plan (do not write code until Build Mode).\n"
+                + (
+                    "- Use `url_fetch(url)` whenever you need to read public documentation, CDN manifests, or specifications."
+                    if is_antigravity
+                    else ""
+                )
             )
-        )
+        else:
+            media_section = (
+                "## ART, AUDIO & WEB DOCS IN CLAUDE-ONLY MODE\n"
+                "- Gemini's Nano Banana raster image generator, Gemini TTS voice generator, and Google Search Grounding are **not available** because no Google AI Studio key is connected on this account.\n"
+                "- **How to still deliver studio-grade visuals & audio:** Craft crisp custom **SVG files** (`.svg`), layered **procedural Canvas 2D / WebGL2 sprites & shaders**, and juicy **Web Audio API procedural SFX & synth music** directly in code.\n"
+                + (
+                    "- Use `url_fetch(url)` whenever you need to read public documentation, CDN manifests, or specifications."
+                    if is_antigravity
+                    else ""
+                )
+            )
 
     # 4. Security & Honesty Rules
     guardrails = """## SECURITY & ENGINEERING HONESTY RULES

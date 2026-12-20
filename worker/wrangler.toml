@@ -11,4 +11,4 @@ binding = "PUBLIC_GAMES"
 bucket_name = "yulya-public"
 
 [vars]
-APP_ORIGIN = "https://app.example.com"
+APP_ORIGIN = "https://studio.yulya.me"

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html as html_lib
+import json
 from typing import Any
 
 
@@ -91,7 +92,9 @@ def get_templates_catalog() -> list[dict[str, Any]]:
 
 
 def build_template_files(template_id: str, title: str) -> dict[str, str]:
-    safe_title = html_lib.escape(title.strip() or "Untitled Project", quote=True)
+    raw_title = (title or "").strip() or "Untitled Project"
+    safe_title = html_lib.escape(raw_title, quote=True)
+    js_title = json.dumps(raw_title)
     tid = (template_id or "blank").strip().lower()
 
     if tid == "canvas-arcade":
@@ -179,6 +182,7 @@ function burst(x, y, color) {
 }
 
 function startGame() {
+  if (running) return;
   running = true; score = 0; scoreEl.textContent = '0';
   player = { x: W / 2, y: H * 0.72, r: 14 };
   orbs = []; meteors = []; particles = []; spawnTimer = 0;
@@ -188,7 +192,7 @@ function startGame() {
   requestAnimationFrame(loop);
 }
 
-['click', 'pointerdown'].forEach((ev) => startBtn.addEventListener(ev, (e) => { e.preventDefault(); startGame(); }));
+startBtn.addEventListener('click', (e) => { e.preventDefault(); startGame(); });
 
 function endGame() {
   running = false;
@@ -297,7 +301,7 @@ export default function App() {{
         <span className="inline-block text-xs font-semibold uppercase tracking-widest px-3 py-1 rounded-full bg-violet-500/20 text-violet-300 border border-violet-500/30">
           Yulya Studio · React + TS
         </span>
-        <h1 className="text-3xl font-bold tracking-tight">{safe_title}</h1>
+        <h1 className="text-3xl font-bold tracking-tight">{{{js_title}}}</h1>
         <p className="text-slate-400">Edit <code>App.tsx</code> and watch esbuild-wasm compile live in milliseconds.</p>
       </header>
 
@@ -409,8 +413,11 @@ animate(0);
 </html>""",
             "app.js": """const canvas = document.getElementById('gl');
 const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
-const vs = `attribute vec2 p; void main(){ gl_Position = vec4(p, 0.0, 1.0); }`;
-const fs = `precision highp float;
+if (!gl) {
+  document.body.innerHTML = '<div style="color:#fda4af;font:15px system-ui;padding:24px;text-align:center">WebGL is unavailable in this browser context.</div>';
+} else {
+  const vs = `attribute vec2 p; void main(){ gl_Position = vec4(p, 0.0, 1.0); }`;
+  const fs = `precision highp float;
 uniform vec2 u_res; uniform float u_time; uniform vec2 u_mouse;
 void main() {
   vec2 uv = (gl_FragCoord.xy - 0.5 * u_res) / min(u_res.x, u_res.y);
@@ -421,28 +428,38 @@ void main() {
   col += vec3(0.15, 0.45, 0.9) * exp(-d * 3.5);
   gl_FragColor = vec4(col * 0.85, 1.0);
 }`;
-function compile(type, src) {
-  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s;
-}
-const prog = gl.createProgram();
-gl.attachShader(prog, compile(gl.VERTEX_SHADER, vs));
-gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fs));
-gl.linkProgram(prog); gl.useProgram(prog);
-const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
-const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-let mx = 0.5, my = 0.5;
-addEventListener('pointermove', (e) => { mx = e.clientX / innerWidth; my = 1.0 - e.clientY / innerHeight; });
-function render(t) {
-  canvas.width = innerWidth; canvas.height = innerHeight;
-  gl.viewport(0, 0, canvas.width, canvas.height);
-  gl.uniform2f(gl.getUniformLocation(prog, 'u_res'), canvas.width, canvas.height);
-  gl.uniform1f(gl.getUniformLocation(prog, 'u_time'), t * 0.001);
-  gl.uniform2f(gl.getUniformLocation(prog, 'u_mouse'), mx, my);
-  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  function compile(type, src) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s;
+  }
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compile(gl.VERTEX_SHADER, vs));
+  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(prog); gl.useProgram(prog);
+  const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  const uRes = gl.getUniformLocation(prog, 'u_res');
+  const uTime = gl.getUniformLocation(prog, 'u_time');
+  const uMouse = gl.getUniformLocation(prog, 'u_mouse');
+  function resizeGl() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.max(1, Math.floor(innerWidth * dpr));
+    canvas.height = Math.max(1, Math.floor(innerHeight * dpr));
+    gl.viewport(0, 0, canvas.width, canvas.height);
+  }
+  addEventListener('resize', resizeGl);
+  resizeGl();
+  let mx = 0.5, my = 0.5;
+  addEventListener('pointermove', (e) => { mx = e.clientX / innerWidth; my = 1.0 - e.clientY / innerHeight; });
+  function render(t) {
+    gl.uniform2f(uRes, canvas.width, canvas.height);
+    gl.uniform1f(uTime, t * 0.001);
+    gl.uniform2f(uMouse, mx, my);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    requestAnimationFrame(render);
+  }
   requestAnimationFrame(render);
 }
-requestAnimationFrame(render);
 """,
         }
 
@@ -591,9 +608,14 @@ function render() {
 }
 [c1, c2, ang].forEach((el) => el.addEventListener('input', render));
 copyBtn.addEventListener('click', () => {
-  navigator.clipboard?.writeText(out.textContent);
-  copyBtn.textContent = 'Copied!';
-  setTimeout(() => { copyBtn.textContent = 'Copy CSS'; }, 1200);
+  const p = navigator.clipboard?.writeText ? navigator.clipboard.writeText(out.textContent || '') : Promise.reject();
+  p.then(() => {
+    copyBtn.textContent = 'Copied!';
+    setTimeout(() => { copyBtn.textContent = 'Copy CSS'; }, 1200);
+  }).catch(() => {
+    copyBtn.textContent = 'Select CSS above to copy';
+    setTimeout(() => { copyBtn.textContent = 'Copy CSS'; }, 1600);
+  });
 });
 render();""",
         }

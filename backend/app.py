@@ -18,10 +18,12 @@ import time
 import uuid
 import weakref
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 from xml.sax.saxutils import escape as xml_escape
 
 import httpx
@@ -687,12 +689,15 @@ async def persist_project_file(
     content: bytes,
     expected_etag: str | None = None,
     enforce_etag: bool = False,
+    require_new: bool = False,
 ) -> str:
     project_id = project["id"]
     if len(content) > MAX_SINGLE_FILE_BYTES:
         raise HTTPException(413, "Maximum file size is 5 MiB")
     async with _project_file_lock(project_id):
         existing = await store.collection("files").find_one({"project_id": project_id, "path": path})
+        if require_new and existing:
+            raise HTTPException(409, f"File '{path}' already exists; use edit_file or write_file to update it.")
         if enforce_etag and (existing or {}).get("etag") != expected_etag:
             raise HTTPException(409, "This file changed while the edit was in progress. Reload before saving.")
         rows = await file_index(project_id)
@@ -1941,6 +1946,95 @@ async def gemini_key(user: dict[str, Any]) -> str:
     return key
 
 
+_LIVE_MODELS_TTL_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_ACTIVE_USER_STREAMS: dict[str, int] = {}
+_REGEX_SCAN_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="yulya-regex")
+_UNSAFE_REGEX_RE = re.compile(
+    r"(\([^()]*[*+?][^()]*\)\s*[*+?{]"  # nested quantifiers like (a+)+, (a*)*, (a+){2,}
+    r"|\\[1-9]"                          # backreferences
+    r"|\(\?[<!=])"                       # lookaheads / lookbehinds
+)
+
+
+def _live_models_cache_key(user: dict[str, Any]) -> str:
+    pk = user.get("provider_keys") if isinstance(user.get("provider_keys"), dict) else {}
+    g_fp = str(user.get("api_key_fingerprint") or (pk.get("gemini") or {}).get("fingerprint") or "")[:16]
+    a_fp = str((pk.get("anthropic") or {}).get("fingerprint") or "")[:16]
+    return f"{user.get('id', '')}:{g_fp}:{a_fp}"
+
+
+def _get_cached_live_models(user: dict[str, Any]) -> list[dict[str, Any]]:
+    key = _live_models_cache_key(user)
+    entry = _LIVE_MODELS_TTL_CACHE.get(key)
+    if entry and (time.time() - entry[0]) < 300.0:
+        return list(entry[1])
+    return []
+
+
+def _set_cached_live_models(user: dict[str, Any], rows: list[dict[str, Any]]) -> None:
+    if len(_LIVE_MODELS_TTL_CACHE) > 256:
+        now_t = time.time()
+        stale = [k for k, (ts, _) in _LIVE_MODELS_TTL_CACHE.items() if now_t - ts > 300.0]
+        for k in stale:
+            _LIVE_MODELS_TTL_CACHE.pop(k, None)
+        if len(_LIVE_MODELS_TTL_CACHE) > 256:
+            _LIVE_MODELS_TTL_CACHE.clear()
+    _LIVE_MODELS_TTL_CACHE[_live_models_cache_key(user)] = (time.time(), list(rows))
+
+
+async def _iter_lines_with_keepalive(resp: Any, interval: float = 15.0):
+    """Yield upstream SSE lines, or None every `interval` seconds while upstream thinks silently."""
+    line_iter = resp.aiter_lines()
+    pending: asyncio.Task[str] | None = None
+    try:
+        while True:
+            if pending is None:
+                pending = asyncio.create_task(line_iter.__anext__())
+            done, _ = await asyncio.wait({pending}, timeout=interval)
+            if not done:
+                yield None
+                continue
+            task = pending
+            pending = None
+            try:
+                yield task.result()
+            except StopAsyncIteration:
+                break
+    finally:
+        if pending is not None and not pending.done():
+            pending.cancel()
+            try:
+                await pending
+            except BaseException:
+                pass
+
+
+def _prune_canonical_history_images_inplace(history: list[dict[str, Any]], keep_recent: int = 2) -> None:
+    """Drop stale base64 images from older in-memory history turns so multi-step vision runs never balloon Render RAM."""
+    seen = 0
+    for msg in reversed(history):
+        for blk in reversed(msg.get("blocks") or []):
+            if blk.get("type") == "image" and blk.get("data"):
+                seen += 1
+                if seen > keep_recent:
+                    blk.pop("data", None)
+                    blk["type"] = "text"
+                    blk["text"] = "[Earlier user image omitted from context]"
+            elif blk.get("type") == "tool_result" and blk.get("images"):
+                kept: list[tuple[str, str]] = []
+                dropped = 0
+                for pair in reversed(blk["images"]):
+                    seen += 1
+                    if seen <= keep_recent:
+                        kept.append(pair)
+                    else:
+                        dropped += 1
+                kept.reverse()
+                blk["images"] = kept
+                if dropped:
+                    blk["omitted_images_note"] = "[Earlier preview screenshot omitted to stay within memory/vision budget]"
+
+
 @app.get("/api/models")
 async def models(response: Response, user: dict[str, Any] = Depends(current_user)):
     response.headers["Cache-Control"] = "no-store"
@@ -1962,6 +2056,8 @@ async def models(response: Response, user: dict[str, Any] = Depends(current_user
             ANTHROPIC_API_VERSION,
             client=client,
         )
+    if rows:
+        _set_cached_live_models(user, rows)
     best_live = pick_best_multi_provider_model(rows)
     best_row = next((r for r in rows if r["id"] == best_live), None)
     best_label = (best_row or {}).get("display_name") or best_live or "Best Available"
@@ -3089,6 +3185,8 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
     project = await owned_project(user, project_id)
     pid = project["id"]
     await rate_limit("ai-request", user["id"], 20)
+    if _ACTIVE_USER_STREAMS.get(user["id"], 0) >= 2:
+        raise HTTPException(429, "You already have 2 active AI generations running. Wait or stop one first.")
 
     connected_map = get_connected_providers_map(user)
     gemini_api_key = resolve_user_provider_key(user, "gemini", key_cipher.decrypt)
@@ -3106,7 +3204,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
     if raw_model.startswith("antigravity:"):
         raw_model = raw_model.split(":", 1)[1].strip()
     is_antigravity = bool(body.antigravity) or "antigravity" in raw_model.lower()
-    live_models_cache: list[dict[str, Any]] = []
+    live_models_cache: list[dict[str, Any]] = _get_cached_live_models(user)
     user_doc = await store.collection("users").find_one({"id": user["id"]}) or {}
     has_custom_waterfall = bool(user_doc.get("waterfall"))
     user_waterfall = normalize_waterfall(user_doc.get("waterfall"))
@@ -3124,6 +3222,8 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                     ANTHROPIC_API_VERSION,
                     client=list_client,
                 )
+            if live_models_cache:
+                _set_cached_live_models(user, live_models_cache)
             resolved_auto = pick_best_multi_provider_model(live_models_cache)
         except Exception as exc:
             logger.warning("Antigravity auto model discovery fallback: %s", exc)
@@ -3169,9 +3269,19 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
     ctx_budget = 220_000 if is_antigravity else 120_000
     for item in messages:
         if item["path"].lower().endswith(TEXT_EXTENSIONS):
+            est_size = int(item.get("size") or 0)
+            if total_ctx_chars >= ctx_budget or (est_size > 0 and total_ctx_chars + min(est_size, 60000) > ctx_budget):
+                file_context[item["path"]] = f"[Omitted from inline snapshot ({est_size} bytes) — call read_file('{item['path']}') or read_file_lines('{item['path']}', 1, 200) to inspect full contents]"
+                continue
             raw_txt = (await project_file_content(project, item["path"])).decode("utf-8", "replace")
-            if total_ctx_chars + len(raw_txt) <= ctx_budget:
-                file_context[item["path"]] = raw_txt[:60000]
+            if total_ctx_chars + min(len(raw_txt), 60000) <= ctx_budget:
+                if len(raw_txt) > 60000:
+                    file_context[item["path"]] = (
+                        raw_txt[:60000]
+                        + f"\n/* ... [TRUNCATED: showing first 60,000 of {len(raw_txt)} chars — read remaining lines with read_file_lines before rewriting!] */"
+                    )
+                else:
+                    file_context[item["path"]] = raw_txt
                 total_ctx_chars += len(file_context[item["path"]])
             else:
                 file_context[item["path"]] = f"[Omitted from inline snapshot ({len(raw_txt)} chars) — call read_file('{item['path']}') to inspect full contents]"
@@ -3243,13 +3353,13 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
             "description": "Fast headless probe of the running game preview: returns title, viewport size, canvas dimensions, interactive element coordinates, visible text snippet, and recent console logs/errors without screenshot overhead.",
             "parameters": {"type": "OBJECT", "properties": {}},
         },
+    ]
+    write_tools = [
         {
             "name": "evaluate_in_preview",
             "description": "Execute diagnostic or state-inspection JavaScript (sync or async with await) inside the isolated game preview iframe (e.g., read score/entities/FPS, check canvas brightness, trigger levels/states, inspect computed CSS) and return its serialized output.",
             "parameters": {"type": "OBJECT", "properties": {"code": {"type": "STRING", "description": "JavaScript code or expression to evaluate inside the sandboxed game preview."}}, "required": ["code"]},
         },
-    ]
-    write_tools = [
         {
             "name": "edit_file",
             "description": "PREFERRED for editing existing files: perform a surgical literal search-and-replace patch instead of rewriting the whole file. Include 2-3 surrounding lines so 'search' is unique.",
@@ -3448,13 +3558,28 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
 
     canonical_tools = gemini_declarations_to_canonical(func_tools)
 
-    # Provider-neutral canonical conversation history (serializes cleanly to Gemini OR Anthropic Claude, even across mid-turn Waterfall failovers!)
+    # Provider-neutral canonical conversation history with sliding-window char budget (prevents 400 prompt-too-long locks on Claude 200K!)
+    hist_char_budget = 120_000 if primary_provider == "anthropic" else 240_000
+    selected_turns: list[dict[str, Any]] = []
+    used_hist_chars = 0
+    for turn in reversed(previous_turns):
+        if turn.get("status") == "error":
+            continue
+        p_txt = str(turn.get("prompt") or "")
+        r_txt = str(turn.get("response") or "")
+        turn_len = len(p_txt) + len(r_txt)
+        if selected_turns and (used_hist_chars + turn_len) > hist_char_budget:
+            break
+        selected_turns.append(turn)
+        used_hist_chars += turn_len
+    selected_turns.reverse()
+
     canonical_history: list[dict[str, Any]] = []
-    for turn in previous_turns:
+    for turn in selected_turns:
         if turn.get("prompt"):
-            canonical_history.append({"role": "user", "blocks": [{"type": "text", "text": str(turn["prompt"])}]})
+            canonical_history.append({"role": "user", "blocks": [{"type": "text", "text": str(turn["prompt"])[:24000]}]})
         if turn.get("response"):
-            canonical_history.append({"role": "assistant", "provider": "history", "blocks": [{"type": "text", "text": str(turn["response"])}]})
+            canonical_history.append({"role": "assistant", "provider": "history", "blocks": [{"type": "text", "text": str(turn["response"])[:32000]}]})
 
     user_blocks: list[dict[str, Any]] = [
         {
@@ -3546,6 +3671,8 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
         for i, (p_id, m_id) in enumerate(chain_pairs)
     ]
 
+    _ACTIVE_USER_STREAMS[user["id"]] = _ACTIVE_USER_STREAMS.get(user["id"], 0) + 1
+
     async def stream():
         nonlocal canonical_history, live_models_cache
         response_text: list[str] = []
@@ -3563,6 +3690,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
         cap_4096_models: set[str] = set()
         prompt_cache: dict[tuple[str, str], str] = {}
         max_tokens_continuations = 0
+        generated_media_this_turn = 0
         finalized = False
 
         def _ensure_text_path(rel_p: str) -> str:
@@ -3680,6 +3808,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                             ant_body["output_config"] = effort_param
 
                         active_blocks: dict[int, dict[str, Any]] = {}
+                        saw_message_stop = False
                         try:
                             async with client.stream(
                                 "POST",
@@ -3718,7 +3847,11 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                     else:
                                         failed_reason = f"Anthropic API error ({resp.status_code}): {err_text}" if err_text else f"Anthropic API error ({resp.status_code})"
                                 else:
-                                    async for line in resp.aiter_lines():
+                                    async for line in _iter_lines_with_keepalive(resp, interval=15.0):
+                                        if line is None:
+                                            yield ": keepalive\n\n"
+                                            last_sse_emit = time.time()
+                                            continue
                                         if time.time() - last_sse_emit > 15:
                                             yield ": keepalive\n\n"
                                             last_sse_emit = time.time()
@@ -3732,7 +3865,9 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                         except json.JSONDecodeError:
                                             continue
                                         evt_type = payload.get("type")
-                                        if evt_type == "error":
+                                        if evt_type == "message_stop":
+                                            saw_message_stop = True
+                                        elif evt_type == "error":
                                             err_obj = payload.get("error") or {}
                                             failed_reason = f"Claude stream error: {err_obj.get('message') or err_obj.get('type') or 'upstream error'}"
                                             break
@@ -3816,18 +3951,25 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                             elif btype == "tool_use":
                                                 pj = (blk.get("_partial_json") or "").strip()
                                                 parsed_in: dict[str, Any] = blk.get("input") or {}
+                                                parse_err: str | None = None
                                                 if pj:
                                                     try:
                                                         loaded_in = json.loads(pj)
                                                         if isinstance(loaded_in, dict):
                                                             parsed_in = loaded_in
-                                                    except json.JSONDecodeError:
+                                                        else:
+                                                            parse_err = "Tool input JSON must be an object."
+                                                    except json.JSONDecodeError as je:
                                                         parsed_in = {}
+                                                        parse_err = f"Malformed JSON arguments ({je.msg}). Retry with valid JSON or smaller edit_file patches."
                                                 tu_id = blk["id"]
                                                 tu_name = blk["name"]
                                                 raw_assistant_parts.append({"type": "tool_use", "id": tu_id, "name": tu_name, "input": parsed_in})
                                                 canonical_assistant_blocks.append({"type": "tool_call", "id": tu_id, "name": tu_name, "args": parsed_in})
-                                                tool_calls.append({"id": tu_id, "name": tu_name, "args": parsed_in})
+                                                tc_entry: dict[str, Any] = {"id": tu_id, "name": tu_name, "args": parsed_in}
+                                                if parse_err:
+                                                    tc_entry["_parse_error"] = parse_err
+                                                tool_calls.append(tc_entry)
                                         elif evt_type == "message_delta":
                                             md = payload.get("delta") or {}
                                             if md.get("stop_reason") == "max_tokens":
@@ -3841,6 +3983,8 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                         if blk.get("type") == "text" and blk.get("text"):
                                             raw_assistant_parts.append({"type": "text", "text": blk["text"]})
                                             canonical_assistant_blocks.append({"type": "text", "text": blk["text"]})
+                                    if not saw_message_stop and not failed_reason and not turn_interrupted_by_tokens and not tool_calls and not call_text_generated:
+                                        failed_reason = "Anthropic stream closed unexpectedly before producing a response"
                         except httpx.TimeoutException:
                             failed_reason = "Anthropic upstream request timed out"
                         except Exception as exc:
@@ -3848,7 +3992,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                             failed_reason = "Anthropic upstream connection interrupted"
                     else:
                         # ---- GOOGLE GEMINI STREAMING ENGINE (:streamGenerateContent?alt=sse) ----
-                        gem_contents = canonical_history_to_gemini(canonical_history, keep_recent_images=2)
+                        gem_contents = canonical_history_to_gemini(canonical_history, keep_recent_images=2, active_model=active_model)
                         gem_tools = format_tools_for_provider(canonical_tools, "gemini")
                         request_body: dict[str, Any] = {
                             "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -3888,7 +4032,11 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                         failed_reason = f"API error ({resp.status_code}): {err_text}" if err_text else f"API error ({resp.status_code})"
                                 else:
                                     fc_idx = 0
-                                    async for line in resp.aiter_lines():
+                                    async for line in _iter_lines_with_keepalive(resp, interval=15.0):
+                                        if line is None:
+                                            yield ": keepalive\n\n"
+                                            last_sse_emit = time.time()
+                                            continue
                                         if time.time() - last_sse_emit > 15:
                                             yield ": keepalive\n\n"
                                             last_sse_emit = time.time()
@@ -3915,8 +4063,11 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                             call_total_tokens = u.get("totalTokenCount", call_total_tokens)
 
                                         for candidate in payload.get("candidates", []):
-                                            if candidate.get("finishReason") == "MAX_TOKENS":
+                                            fin = str(candidate.get("finishReason") or "").upper()
+                                            if fin == "MAX_TOKENS":
                                                 turn_interrupted_by_tokens = True
+                                            elif fin in {"SAFETY", "RECITATION", "MALFORMED_FUNCTION_CALL", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"} and not tool_calls and not call_text_generated:
+                                                failed_reason = f"Model stopped with finishReason={fin}"
                                             if candidate.get("groundingMetadata"):
                                                 gm = candidate["groundingMetadata"]
                                                 c_queries = gm.get("webSearchQueries", [])
@@ -3951,13 +4102,19 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                                     t = part.get("text", "")
                                                     if t:
                                                         thought_text.append(t)
-                                                        canonical_assistant_blocks.append({"type": "thought", "text": t})
+                                                        if canonical_assistant_blocks and canonical_assistant_blocks[-1].get("type") == "thought":
+                                                            canonical_assistant_blocks[-1]["text"] += t
+                                                        else:
+                                                            canonical_assistant_blocks.append({"type": "thought", "text": t})
                                                         yield "event: thought\ndata: " + json.dumps({"text": t}) + "\n\n"
                                                         last_sse_emit = time.time()
                                                 elif part.get("text"):
                                                     call_text_generated.append(part["text"])
                                                     response_text.append(part["text"])
-                                                    canonical_assistant_blocks.append({"type": "text", "text": part["text"]})
+                                                    if canonical_assistant_blocks and canonical_assistant_blocks[-1].get("type") == "text":
+                                                        canonical_assistant_blocks[-1]["text"] += part["text"]
+                                                    else:
+                                                        canonical_assistant_blocks.append({"type": "text", "text": part["text"]})
                                                     yield "event: token\ndata: " + json.dumps({"text": part["text"]}) + "\n\n"
                                                     last_sse_emit = time.time()
                                                 if part.get("functionCall"):
@@ -4023,6 +4180,20 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                             current_stat["status"] = "cascaded"
                             current_chain_idx += 1
                             next_info = chain_info[current_chain_idx]
+                            if "".join(call_text_generated).strip():
+                                sep_txt = "\n\n"
+                                response_text.append(sep_txt)
+                                yield "event: token\ndata: " + json.dumps({"text": sep_txt}) + "\n\n"
+                                canonical_history.append({
+                                    "role": "assistant",
+                                    "provider": "truncated",
+                                    "model": active_model,
+                                    "blocks": [{"type": "text", "text": "".join(call_text_generated)}],
+                                })
+                                canonical_history.append({
+                                    "role": "user",
+                                    "blocks": [{"type": "text", "text": "The previous model was interrupted mid-response. Continue cleanly from where it stopped without repeating text."}],
+                                })
                             trans_event = {
                                 "from_model": active_model,
                                 "from_provider": active_provider,
@@ -4097,7 +4268,18 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                             "generate_audio_asset",
                             "update_project_metadata",
                             "capture_cover_snapshot",
+                            "evaluate_in_preview",
                         }
+                        if tc.get("_parse_error"):
+                            tool_result_blocks.append({
+                                "type": "tool_result",
+                                "tool_call_id": tc_id,
+                                "gemini_call_id": tc_gemini_id,
+                                "name": name,
+                                "result": {"error": str(tc["_parse_error"])},
+                                "images": [],
+                            })
+                            continue
                         if name in mutating_tools and is_plan_mode:
                             tool_result_blocks.append({
                                 "type": "tool_result",
@@ -4133,13 +4315,31 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 if not isinstance(raw_p, str) or not raw_p.strip():
                                     raise HTTPException(400, "read_file requires a non-empty string 'path'")
                                 rel_r = _ensure_text_path(files_store._relative(raw_p))
-                                result = {"content": (await project_file_content(project, rel_r)).decode("utf-8", "replace")[:50000]}
+                                fdoc_r = await store.collection("files").find_one({"owner_id": project["owner_id"], "project_id": pid, "path": rel_r})
+                                if not fdoc_r or not isinstance(fdoc_r.get("content"), (bytes, bytearray)):
+                                    raise HTTPException(404, f"File '{rel_r}' not found")
+                                if fdoc_r.get("etag"):
+                                    baseline_etags[rel_r] = fdoc_r["etag"]
+                                full_txt_r = bytes(fdoc_r["content"]).decode("utf-8", "replace")
+                                trunc_r = len(full_txt_r) > 50000
+                                result = {
+                                    "path": rel_r,
+                                    "content": full_txt_r[:50000],
+                                    "truncated": trunc_r,
+                                    "total_chars": len(full_txt_r),
+                                    "total_lines": full_txt_r.count("\n") + 1,
+                                }
                             elif name == "read_file_lines":
                                 raw_p = args.get("path")
                                 if not isinstance(raw_p, str) or not raw_p.strip():
                                     raise HTTPException(400, "read_file_lines requires a non-empty string 'path'")
                                 rel = _ensure_text_path(files_store._relative(raw_p))
-                                raw_lines = (await project_file_content(project, rel)).decode("utf-8", "replace").splitlines()
+                                fdoc_l = await store.collection("files").find_one({"owner_id": project["owner_id"], "project_id": pid, "path": rel})
+                                if not fdoc_l or not isinstance(fdoc_l.get("content"), (bytes, bytearray)):
+                                    raise HTTPException(404, f"File '{rel}' not found")
+                                if fdoc_l.get("etag"):
+                                    baseline_etags[rel] = fdoc_l["etag"]
+                                raw_lines = bytes(fdoc_l["content"]).decode("utf-8", "replace").splitlines()
                                 total_l = len(raw_lines)
                                 start_l = max(1, int(args.get("start_line") or 1))
                                 end_l = min(total_l, max(start_l, int(args.get("end_line") or (start_l + 120))))
@@ -4151,32 +4351,43 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 pat_raw = str(args.get("pattern") or "").strip()
                                 if not pat_raw or len(pat_raw) > 200:
                                     raise HTTPException(400, "Regex pattern must be 1–200 characters")
+                                if _UNSAFE_REGEX_RE.search(pat_raw):
+                                    raise HTTPException(400, "Regex pattern contains nested quantifiers, backreferences, or lookarounds that could stall search. Simplify the pattern or use search_files.")
                                 try:
                                     compiled = re.compile(pat_raw, re.IGNORECASE)
                                 except re.error as regex_err:
                                     raise HTTPException(400, f"Invalid regex pattern: {regex_err}")
                                 ext_filter = str(args.get("file_extension") or "").strip().lower()
                                 files_to_scan: list[tuple[str, str]] = []
+                                scanned_bytes = 0
                                 for item in await file_index(pid):
                                     p_item = item["path"]
                                     if not p_item.lower().endswith(TEXT_EXTENSIONS):
                                         continue
                                     if ext_filter and not p_item.lower().endswith(ext_filter):
                                         continue
-                                    files_to_scan.append((p_item, (await project_file_content(project, p_item)).decode("utf-8", "replace")))
+                                    if scanned_bytes >= 4 * 1024 * 1024:
+                                        break
+                                    raw_b = await project_file_content(project, p_item)
+                                    scanned_bytes += len(raw_b)
+                                    files_to_scan.append((p_item, raw_b.decode("utf-8", "replace")))
 
                                 def _run_regex_scan() -> list[dict[str, Any]]:
                                     found: list[dict[str, Any]] = []
+                                    deadline_r = time.monotonic() + 1.5
                                     for p_item, txt in files_to_scan:
                                         for line_number, ln in enumerate(txt.splitlines(), 1):
-                                            if compiled.search(ln[:2000]):
+                                            if time.monotonic() > deadline_r:
+                                                return found
+                                            if compiled.search(ln[:1000]):
                                                 found.append({"path": p_item, "line": line_number, "text": ln[:500]})
                                                 if len(found) >= 100:
                                                     return found
                                     return found
 
+                                loop_r = asyncio.get_running_loop()
                                 try:
-                                    matches = await asyncio.wait_for(asyncio.to_thread(_run_regex_scan), timeout=2.0)
+                                    matches = await asyncio.wait_for(loop_r.run_in_executor(_REGEX_SCAN_EXECUTOR, _run_regex_scan), timeout=2.0)
                                 except asyncio.TimeoutError:
                                     raise HTTPException(400, "Regex search timed out (pattern too complex); simplify the regex or use search_files.")
                                 result = {"matches": matches, "count": len(matches)}
@@ -4328,9 +4539,13 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 raw_p = args.get("path")
                                 if not isinstance(raw_p, str) or not raw_p.strip():
                                     raise HTTPException(400, "edit_file requires a non-empty string 'path'")
+                                if not isinstance(args.get("search"), str) or not args["search"]:
+                                    raise HTTPException(400, "edit_file requires a non-empty string 'search'")
+                                if not isinstance(args.get("replace"), str):
+                                    raise HTTPException(400, "edit_file requires a string 'replace' argument (use empty string explicitly only to delete)")
                                 rel = _ensure_text_path(files_store._relative(raw_p))
                                 current_txt = (await project_file_content(project, rel)).decode("utf-8", "replace")
-                                patched_txt, _ = apply_search_replace(current_txt, str(args.get("search") or ""), str(args.get("replace") or ""))
+                                patched_txt, _ = apply_search_replace(current_txt, args["search"], args["replace"])
                                 encoded = patched_txt.encode("utf-8")
                                 etag = await persist_project_file(project, rel, encoded, baseline_etags.get(rel), enforce_etag=bool(baseline_etags.get(rel)))
                                 baseline_etags[rel] = etag
@@ -4349,9 +4564,11 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                     if not isinstance(edit_item, dict):
                                         continue
                                     try:
+                                        if not isinstance(edit_item.get("search"), str) or not edit_item["search"] or not isinstance(edit_item.get("replace"), str):
+                                            raise HTTPException(400, "Each edit requires string 'search' and 'replace' fields")
                                         rel = _ensure_text_path(files_store._relative(str(edit_item.get("path") or "")))
                                         current_txt = (await project_file_content(project, rel)).decode("utf-8", "replace")
-                                        patched_txt, _ = apply_search_replace(current_txt, str(edit_item.get("search") or ""), str(edit_item.get("replace") or ""))
+                                        patched_txt, _ = apply_search_replace(current_txt, edit_item["search"], edit_item["replace"])
                                         encoded = patched_txt.encode("utf-8")
                                         etag = await persist_project_file(project, rel, encoded, baseline_etags.get(rel), enforce_etag=bool(baseline_etags.get(rel)))
                                         baseline_etags[rel] = etag
@@ -4413,7 +4630,12 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                             elif name == "generate_image_asset":
                                 if not gemini_api_key:
                                     result = {"error": "generate_image_asset requires a connected Google Gemini API key. In Claude-only mode, craft crisp inline/file SVGs or procedural Canvas 2D/WebGL sprites instead."}
+                                elif generated_media_this_turn >= 6:
+                                    result = {"error": "Per-turn media generation cap (6 assets) reached. Ask the user before generating more assets."}
                                 else:
+                                    prompt_val = str(args.get("prompt") or "").strip()
+                                    if len(prompt_val) < 3:
+                                        raise HTTPException(400, "generate_image_asset requires a descriptive 'prompt' (at least 3 characters)")
                                     rel = files_store._relative(str(args.get("path") or "assets/generated.png"))
                                     if Path(rel).suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
                                         raise HTTPException(400, "Image asset path must end in .png, .jpg, or .webp")
@@ -4421,16 +4643,21 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                     if want_transparent and Path(rel).suffix.lower() != ".png":
                                         rel = str(Path(rel).with_suffix(".png")).replace("\\", "/")
                                     ref_imgs: list[tuple[str, bytes]] = []
+                                    ref_total_bytes = 0
                                     raw_refs = args.get("reference_paths")
                                     if isinstance(raw_refs, list):
                                         for ref_p in raw_refs[:4]:
                                             try:
                                                 ref_rel = files_store._relative(str(ref_p))
+                                                if Path(ref_rel).suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
+                                                    continue
                                                 ref_bytes = await project_file_content(project, ref_rel)
+                                                if ref_total_bytes + len(ref_bytes) > 10 * 1024 * 1024:
+                                                    continue
+                                                ref_total_bytes += len(ref_bytes)
                                                 ref_imgs.append((_mime(ref_rel), ref_bytes))
                                             except Exception:
                                                 continue
-                                    prompt_val = str(args.get("prompt") or "")
                                     aspect_val = str(args.get("aspect_ratio") or "").strip() or None
                                     yield "event: status\ndata: " + json.dumps({"message": f"Generating '{rel}' with Nano Banana {'3 (Transparent PNG)' if want_transparent else '3'}…"}) + "\n\n"
                                     img_task = asyncio.create_task(
@@ -4452,9 +4679,10 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                     finally:
                                         if not img_task.done():
                                             img_task.cancel()
+                                    generated_media_this_turn += 1
                                     etag = await persist_project_file(project, rel, raw_img, None, enforce_etag=False)
                                     baseline_etags[rel] = etag
-                                    media_url = f"/api/projects/{pid}/files/{rel}?v={_now()}"
+                                    media_url = f"/api/projects/{pid}/files/{quote(rel, safe='/')}?v={_now()}"
                                     media_item = {
                                         "kind": "image",
                                         "path": rel,
@@ -4475,11 +4703,15 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                             elif name == "generate_audio_asset":
                                 if not gemini_api_key:
                                     result = {"error": "generate_audio_asset requires a connected Google Gemini API key. In Claude-only mode, synthesize SFX and music directly with the Web Audio API."}
+                                elif generated_media_this_turn >= 6:
+                                    result = {"error": "Per-turn media generation cap (6 assets) reached. Ask the user before generating more assets."}
                                 else:
+                                    tts_text = str(args.get("text") or "").strip()
+                                    if not tts_text:
+                                        raise HTTPException(400, "generate_audio_asset requires a non-empty 'text' string")
                                     rel = files_store._relative(str(args.get("path") or "assets/audio/voice.wav"))
                                     if Path(rel).suffix.lower() != ".wav":
                                         raise HTTPException(400, "Audio asset path must end in .wav")
-                                    tts_text = str(args.get("text") or "")
                                     tts_voice = str(args.get("voice") or "Kore")
                                     tts_style = str(args.get("style") or "clear and expressive")
                                     yield "event: status\ndata: " + json.dumps({"message": f"Synthesizing '{rel}' ({tts_voice}) with Gemini 3.8 TTS…"}) + "\n\n"
@@ -4495,9 +4727,10 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                     finally:
                                         if not tts_task.done():
                                             tts_task.cancel()
+                                    generated_media_this_turn += 1
                                     etag = await persist_project_file(project, rel, raw_wav, None, enforce_etag=False)
                                     baseline_etags[rel] = etag
-                                    media_url = f"/api/projects/{pid}/files/{rel}?v={_now()}"
+                                    media_url = f"/api/projects/{pid}/files/{quote(rel, safe='/')}?v={_now()}"
                                     media_item = {
                                         "kind": "audio",
                                         "path": rel,
@@ -4586,11 +4819,8 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 if not isinstance(raw_p, str) or not raw_p.strip() or raw_p.strip() == "/":
                                     raise HTTPException(400, "create_file requires a valid relative file path")
                                 rel = _ensure_text_path(files_store._relative(raw_p))
-                                existing_f = await store.collection("files").find_one({"project_id": pid, "path": rel}, {"path": 1})
-                                if existing_f:
-                                    raise HTTPException(409, f"File '{rel}' already exists; use edit_file or write_file to update it.")
                                 content_bytes = str(args.get("content") or "").encode("utf-8")
-                                etag = await persist_project_file(project, rel, content_bytes, None, enforce_etag=False)
+                                etag = await persist_project_file(project, rel, content_bytes, None, enforce_etag=False, require_new=True)
                                 baseline_etags[rel] = etag
                                 result = {"created": rel, "size": len(content_bytes)}
                                 turn_tools.append({"name": "create_file", "path": rel})
@@ -4679,9 +4909,13 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 yield "event: reload_preview\ndata: {}\n\n"
                             elif name == "inspect_game_screen":
                                 # True Multimodal Vision Loop via VisionToolBroker!
-                                dev_mode = str(args.get("device_mode") or "desktop").lower()
+                                raw_dev = str(args.get("device_mode") or "").strip().lower()
+                                dev_mode = raw_dev if raw_dev in {"responsive", "desktop", "tablet", "mobile"} else ""
                                 call_id, fut = vision_broker.register(user["id"], pid)
-                                yield "event: inspect_game_screen\ndata: " + json.dumps({"call_id": call_id, "device_mode": dev_mode}) + "\n\n"
+                                payload_ev: dict[str, Any] = {"call_id": call_id}
+                                if dev_mode:
+                                    payload_ev["device_mode"] = dev_mode
+                                yield "event: inspect_game_screen\ndata: " + json.dumps(payload_ev) + "\n\n"
                                 captured: dict[str, Any] | None = None
                                 deadline = time.time() + 14.0
                                 try:
@@ -4807,6 +5041,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                         })
 
                     canonical_history.append({"role": "user", "blocks": tool_result_blocks})
+                    _prune_canonical_history_images_inplace(canonical_history, keep_recent=2)
                     calls += 1
 
             if calls >= max_calls and not "".join(response_text).strip():
@@ -4855,15 +5090,21 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
             finalized = True
             yield "event: error\ndata: " + json.dumps({"message": safe_msg, "error_id": error_id}) + "\n\n"
         finally:
-            # Persist aborted/cancelled turns cleanly on client disconnect (asyncio.CancelledError / GeneratorExit)
+            rem_streams = _ACTIVE_USER_STREAMS.get(user["id"], 1) - 1
+            if rem_streams <= 0:
+                _ACTIVE_USER_STREAMS.pop(user["id"], None)
+            else:
+                _ACTIVE_USER_STREAMS[user["id"]] = rem_streams
+            # Persist aborted/cancelled turns + token accounting cleanly even on asyncio.CancelledError (BaseException!)
             if not finalized:
                 telemetry_models = [s for s in model_stats.values() if s["start_time"] is not None]
                 total_turn_tokens = sum(m.get("total_tokens", 0) for m in telemetry_models)
                 turn_input_tokens = sum(m.get("input_tokens", 0) for m in telemetry_models)
                 turn_output_tokens = sum(m.get("output_tokens", 0) for m in telemetry_models)
-                try:
-                    await asyncio.shield(
-                        record_conversation_turn_complete(
+
+                async def _persist_cancelled() -> None:
+                    try:
+                        await record_conversation_turn_complete(
                             user["id"],
                             pid,
                             turn_id,
@@ -4874,10 +5115,18 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                             media=turn_media or None,
                             tools=turn_tools or None,
                         )
-                    )
+                    except Exception:
+                        pass
                     if total_turn_tokens > 0:
-                        await asyncio.shield(record_user_token_usage(user["id"], total_turn_tokens, turn_input_tokens, turn_output_tokens))
-                except Exception:
+                        try:
+                            await record_user_token_usage(user["id"], total_turn_tokens, turn_input_tokens, turn_output_tokens)
+                        except Exception:
+                            pass
+
+                try:
+                    cleanup_task = asyncio.create_task(_persist_cancelled())
+                    await asyncio.shield(cleanup_task)
+                except BaseException:
                     pass
 
     return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})

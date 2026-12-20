@@ -89,9 +89,11 @@ export async function saveFile(projectId: string, path: string, content: string)
     }),
   )
   fileSaveQueues.set(queueKey, run)
-  run.finally(() => {
-    if (fileSaveQueues.get(queueKey) === run) fileSaveQueues.delete(queueKey)
-  })
+  run
+    .finally(() => {
+      if (fileSaveQueues.get(queueKey) === run) fileSaveQueues.delete(queueKey)
+    })
+    .catch(() => undefined)
   return run
 }
 
@@ -166,23 +168,31 @@ export async function* streamSse(path: string, body: unknown, signal?: AbortSign
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
-  while (true) {
-    const { done, value } = await reader.read()
-    if (value && value.byteLength > 0) onActivity?.()
-    buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done }).replace(/\r\n/g, '\n')
-    const events = buffer.split('\n\n')
-    buffer = events.pop() ?? ''
-    for (const rawBlock of events) {
-      const parsed = parseSseBlock(rawBlock)
-      if (parsed) yield parsed
-    }
-    if (done) {
-      if (buffer.trim()) {
-        const trailing = parseSseBlock(buffer)
-        if (trailing) yield trailing
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (value && value.byteLength > 0) onActivity?.()
+      const decoded = decoder.decode(value ?? new Uint8Array(), { stream: !done })
+      // Normalize \r\n AFTER concatenation so CRLF split across two chunks never corrupts SSE event boundaries
+      buffer = (buffer + decoded).replace(/\r\n/g, '\n')
+      if (done) buffer = buffer.replace(/\r/g, '\n')
+      const events = buffer.split('\n\n')
+      buffer = events.pop() ?? ''
+      for (const rawBlock of events) {
+        const parsed = parseSseBlock(rawBlock)
+        if (parsed) yield parsed
       }
-      break
+      if (done) {
+        if (buffer.trim()) {
+          const trailing = parseSseBlock(buffer)
+          if (trailing) yield trailing
+        }
+        break
+      }
     }
+  } finally {
+    try { await reader.cancel() } catch {}
+    try { reader.releaseLock() } catch {}
   }
 }
 
@@ -201,7 +211,7 @@ export async function downloadProjectZip(projectId: string, fallbackSlug = 'game
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
-  window.URL.revokeObjectURL(url)
+  window.setTimeout(() => window.URL.revokeObjectURL(url), 1000)
 }
 
 export async function trackGamePlay(username: string, slug: string): Promise<number> {

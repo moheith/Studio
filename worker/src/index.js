@@ -6,10 +6,11 @@ const allowed = new Set([
 const reserved = new Set(['api','auth','studio','profile','settings','assets','static','admin','health','templates','arcade','docs','terms','privacy']);
 const safeSegmentRe = /^[A-Za-z0-9._\- ()+\[\]]+$/;
 
-function securityHeaders(appOrigin, isSvg = false) {
+function securityHeaders(appOrigin, isSvg = false, embeddable = false) {
+  const ancestors = embeddable ? '*' : `'self' ${appOrigin}`.trim();
   const csp = isSvg
-    ? `default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; sandbox; frame-ancestors ${appOrigin}`
-    : `default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com https://cdn.skypack.dev https://esm.sh https://threejs.org; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://fonts.googleapis.com; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net; connect-src 'self' data: blob: https:; worker-src 'self' blob:; object-src 'none'; form-action 'none'; base-uri 'self'; frame-ancestors ${appOrigin}`;
+    ? `default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; sandbox; frame-ancestors ${ancestors}`
+    : `default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com https://cdn.skypack.dev https://esm.sh https://threejs.org https://cdn.tailwindcss.com https://cdn.babylonjs.com https://ga.jspm.io https://cdn.p5js.org https://code.jquery.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://fonts.googleapis.com https://unpkg.com; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com; connect-src 'self' data: blob: https:; worker-src 'self' blob:; object-src 'none'; form-action 'none'; base-uri 'self'; frame-ancestors ${ancestors}`;
   return {
     'Content-Security-Policy': csp,
     'X-Content-Type-Options': 'nosniff',
@@ -64,12 +65,16 @@ async function verifyPreviewToken(token, secret) {
   } catch { return null; }
 }
 
-async function serve(bucket, key, path, appOrigin) {
-  const isSvg = path.toLowerCase().endsWith('.svg');
+async function serve(bucket, key, path, appOrigin, embeddable = false) {
+  const low = path.toLowerCase();
+  const isSvg = low.endsWith('.svg');
   const object = await bucket.get(key);
-  if (!object) return new Response('Game file not found', {status:404, headers:securityHeaders(appOrigin, isSvg)});
-  const headers = new Headers(securityHeaders(appOrigin, isSvg));
+  if (!object) return new Response('Game file not found', {status:404, headers:securityHeaders(appOrigin, isSvg, embeddable)});
+  const headers = new Headers(securityHeaders(appOrigin, isSvg, embeddable));
   headers.set('Content-Type', mime(path));
+  if (!low.endsWith('.html') && !low.endsWith('.htm')) {
+    headers.set('Access-Control-Allow-Origin', '*');
+  }
   if (object.httpEtag) headers.set('ETag', object.httpEtag);
   return new Response(object.body, {headers});
 }
@@ -80,21 +85,24 @@ export default {
     const url = new URL(request.url);
     const raw = url.pathname.replace(/^\/+/, '');
     const appOrigin = env.APP_ORIGIN || 'https://studio.yulya.me';
+    const embeddable = url.searchParams.get('embed') === '1';
     if (raw === 'robots.txt') {
       return new Response('User-agent: *\nDisallow: /\n', { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
     }
     if (raw.startsWith('__preview/')) {
       if (!env.PREVIEW_TOKEN_SECRET) return new Response('Private preview is not configured', {status:503, headers:securityHeaders(appOrigin)});
-      const [, , token, ...parts] = raw.split('/');
+      const [, uid, pid, token, ...parts] = raw.split('/');
       const claims = await verifyPreviewToken(token || '', env.PREVIEW_TOKEN_SECRET || '');
-      const path = safePath(parts.join('/') || 'index.html');
-      if (!claims || !claims.uid || !claims.pid || !path) return new Response('Preview unavailable', {status:403, headers:securityHeaders(appOrigin)});
-      return serve(env.PRIVATE_GAMES, `${claims.uid}/${claims.pid}/${path}`, path, appOrigin);
+      const path = safePath(parts.filter(Boolean).join('/') || 'index.html');
+      if (!claims || !claims.uid || !claims.pid || claims.uid !== uid || claims.pid !== pid || !path) {
+        return new Response('Preview unavailable', {status:403, headers:securityHeaders(appOrigin)});
+      }
+      return serve(env.PRIVATE_GAMES, `${claims.uid}/${claims.pid}/${path}`, path, appOrigin, false);
     }
     const [username, slug, ...parts] = raw.split('/');
     if (!username || !slug || reserved.has(username.toLowerCase()) || !/^[a-z0-9_]{3,24}$/.test(username) || !/^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$/.test(slug)) return new Response('Game not found', {status:404, headers:securityHeaders(appOrigin)});
     const path = safePath(parts.filter(Boolean).join('/') || 'index.html');
     if (!path) return new Response('File type not allowed', {status:404, headers:securityHeaders(appOrigin)});
-    return serve(env.PUBLIC_GAMES, `${username}/${slug}/${path}`, path, appOrigin);
+    return serve(env.PUBLIC_GAMES, `${username}/${slug}/${path}`, path, appOrigin, embeddable);
   },
 };
