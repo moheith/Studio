@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Any, Literal
 from xml.sax.saxutils import escape as xml_escape
 
-import boto3
 import httpx
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
@@ -33,7 +32,7 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from pymongo import AsyncMongoClient, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -97,7 +96,9 @@ from backend.templates_data import build_template_files, get_templates_catalog
 if os.getenv("YULYA_SKIP_DOTENV", "").lower() != "true":
     load_dotenv()
 
-APP_ENV = os.getenv("APP_ENV", "development").lower()
+APP_ENV = (os.getenv("APP_ENV", "development") or "development").strip().lower()
+IS_DEV_OR_TEST = APP_ENV in {"development", "test"}
+IS_PRODUCTION = not IS_DEV_OR_TEST
 APP_ORIGIN = os.getenv("APP_ORIGIN", "http://localhost:5173").rstrip("/")
 API_ORIGIN = os.getenv("API_ORIGIN", "http://localhost:8000").rstrip("/")
 PLAY_ORIGIN = resolve_play_origin(APP_ENV, APP_ORIGIN, os.getenv("PLAY_ORIGIN", ""))
@@ -106,7 +107,7 @@ API_HOST = extract_hostname(API_ORIGIN)
 PLAY_HOST = extract_hostname(PLAY_ORIGIN)
 IS_SEPARATE_PLAY_ORIGIN = bool(PLAY_HOST and PLAY_HOST != APP_HOST and PLAY_HOST != API_HOST)
 
-COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true" if APP_ENV == "production" else "false").lower() == "true"
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true" if IS_PRODUCTION else "false").lower() == "true"
 COOKIE_NAME = "__Host-yulya_session" if COOKIE_SECURE else "yulya_session"
 LEGACY_COOKIE_NAME = "yulya_session"
 
@@ -115,7 +116,7 @@ KEY_ENCRYPTION_SECRET = os.getenv("API_KEY_ENCRYPTION_SECRET", "") or os.getenv(
 KEY_ENCRYPTION_SECRET_PREVIOUS = os.getenv("API_KEY_ENCRYPTION_SECRET_PREVIOUS", "")
 KEY_HMAC_SECRET = os.getenv("API_KEY_HMAC_SECRET", "")
 PREVIEW_TOKEN_SECRET = os.getenv("PREVIEW_TOKEN_SECRET", "")
-if APP_ENV != "production":
+if IS_DEV_OR_TEST:
     SESSION_SECRET = SESSION_SECRET or secrets.token_urlsafe(48)
     KEY_ENCRYPTION_SECRET = KEY_ENCRYPTION_SECRET or base64.urlsafe_b64encode(hashlib.sha256(b"yulya-local-development-key").digest()).decode()
     KEY_HMAC_SECRET = KEY_HMAC_SECRET or "yulya-local-development-hmac"
@@ -139,11 +140,31 @@ RESERVED_NAMES = {
 USERNAME_RE = re.compile(r"^[a-z0-9_]{3,24}$")
 SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$")
 PH = PasswordHasher()
+_ARGON_SEM = asyncio.Semaphore(2)
 _DUMMY_PASSWORD_HASH = PH.hash("yulya-dummy-timing-shield-2026")
 logger = logging.getLogger("yulya.api")
 key_cipher = KeyCipher(KEY_ENCRYPTION_SECRET, KEY_ENCRYPTION_SECRET_PREVIOUS)
 
-if APP_ENV == "production":
+
+async def _hash_password(password: str) -> str:
+    """Offload CPU/memory-heavy Argon2id hashing off the asyncio event loop with bounded concurrency."""
+    async with _ARGON_SEM:
+        return await asyncio.to_thread(PH.hash, password)
+
+
+async def _verify_password(hashed: str, password: str) -> bool:
+    """Offload Argon2id verification off the event loop with bounded concurrency."""
+    async with _ARGON_SEM:
+        try:
+            await asyncio.to_thread(PH.verify, hashed, password)
+            return True
+        except VerifyMismatchError:
+            return False
+        except Exception:
+            return False
+
+
+if IS_PRODUCTION:
     for env_name, value in (
         ("SESSION_SECRET", SESSION_SECRET),
         ("API_KEY_ENCRYPTION_SECRET", KEY_ENCRYPTION_SECRET),
@@ -159,6 +180,10 @@ if APP_ENV == "production":
             raise RuntimeError(f"{env_name} must be configured for production")
         if "localhost" in val.lower() or "example.com" in val.lower():
             raise RuntimeError(f"{env_name} must use the configured production origin")
+    if not COOKIE_SECURE:
+        raise RuntimeError("COOKIE_SECURE must be true in production")
+    if not IS_SEPARATE_PLAY_ORIGIN:
+        raise RuntimeError("PLAY_ORIGIN must be a distinct sandbox origin from APP_ORIGIN/API_ORIGIN in production")
 
 
 COLLECTIONS = (
@@ -228,7 +253,18 @@ class Store:
             await self.db.projects.create_index("id", unique=True)
             await self.db.projects.create_index([("username", 1), ("slug", 1)], unique=True)
             await self.db.projects.create_index([("visibility", 1), ("updated_at", -1)])
+            await self.db.projects.create_index([("owner_id", 1), ("updated_at", -1)])
+            await self.db.projects.create_index([("username", 1), ("visibility", 1), ("plays", -1)])
             await self.db.projects.create_index("owner_id")
+            # Backfill lightweight has_thumbnail flag so list/gallery/profile queries never fetch base64 blobs
+            await self.db.projects.update_many(
+                {"has_thumbnail": {"$exists": False}, "thumbnail": {"$type": "string", "$ne": ""}},
+                {"$set": {"has_thumbnail": True}},
+            )
+            await self.db.projects.update_many(
+                {"has_thumbnail": {"$exists": False}},
+                {"$set": {"has_thumbnail": False}},
+            )
             await self.db.files.create_index([("project_id", 1), ("path", 1)], unique=True)
             await self.db.files.create_index([("owner_id", 1), ("project_id", 1)])
             await self.db.email_codes.create_index("email_norm")
@@ -241,9 +277,14 @@ class Store:
             await self.db.conversation_turns.create_index("id")
             await self.db.rate_limits.create_index("expires_at", expireAfterSeconds=0)
             await self.db.game_likes.create_index([("project_id", 1), ("user_id", 1)], unique=True)
+            await self.db.game_likes.create_index("user_id")
             await self.db.game_comments.create_index([("project_id", 1), ("created_at", -1)])
+            await self.db.game_comments.create_index("id")
+            await self.db.game_comments.create_index("user_id")
             await self.db.game_scores.create_index([("project_id", 1), ("score", -1)])
+            await self.db.game_scores.create_index("user_id")
             await self.db.abuse_reports.create_index([("project_id", 1), ("created_at", -1)])
+            await self.db.abuse_reports.create_index("reporter_id")
 
     async def close(self) -> None:
         if self.mongo:
@@ -521,6 +562,18 @@ def _matches(doc: dict[str, Any], query: dict[str, Any]) -> bool:
                     return False
             if "$in" in value and cur_val not in value["$in"]:
                 return False
+            if "$type" in value:
+                want_t = value["$type"]
+                type_map = {
+                    "null": cur_val is None and _has_nested(doc, key),
+                    "string": isinstance(cur_val, str),
+                    "bool": isinstance(cur_val, bool),
+                    "int": isinstance(cur_val, int) and not isinstance(cur_val, bool),
+                    "object": isinstance(cur_val, dict),
+                    "array": isinstance(cur_val, list),
+                }
+                if not type_map.get(want_t, False):
+                    return False
         elif cur_val != value:
             return False
     return True
@@ -537,6 +590,8 @@ class ProjectStorage:
         self.local_root = Path(os.getenv("LOCAL_STORAGE_DIR", ".local-data")).resolve()
         self.s3 = None
         if self.endpoint:
+            import boto3  # Lazy-loaded only when R2 is configured (~50 MB RAM saved on Render Free)
+
             self.s3 = boto3.client(
                 "s3",
                 endpoint_url=self.endpoint,
@@ -592,10 +647,12 @@ class ProjectStorage:
             for b in (self.private_bucket, self.public_bucket):
                 try:
                     dir1 = (self.local_root / b / project["owner_id"] / project["id"]).resolve()
+                    dir1.relative_to(self.local_root)
                     if dir1.exists() and dir1.is_dir():
                         shutil.rmtree(dir1, ignore_errors=True)
                     if project.get("username") and project.get("slug"):
                         dir2 = (self.local_root / b / project["username"] / project["slug"]).resolve()
+                        dir2.relative_to(self.local_root)
                         if dir2.exists() and dir2.is_dir():
                             shutil.rmtree(dir2, ignore_errors=True)
                 except Exception:
@@ -603,8 +660,9 @@ class ProjectStorage:
 
 
 files_store = ProjectStorage()
-# Bounded weak-ref lock map so unused project locks are automatically GC'd (SEC-08)
+# Bounded weak-ref lock maps so unused project/user locks are automatically GC'd (SEC-08)
 _project_file_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+_user_op_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
 
 def _project_file_lock(project_id: str) -> asyncio.Lock:
@@ -612,6 +670,14 @@ def _project_file_lock(project_id: str) -> asyncio.Lock:
     if lock is None:
         lock = asyncio.Lock()
         _project_file_locks[project_id] = lock
+    return lock
+
+
+def _user_op_lock(user_id: str) -> asyncio.Lock:
+    lock = _user_op_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _user_op_locks[user_id] = lock
     return lock
 
 
@@ -769,10 +835,13 @@ def _public_user(doc: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_NO_THUMB_PROJ = {"thumbnail": 0}
+
+
 def _serialize_project(p: dict[str, Any], include_owner: bool = False) -> dict[str, Any]:
     """Serialize project without inline base64 thumbnail bloat (SEC-08)."""
     out = {k: v for k, v in p.items() if k not in {"_id", "thumbnail"} and (include_owner or k != "owner_id")}
-    has_thumb = bool(p.get("thumbnail"))
+    has_thumb = bool(p.get("has_thumbnail")) if "has_thumbnail" in p else bool(p.get("thumbnail"))
     out["has_thumbnail"] = has_thumb
     out["thumbnail_url"] = f"/api/projects/{p['id']}/thumbnail?v={p.get('updated_at', 0)}" if has_thumb else None
     # Keep thumbnail key pointing to cached URL for frontend compatibility without 500 KB inline base64
@@ -786,10 +855,28 @@ def _serialize_project(p: dict[str, Any], include_owner: bool = False) -> dict[s
 
 
 def _get_session_cookie(request: Request) -> str | None:
-    token = request.cookies.get(COOKIE_NAME)
-    if not token and COOKIE_SECURE:
-        token = request.cookies.get(LEGACY_COOKIE_NAME)
-    return token
+    # Strictly read ONLY COOKIE_NAME (__Host-yulya_session when COOKIE_SECURE=True) so play.yulya.me
+    # can never toss a parent-domain yulya_session cookie to perform cross-origin session fixation.
+    return request.cookies.get(COOKIE_NAME)
+
+
+def _clear_session_cookies(response: Response) -> None:
+    """Clear session cookies with matching RFC 6265bis attributes (Secure is mandatory for __Host- deletion)."""
+    response.delete_cookie(
+        COOKIE_NAME,
+        path="/",
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="lax",
+    )
+    if LEGACY_COOKIE_NAME != COOKIE_NAME:
+        response.delete_cookie(
+            LEGACY_COOKIE_NAME,
+            path="/",
+            httponly=True,
+            secure=COOKIE_SECURE,
+            samesite="lax",
+        )
 
 
 async def current_user(request: Request) -> dict[str, Any]:
@@ -858,7 +945,7 @@ async def issue_session(user: dict[str, Any], response: Response, request: Reque
         path="/",
     )
     if COOKIE_SECURE and LEGACY_COOKIE_NAME != COOKIE_NAME:
-        response.delete_cookie(LEGACY_COOKIE_NAME, path="/")
+        response.delete_cookie(LEGACY_COOKIE_NAME, path="/", httponly=True, secure=True, samesite="lax")
     return csrf
 
 
@@ -876,9 +963,9 @@ async def rate_limit(scope: str, identity: str, max_requests: int, window: int =
 
 
 async def send_email_via_resend(to_email: str, subject: str, text_body: str) -> bool:
-    resend_api_key = os.getenv("RESEND_API_KEY", "")
-    email_from = os.getenv("EMAIL_FROM", "") or os.getenv("RESEND_FROM", "")
-    if not resend_api_key:
+    resend_api_key = os.getenv("RESEND_API_KEY", "").strip()
+    email_from = (os.getenv("EMAIL_FROM", "") or os.getenv("RESEND_FROM", "")).strip()
+    if not resend_api_key or not email_from:
         return False
     try:
         async with httpx.AsyncClient(timeout=10) as client:
@@ -903,16 +990,16 @@ class RegisterBody(BaseModel):
 
 
 class LoginBody(BaseModel):
-    email: str
-    password: str
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
 
 
 class GoogleAuthBody(BaseModel):
-    credential: str
+    credential: str = Field(min_length=10, max_length=4096)
 
 
 class VerifyBody(BaseModel):
-    email: str
+    email: str = Field(min_length=3, max_length=254)
     code: str = Field(min_length=6, max_length=6)
 
 
@@ -933,18 +1020,18 @@ class ChangePasswordBody(BaseModel):
 
 
 class DeleteAccountBody(BaseModel):
-    confirm_username: str | None = None
-    password: str | None = None
+    confirm_username: str | None = Field(default=None, max_length=254)
+    password: str | None = Field(default=None, max_length=128)
 
 
 class UsernameBody(BaseModel):
-    username: str
-    display_name: str | None = None
+    username: str = Field(min_length=1, max_length=40)
+    display_name: str | None = Field(default=None, max_length=80)
 
 
 class ProfileUpdateBody(BaseModel):
-    display_name: str | None = None
-    bio: str | None = None
+    display_name: str | None = Field(default=None, max_length=80)
+    bio: str | None = Field(default=None, max_length=400)
 
 
 class KeyBody(BaseModel):
@@ -969,7 +1056,7 @@ class ProjectThumbnailBody(BaseModel):
 
 
 class VisibilityBody(BaseModel):
-    visibility: str
+    visibility: str = Field(min_length=1, max_length=16)
 
 
 class FileBody(BaseModel):
@@ -984,21 +1071,29 @@ class RenameFileBody(BaseModel):
 
 class ChatBody(BaseModel):
     prompt: str = Field(min_length=1, max_length=12000)
-    model: str | None = None
+    model: str | None = Field(default=None, max_length=128)
     antigravity: bool | None = False
     waterfall: bool | None = True
     mode: Literal["build", "plan"] = "build"
     images: list[str] = Field(default_factory=list, max_length=4)
+
+    @field_validator("images")
+    @classmethod
+    def _cap_images(cls, items: list[str]) -> list[str]:
+        for item in items:
+            if not isinstance(item, str) or len(item) > 2_800_000:
+                raise ValueError("Each attached image must be under ~2 MiB")
+        return items
 
 
 class ToolResultBody(BaseModel):
     dataUrl: str = Field(default="", max_length=2_800_000)
     width: int = 1280
     height: int = 720
-    consoleErrors: list[dict[str, Any]] = Field(default_factory=list)
-    consoleLogs: list[dict[str, Any]] = Field(default_factory=list)
-    domElements: list[dict[str, Any]] = Field(default_factory=list)
-    canvases: list[dict[str, Any]] = Field(default_factory=list)
+    consoleErrors: list[dict[str, Any]] = Field(default_factory=list, max_length=40)
+    consoleLogs: list[dict[str, Any]] = Field(default_factory=list, max_length=50)
+    domElements: list[dict[str, Any]] = Field(default_factory=list, max_length=50)
+    canvases: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
     title: str = Field(default="", max_length=300)
     textSnippet: str = Field(default="", max_length=2000)
     executedActions: int = 0
@@ -1010,7 +1105,7 @@ class GenerateImageBody(BaseModel):
     prompt: str = Field(min_length=3, max_length=1500)
     filename: str = Field(default="assets/sprite.png", max_length=160)
     set_as_thumbnail: bool = False
-    model: str = "gemini-nano-banana-3"
+    model: str = Field(default="gemini-nano-banana-3", max_length=100)
 
 
 class GenerateAudioBody(BaseModel):
@@ -1018,11 +1113,11 @@ class GenerateAudioBody(BaseModel):
     voice: str = Field(default="Kore", max_length=40)
     style: str = Field(default="clear and expressive", max_length=120)
     filename: str = Field(default="assets/audio/voice.wav", max_length=160)
-    model: str = "gemini-3.8-flash-tts"
+    model: str = Field(default="gemini-3.8-flash-tts", max_length=100)
 
 
 class WaterfallBody(BaseModel):
-    models: list[str]
+    models: list[str] = Field(min_length=1, max_length=25)
 
 
 class CommentBody(BaseModel):
@@ -1045,14 +1140,14 @@ class ScoreBody(BaseModel):
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     await store.start()
-    if store.db is not None:
-        legacy_files = await store.collection("files").find({"content": {"$exists": False}}).to_list(10000)
+    if store.db is not None and os.getenv("RUN_LEGACY_FILE_MIGRATION", "").strip().lower() in {"1", "true", "yes"}:
+        legacy_files = await store.collection("files").find({"content": {"$exists": False}}, {"project_id": 1, "path": 1}).to_list(10000)
         for row in legacy_files:
-            project = await store.collection("projects").find_one({"id": row.get("project_id")})
+            project = await store.collection("projects").find_one({"id": row.get("project_id")}, _NO_THUMB_PROJ)
             if not project:
                 continue
             try:
-                content = files_store.get(project, row["path"])
+                content = await asyncio.to_thread(files_store.get, project, row["path"])
                 await store.collection("files").update_one(
                     {"project_id": row["project_id"], "path": row["path"], "content": {"$exists": False}},
                     {
@@ -1073,25 +1168,72 @@ async def lifespan(_: FastAPI):
         await store.close()
 
 
+class MaxBodySizeMiddleware:
+    """Pure ASGI body-size cap preventing multi-hundred-MB JSON OOM kills before Pydantic parses bodies."""
+
+    _LARGE_PATH_TOKENS = ("/files/", "/assets/", "/ai/stream", "/ai/tool-result/", "/thumbnail")
+
+    def __init__(self, app_asgi: Any, default_max: int = 1_048_576, large_max: int = 11_534_336) -> None:
+        self.app_asgi = app_asgi
+        self.default_max = default_max
+        self.large_max = large_max
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app_asgi(scope, receive, send)
+            return
+        method = (scope.get("method") or "GET").upper()
+        if method not in {"POST", "PUT", "PATCH", "DELETE"}:
+            await self.app_asgi(scope, receive, send)
+            return
+        path = scope.get("path") or ""
+        limit = self.large_max if any(tok in path for tok in self._LARGE_PATH_TOKENS) else self.default_max
+        for raw_k, raw_v in scope.get("headers") or ():
+            if raw_k.lower() == b"content-length":
+                try:
+                    if int(raw_v.decode("ascii", "ignore").strip()) > limit:
+                        resp = JSONResponse(status_code=413, content={"error": {"message": "Request payload is too large"}})
+                        await resp(scope, receive, send)
+                        return
+                except ValueError:
+                    resp = JSONResponse(status_code=400, content={"error": {"message": "Invalid Content-Length header"}})
+                    await resp(scope, receive, send)
+                    return
+                break
+
+        seen_bytes = 0
+        too_large = False
+
+        async def guarded_receive() -> dict[str, Any]:
+            nonlocal seen_bytes, too_large
+            message = await receive()
+            if message.get("type") == "http.request":
+                body = message.get("body") or b""
+                seen_bytes += len(body)
+                if seen_bytes > limit:
+                    too_large = True
+                    raise _PayloadTooLargeError()
+            return message
+
+        try:
+            await self.app_asgi(scope, guarded_receive, send)
+        except _PayloadTooLargeError:
+            if too_large:
+                resp = JSONResponse(status_code=413, content={"error": {"message": "Request payload is too large"}})
+                await resp(scope, receive, send)
+
+
+class _PayloadTooLargeError(Exception):
+    pass
+
+
 app = FastAPI(
     title="Yulya Studio API",
     version="3.0.0",
     lifespan=lifespan,
-    docs_url="/api/docs" if APP_ENV != "production" else None,
+    docs_url="/api/docs" if IS_DEV_OR_TEST else None,
     redoc_url=None,
-    openapi_url="/api/openapi.json" if APP_ENV != "production" else None,
-)
-
-app.add_middleware(
-    TrustedHostMiddleware,
-    allowed_hosts=allowed_trusted_hosts(APP_ORIGIN, API_ORIGIN, PLAY_ORIGIN),
-)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[APP_ORIGIN],
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "X-CSRF-Token", "If-Match"],
+    openapi_url="/api/openapi.json" if IS_DEV_OR_TEST else None,
 )
 
 
@@ -1103,7 +1245,7 @@ def _is_play_host_request(request: Request) -> bool:
 
 def _is_https_request(request: Request) -> bool:
     proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").lower()
-    return proto == "https" or APP_ENV == "production"
+    return proto == "https" or IS_PRODUCTION
 
 
 @app.middleware("http")
@@ -1149,8 +1291,8 @@ async def origin_isolation_and_security_headers(request: Request, call_next):
         # Allow POST /api/games/{u}/{s}/play|like|comments|remix|report|scores, block raw GET game HTML/JS/SVG on non-play hosts
         if path.startswith("/api/games/") and request.method in ("GET", "HEAD"):
             parts = [p for p in path.split("/") if p]
-            # Keep JSON sub-resources (/comments, /scores) on studio API; block raw file serving
-            if not (len(parts) >= 5 and parts[4] in ("comments", "scores")):
+            # Keep exact JSON sub-resources (/api/games/{u}/{s}/comments|scores) on studio API; block all other paths
+            if not (len(parts) == 5 and parts[4] in ("comments", "scores")):
                 return JSONResponse(
                     status_code=403,
                     content={"error": {"message": "User game files are served exclusively from the isolated sandbox origin."}},
@@ -1163,6 +1305,22 @@ async def origin_isolation_and_security_headers(request: Request, call_next):
         for k, v in app_security_headers(APP_ORIGIN, PLAY_ORIGIN, is_https).items():
             response.headers.setdefault(k, v)
     return response
+
+
+# Starlette applies middleware in LIFO order (last registered = outermost).
+# Order from outermost to innermost: TrustedHost -> CORS -> MaxBodySize -> origin_isolation_and_security_headers -> Routes.
+app.add_middleware(MaxBodySizeMiddleware)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[APP_ORIGIN],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-CSRF-Token", "If-Match"],
+)
+app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=allowed_trusted_hosts(APP_ORIGIN, API_ORIGIN, PLAY_ORIGIN, app_env=APP_ENV),
+)
 
 
 @app.exception_handler(HTTPException)
@@ -1202,7 +1360,7 @@ async def register(body: RegisterBody, request: Request):
     await store.collection("email_codes").insert_one(
         {
             "email_norm": email,
-            "password_hash": PH.hash(body.password),
+            "password_hash": await _hash_password(body.password),
             "code_hash": hashlib.sha256((salt + code).encode()).hexdigest(),
             "salt": salt,
             "expires_at": _expires(600),
@@ -1216,7 +1374,7 @@ async def register(body: RegisterBody, request: Request):
     )
     if sent:
         return {"verification_required": True, "message": "Check your email for a verification code."}
-    if APP_ENV == "development":
+    if IS_DEV_OR_TEST:
         return {
             "verification_required": True,
             "development_code": code,
@@ -1266,15 +1424,10 @@ async def login(body: LoginBody, response: Response, request: Request):
     user = await store.collection("users").find_one({"email_norm": email})
     if user and (user.get("auth_provider") == "google" or (user.get("google_id") and not user.get("password_hash"))):
         raise HTTPException(400, "This account uses Google Sign-In. Please click Continue with Google.")
-    try:
-        if not user or not user.get("password_hash"):
-            try:
-                PH.verify(_DUMMY_PASSWORD_HASH, body.password)
-            except VerifyMismatchError:
-                pass
-            raise VerifyMismatchError()
-        PH.verify(user["password_hash"], body.password)
-    except VerifyMismatchError:
+    if not user or not user.get("password_hash"):
+        await _verify_password(_DUMMY_PASSWORD_HASH, body.password)
+        raise HTTPException(401, "Email or password is incorrect")
+    if not await _verify_password(user["password_hash"], body.password):
         raise HTTPException(401, "Email or password is incorrect")
     csrf = await issue_session(user, response, request)
     return {"user": _public_user(user), "csrf_token": csrf, "needs_username": not bool(user.get("username")), "play_origin": PLAY_ORIGIN}
@@ -1372,7 +1525,7 @@ async def forgot_password(body: ForgotPasswordBody, request: Request):
             "Reset your Yulya Studio password",
             f"Your password reset code is {code}. It expires in 15 minutes. If you did not request this, ignore this email.",
         )
-        if not sent and APP_ENV == "development":
+        if not sent and IS_DEV_OR_TEST:
             dev_code = code
     resp: dict[str, Any] = {"ok": True, "message": "If an email/password account exists for that address, a 6-digit reset code has been sent."}
     if dev_code:
@@ -1392,7 +1545,10 @@ async def reset_password(body: ResetPasswordBody, request: Request):
     )
     if not pending or not hmac.compare_digest(pending["code_hash"], hashlib.sha256((pending["salt"] + body.code).encode()).hexdigest()):
         raise HTTPException(400, "Reset code is invalid or expired")
-    await store.collection("users").update_one({"id": pending["user_id"]}, {"$set": {"password_hash": PH.hash(body.new_password), "updated_at": _now()}})
+    await store.collection("users").update_one(
+        {"id": pending["user_id"]},
+        {"$set": {"password_hash": await _hash_password(body.new_password), "updated_at": _now()}},
+    )
     await store.collection("password_resets").delete_many({"email_norm": email})
     # Revoke all existing sessions after password reset
     await store.collection("sessions").delete_many({"user_id": pending["user_id"]})
@@ -1401,13 +1557,15 @@ async def reset_password(body: ResetPasswordBody, request: Request):
 
 @app.post("/api/auth/change-password")
 async def change_password(body: ChangePasswordBody, request: Request, user: dict[str, Any] = Depends(mutating_user)):
+    await rate_limit("change-pw", user["id"], 6, window=600)
     if not user.get("password_hash"):
         raise HTTPException(400, "Google-authenticated accounts manage passwords through Google")
-    try:
-        PH.verify(user["password_hash"], body.current_password)
-    except VerifyMismatchError:
+    if not await _verify_password(user["password_hash"], body.current_password):
         raise HTTPException(401, "Current password is incorrect")
-    await store.collection("users").update_one({"id": user["id"]}, {"$set": {"password_hash": PH.hash(body.new_password), "updated_at": _now()}})
+    await store.collection("users").update_one(
+        {"id": user["id"]},
+        {"$set": {"password_hash": await _hash_password(body.new_password), "updated_at": _now()}},
+    )
     if body.revoke_other_sessions:
         await store.collection("sessions").delete_many({"user_id": user["id"], "token_hash": {"$ne": request.state.token_hash}})
     return {"ok": True, "message": "Password updated."}
@@ -1440,12 +1598,11 @@ async def logout_all_sessions(request: Request, user: dict[str, Any] = Depends(m
 @app.delete("/api/account")
 async def delete_account(body: DeleteAccountBody, response: Response, user: dict[str, Any] = Depends(mutating_user)):
     """GDPR Art. 17 self-service permanent account & data deletion."""
+    await rate_limit("delete-account", user["id"], 5, window=600)
     if user.get("password_hash"):
         if not body.password:
             raise HTTPException(400, "Enter your current password to confirm permanent deletion")
-        try:
-            PH.verify(user["password_hash"], body.password)
-        except VerifyMismatchError:
+        if not await _verify_password(user["password_hash"], body.password):
             raise HTTPException(401, "Password is incorrect")
     else:
         expected = (user.get("username") or user.get("email") or "").lower()
@@ -1453,12 +1610,12 @@ async def delete_account(body: DeleteAccountBody, response: Response, user: dict
             raise HTTPException(400, "Type your exact username to confirm permanent deletion")
 
     uid = user["id"]
-    user_projects = await store.collection("projects").find({"owner_id": uid}).to_list(200)
+    user_projects = await store.collection("projects").find({"owner_id": uid}, _NO_THUMB_PROJ).to_list(200)
     for proj in user_projects:
         pid = proj["id"]
         try:
             pfiles = await file_index(pid)
-            files_store.delete_project(proj, pfiles)
+            await asyncio.to_thread(files_store.delete_project, proj, pfiles)
         except Exception:
             pass
         await store.collection("files").delete_many({"project_id": pid})
@@ -1489,9 +1646,7 @@ async def delete_account(body: DeleteAccountBody, response: Response, user: dict
         await store.collection("password_resets").delete_many({"email_norm": user["email_norm"]})
     await store.collection("sessions").delete_many({"user_id": uid})
     await store.collection("users").delete_one({"id": uid})
-    response.delete_cookie(COOKIE_NAME, path="/")
-    if LEGACY_COOKIE_NAME != COOKIE_NAME:
-        response.delete_cookie(LEGACY_COOKIE_NAME, path="/")
+    _clear_session_cookies(response)
     return {"deleted": True}
 
 
@@ -1511,9 +1666,7 @@ async def logout(response: Response, request: Request, user: dict[str, Any] = De
     token = _get_session_cookie(request)
     if token:
         await store.collection("sessions").delete_one({"token_hash": _token_hash(token)})
-    response.delete_cookie(COOKIE_NAME, path="/")
-    if LEGACY_COOKIE_NAME != COOKIE_NAME:
-        response.delete_cookie(LEGACY_COOKIE_NAME, path="/")
+    _clear_session_cookies(response)
     return {"ok": True}
 
 
@@ -1542,6 +1695,7 @@ async def dev_login(response: Response, request: Request):
 
 @app.put("/api/profile/username")
 async def set_username(body: UsernameBody, user: dict[str, Any] = Depends(mutating_user)):
+    await rate_limit("set-username", user["id"], 10, window=600)
     username = body.username.strip().lower().lstrip("@")
     if not USERNAME_RE.fullmatch(username) or username in RESERVED_NAMES:
         raise HTTPException(400, "Use 3–24 lowercase letters, numbers, or underscores")
@@ -1553,10 +1707,16 @@ async def set_username(body: UsernameBody, user: dict[str, Any] = Depends(mutati
         if disp:
             update_fields["display_name"] = disp
     try:
-        await store.collection("users").update_one({"id": user["id"]}, {"$set": update_fields})
+        updated = await store.collection("users").find_one_and_update(
+            {"id": user["id"], "$or": [{"username": {"$exists": False}}, {"username": username}]},
+            {"$set": update_fields},
+            return_document=ReturnDocument.AFTER,
+        )
     except DuplicateKeyError:
         raise HTTPException(409, "That username is already taken")
-    return {"username": username, "display_name": update_fields.get("display_name", user.get("display_name"))}
+    if not updated:
+        raise HTTPException(409, "Usernames are immutable once chosen")
+    return {"username": username, "display_name": update_fields.get("display_name", updated.get("display_name"))}
 
 
 @app.put("/api/profile")
@@ -1598,6 +1758,8 @@ async def update_user_waterfall(body: WaterfallBody, user: dict[str, Any] = Depe
 async def set_gemini_key(body: KeyBody, user: dict[str, Any] = Depends(mutating_user)):
     await rate_limit("key-check", user["id"], 5)
     key = body.api_key.strip()
+    if len(key) < 12 or not key.isascii() or any(ord(c) < 33 or ord(c) > 126 for c in key):
+        raise HTTPException(400, "Enter a valid Gemini API key containing only printable ASCII characters")
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             try:
@@ -1680,8 +1842,8 @@ async def delete_gemini_key(user: dict[str, Any] = Depends(mutating_user)):
 async def set_anthropic_key(body: KeyBody, user: dict[str, Any] = Depends(mutating_user)):
     await rate_limit("key-check", user["id"], 5)
     key = body.api_key.strip()
-    if len(key) < 16:
-        raise HTTPException(400, "Enter a valid Anthropic Claude API key")
+    if len(key) < 16 or not key.isascii() or any(ord(c) < 33 or ord(c) > 126 for c in key):
+        raise HTTPException(400, "Enter a valid Anthropic Claude API key containing only printable ASCII characters")
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
             try:
@@ -1860,7 +2022,8 @@ async def list_templates():
 
 async def owned_project(user: dict[str, Any], project_id: str) -> dict[str, Any]:
     project = await store.collection("projects").find_one(
-        {"$or": [{"id": project_id}, {"slug": project_id.lower()}], "owner_id": user["id"]}
+        {"$or": [{"id": project_id}, {"slug": project_id.lower()}], "owner_id": user["id"]},
+        _NO_THUMB_PROJ,
     )
     if not project:
         raise HTTPException(404, "Project not found")
@@ -1880,7 +2043,7 @@ async def project_file_content(project: dict[str, Any], path: str) -> bytes:
 
 @app.get("/api/projects")
 async def list_projects(user: dict[str, Any] = Depends(current_user)):
-    rows = await store.collection("projects").find({"owner_id": user["id"]}).sort("updated_at", -1).to_list(100)
+    rows = await store.collection("projects").find({"owner_id": user["id"]}, _NO_THUMB_PROJ).sort("updated_at", -1).to_list(100)
     return {"projects": [_serialize_project(p, include_owner=True) for p in rows]}
 
 
@@ -1894,47 +2057,49 @@ async def create_project(body: ProjectBody, user: dict[str, Any] = Depends(mutat
     if body.visibility not in {"private", "public"}:
         raise HTTPException(400, "Visibility must be private or public")
     await rate_limit("create-project", user["id"], 8)
-    count = await store.collection("projects").count_documents({"owner_id": user["id"]})
-    if count >= MAX_PROJECTS_PER_USER:
-        raise HTTPException(413, f"Maximum project limit ({MAX_PROJECTS_PER_USER}) reached. Delete an unused project first.")
-    if await store.collection("projects").find_one({"username": user["username"], "slug": slug}):
-        raise HTTPException(409, "A project with that URL already exists")
+    async with _user_op_lock(user["id"]):
+        count = await store.collection("projects").count_documents({"owner_id": user["id"]})
+        if count >= MAX_PROJECTS_PER_USER:
+            raise HTTPException(413, f"Maximum project limit ({MAX_PROJECTS_PER_USER}) reached. Delete an unused project first.")
+        if await store.collection("projects").find_one({"username": user["username"], "slug": slug}, {"id": 1}):
+            raise HTTPException(409, "A project with that URL already exists")
 
-    catalog = {t["id"]: t for t in get_templates_catalog()}
-    tpl = catalog.get(body.template_id, catalog["blank"])
-    project = {
-        "id": uuid.uuid4().hex,
-        "owner_id": user["id"],
-        "username": user["username"],
-        "slug": slug,
-        "title": body.title.strip(),
-        "visibility": body.visibility,
-        "genre": tpl.get("genre", "ARCADE"),
-        "template_id": tpl["id"],
-        "allow_remix": False,
-        "likes_count": 0,
-        "created_at": _now(),
-        "updated_at": _now(),
-        "description": "",
-        "plays": 0,
-    }
-    try:
-        await store.collection("projects").insert_one(project)
-    except DuplicateKeyError:
-        raise HTTPException(409, "A project with that URL already exists")
-    for path, content in build_template_files(tpl["id"], project["title"]).items():
-        encoded = content.encode("utf-8")
-        await store.collection("files").insert_one(
-            {
-                "owner_id": project["owner_id"],
-                "project_id": project["id"],
-                "path": path,
-                "content": encoded,
-                "size": len(encoded),
-                "etag": hashlib.sha256(encoded).hexdigest(),
-                "updated_at": _now(),
-            }
-        )
+        catalog = {t["id"]: t for t in get_templates_catalog()}
+        tpl = catalog.get(body.template_id, catalog["blank"])
+        project = {
+            "id": uuid.uuid4().hex,
+            "owner_id": user["id"],
+            "username": user["username"],
+            "slug": slug,
+            "title": body.title.strip(),
+            "visibility": body.visibility,
+            "genre": tpl.get("genre", "ARCADE"),
+            "template_id": tpl["id"],
+            "allow_remix": False,
+            "has_thumbnail": False,
+            "likes_count": 0,
+            "created_at": _now(),
+            "updated_at": _now(),
+            "description": "",
+            "plays": 0,
+        }
+        try:
+            await store.collection("projects").insert_one(project)
+        except DuplicateKeyError:
+            raise HTTPException(409, "A project with that URL already exists")
+        for path, content in build_template_files(tpl["id"], project["title"]).items():
+            encoded = content.encode("utf-8")
+            await store.collection("files").insert_one(
+                {
+                    "owner_id": project["owner_id"],
+                    "project_id": project["id"],
+                    "path": path,
+                    "content": encoded,
+                    "size": len(encoded),
+                    "etag": hashlib.sha256(encoded).hexdigest(),
+                    "updated_at": _now(),
+                }
+            )
     return {"project": _serialize_project(project, include_owner=True)}
 
 
@@ -1943,22 +2108,27 @@ async def project_bundle(project_id: str, request: Request, user: dict[str, Any]
     await rate_limit("bundle", user["id"], 60)
     project = await owned_project(user, project_id)
     pid = project["id"]
-    rows = await store.collection("files").find({"project_id": pid}).to_list(200)
+    # Fetch metadata first so binary assets (images/audio/3D) are NEVER loaded across the MongoDB wire or into RAM!
+    meta_rows = await file_index(pid)
     files_data = []
-    for f in rows:
+    text_budget = 8 * 1024 * 1024  # Cap inline text bundle at 8 MiB to protect Render Free 512 MB RAM
+    used_text_bytes = 0
+    for f in meta_rows[:200]:
         path = f["path"]
-        content_bytes = f.get("content")
         is_text = path.lower().endswith(TEXT_EXTENSIONS)
+        size = int(f.get("size", 0) or 0)
         content_str = None
-        if is_text and isinstance(content_bytes, (bytes, bytearray)):
+        if is_text and size <= 1_048_576 and (used_text_bytes + size) <= text_budget:
             try:
+                content_bytes = await project_file_content(project, path)
                 content_str = content_bytes.decode("utf-8")
+                used_text_bytes += len(content_bytes)
             except Exception:
                 content_str = None
         files_data.append(
             {
                 "path": path,
-                "size": f.get("size", len(content_bytes) if content_bytes else 0),
+                "size": size,
                 "etag": f.get("etag", ""),
                 "content": content_str,
                 "is_binary": not is_text,
@@ -1988,11 +2158,12 @@ async def list_project_files(project_id: str, user: dict[str, Any] = Depends(cur
 
 @app.get("/api/projects/{project_id}/files/{file_path:path}")
 async def read_project_file(project_id: str, file_path: str, user: dict[str, Any] = Depends(current_user)):
+    await rate_limit("read-file", user["id"], 240)
     project = await owned_project(user, project_id)
     pid = project["id"]
     rel = files_store._relative(file_path)
-    row = await store.collection("files").find_one({"project_id": pid, "path": rel})
-    if not row:
+    row = await store.collection("files").find_one({"owner_id": project["owner_id"], "project_id": pid, "path": rel})
+    if not row or not isinstance(row.get("content"), (bytes, bytearray)):
         raise HTTPException(404, "File not found")
     # Never allow active HTML/XML/SVG script execution on the authenticated Studio origin (S0-01 XSS defense)
     low = rel.lower()
@@ -2004,7 +2175,7 @@ async def read_project_file(project_id: str, file_path: str, user: dict[str, Any
         "Content-Security-Policy": "default-src 'none'; sandbox",
         "ETag": row.get("etag", ""),
     }
-    return Response(await project_file_content(project, rel), media_type=safe_media, headers=headers)
+    return Response(bytes(row["content"]), media_type=safe_media, headers=headers)
 
 
 @app.put("/api/projects/{project_id}/files/{file_path:path}")
@@ -2036,6 +2207,7 @@ async def upload_project_asset(
 ):
     project = await owned_project(user, project_id)
     pid = project["id"]
+    await rate_limit("write-file", f"{user['id']}:{pid}", 240)
     rel = files_store._relative(asset_path)
     if Path(rel).suffix.lower() not in BINARY_ASSET_EXTENSIONS:
         raise HTTPException(415, "Upload only image, audio/video, 3D model, or web font assets")
@@ -2052,7 +2224,6 @@ async def upload_project_asset(
         if len(buf) > MAX_SINGLE_FILE_BYTES:
             raise HTTPException(413, "Maximum asset size is 5 MiB")
     content = bytes(buf)
-    await rate_limit("write-file", f"{user['id']}:{pid}", 240)
     etag = await persist_project_file(project, rel, content, if_match or None, enforce_etag=bool(if_match))
     return {"path": rel, "etag": etag, "size": len(content)}
 
@@ -2144,11 +2315,12 @@ async def rename_project_path(
         raise HTTPException(400, "Cannot move a folder into itself or its own subfolder")
 
     async with _project_file_lock(pid):
-        all_rows = await store.collection("files").find({"owner_id": project["owner_id"], "project_id": pid}).to_list(500)
+        # Load paths only first (no 50 MiB memory spike on Render Free), then copy files one-by-one
+        all_rows = await store.collection("files").find({"owner_id": project["owner_id"], "project_id": pid}, {"content": 0}).to_list(500)
         to_move = [row for row in all_rows if row.get("path", "").startswith(f"{old_prefix}/")]
         existing_paths = {row.get("path", "") for row in all_rows}
         moving_old_paths = {row["path"] for row in to_move}
-        plan: list[tuple[dict[str, Any], str]] = []
+        plan: list[tuple[str, str]] = []
         for row in to_move:
             old_p = row["path"]
             if old_p == "index.html":
@@ -2157,12 +2329,13 @@ async def rename_project_path(
             target_p = files_store._relative(f"{new_prefix}/{rel_suffix}" if new_prefix else rel_suffix)
             if target_p in existing_paths and target_p not in moving_old_paths:
                 raise HTTPException(409, f"Destination file '{target_p}' already exists")
-            plan.append((row, target_p))
+            plan.append((old_p, target_p))
         now = _now()
         moved_out: list[dict[str, str]] = []
-        for row, target_p in plan:
-            raw_bytes = bytes(row.get("content") or b"")
-            etag = row.get("etag") or hashlib.sha256(raw_bytes).hexdigest()
+        for old_p, target_p in plan:
+            src_doc = await store.collection("files").find_one({"owner_id": project["owner_id"], "project_id": pid, "path": old_p})
+            raw_bytes = bytes((src_doc or {}).get("content") or b"")
+            etag = (src_doc or {}).get("etag") or hashlib.sha256(raw_bytes).hexdigest()
             await store.collection("files").update_one(
                 {"project_id": pid, "path": target_p},
                 {
@@ -2178,11 +2351,11 @@ async def rename_project_path(
                 },
                 upsert=True,
             )
-            moved_out.append({"old_path": row["path"], "new_path": target_p, "etag": etag})
+            moved_out.append({"old_path": old_p, "new_path": target_p, "etag": etag})
         new_targets = {target_p for _, target_p in plan}
-        for row, target_p in plan:
-            if row["path"] not in new_targets:
-                await store.collection("files").delete_one({"project_id": pid, "path": row["path"]})
+        for old_p, _ in plan:
+            if old_p not in new_targets:
+                await store.collection("files").delete_one({"project_id": pid, "path": old_p})
         if plan:
             await store.collection("projects").update_one({"id": pid}, {"$set": {"updated_at": now}})
         return {"renamed": moved_out}
@@ -2236,7 +2409,10 @@ async def update_project_thumbnail(project_id: str, body: ProjectThumbnailBody, 
     if not parsed:
         raise HTTPException(400, "Invalid thumbnail format or size exceeds 350 KiB (WebP, JPEG, or PNG data URL required).")
     now = _now()
-    await store.collection("projects").update_one({"id": project["id"]}, {"$set": {"thumbnail": thumb, "updated_at": now}})
+    await store.collection("projects").update_one(
+        {"id": project["id"]},
+        {"$set": {"thumbnail": thumb, "has_thumbnail": True, "updated_at": now}},
+    )
     return {"success": True, "thumbnail": f"/api/projects/{project['id']}/thumbnail?v={now}"}
 
 
@@ -2270,7 +2446,10 @@ async def get_project_thumbnail(
 @app.delete("/api/projects/{project_id}/thumbnail")
 async def delete_project_thumbnail(project_id: str, user: dict[str, Any] = Depends(mutating_user)):
     project = await owned_project(user, project_id)
-    await store.collection("projects").update_one({"id": project["id"]}, {"$unset": {"thumbnail": ""}, "$set": {"updated_at": _now()}})
+    await store.collection("projects").update_one(
+        {"id": project["id"]},
+        {"$unset": {"thumbnail": ""}, "$set": {"has_thumbnail": False, "updated_at": _now()}},
+    )
     return {"success": True}
 
 
@@ -2279,23 +2458,28 @@ async def export_project_zip(project_id: str, user: dict[str, Any] = Depends(cur
     await rate_limit("export-zip", user["id"], 10)
     project = await owned_project(user, project_id)
     pid = project["id"]
-    rows = await store.collection("files").find({"project_id": pid}).to_list(500)
-    if not rows:
+    meta_rows = await file_index(pid)
+    if not meta_rows:
         raise HTTPException(404, "No files found for this project")
 
-    # SpooledTemporaryFile spills large exports to disk instead of exhausting Render Free 512 MB RAM (SEC-08)
+    # SpooledTemporaryFile + one-by-one file fetch + offloaded zip compression prevents OOM & event-loop stalls
     tmp = tempfile.SpooledTemporaryFile(max_size=2 * 1024 * 1024)
-    with zipfile.ZipFile(tmp, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for f in rows:
-            path = f["path"].lstrip("/")
-            content_bytes = f.get("content")
-            if not isinstance(content_bytes, (bytes, bytearray)):
+    try:
+        zf = zipfile.ZipFile(tmp, mode="w", compression=zipfile.ZIP_DEFLATED)
+        try:
+            for f in meta_rows[:500]:
+                path = f["path"].lstrip("/")
                 try:
                     content_bytes = await project_file_content(project, path)
                 except Exception:
                     content_bytes = b""
-            zf.writestr(path, bytes(content_bytes))
-    tmp.seek(0)
+                await asyncio.to_thread(zf.writestr, path, content_bytes)
+        finally:
+            await asyncio.to_thread(zf.close)
+        tmp.seek(0)
+    except Exception:
+        tmp.close()
+        raise
     safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", project.get("slug") or project.get("title") or "game").strip("-") or "project"
 
     def _stream_zip():
@@ -2321,7 +2505,7 @@ async def delete_project(project_id: str, user: dict[str, Any] = Depends(mutatin
     pid = project["id"]
     try:
         files = await file_index(pid)
-        files_store.delete_project(project, files)
+        await asyncio.to_thread(files_store.delete_project, project, files)
     except Exception as exc:
         logger.warning("Storage file deletion warning for %s: %s", pid, exc)
     del_files = await store.collection("files").delete_many({"project_id": pid})
@@ -2346,7 +2530,15 @@ async def delete_project(project_id: str, user: dict[str, Any] = Depends(mutatin
 async def gallery(request: Request, limit: int = 24, skip: int = 0):
     await rate_limit("gallery-ip", client_ip(request), 90)
     limit = max(1, min(limit, 60))
-    rows = await store.collection("projects").find({"visibility": "public"}, {"thumbnail": 1, "id": 1, "username": 1, "slug": 1, "title": 1, "genre": 1, "description": 1, "plays": 1, "likes_count": 1, "allow_remix": 1, "visibility": 1, "created_at": 1, "updated_at": 1}).sort("updated_at", -1).skip(max(0, skip)).limit(limit).to_list(limit)
+    skip = max(0, min(skip, 5000))
+    rows = (
+        await store.collection("projects")
+        .find({"visibility": "public"}, _NO_THUMB_PROJ)
+        .sort("updated_at", -1)
+        .skip(skip)
+        .limit(limit)
+        .to_list(limit)
+    )
     return {"projects": [_serialize_project(p) for p in rows]}
 
 
@@ -2358,7 +2550,7 @@ async def profile(username: str, request: Request):
     user = await store.collection("users").find_one({"username": clean_username})
     if not user:
         raise HTTPException(404, "Creator not found")
-    rows = await store.collection("projects").find({"owner_id": user["id"], "visibility": "public"}).sort("updated_at", -1).limit(100).to_list(100)
+    rows = await store.collection("projects").find({"owner_id": user["id"], "visibility": "public"}, _NO_THUMB_PROJ).sort("updated_at", -1).limit(100).to_list(100)
     return {
         "profile": {
             "username": user["username"],
@@ -2374,7 +2566,7 @@ async def profile(username: str, request: Request):
 @app.get("/api/public/{username}/{slug}/meta")
 async def public_game_meta(username: str, slug: str, user: dict[str, Any] | None = Depends(optional_user)):
     clean_user = username.strip().lstrip("@").lower()
-    project = await store.collection("projects").find_one({"username": clean_user, "slug": slug.lower(), "visibility": "public"})
+    project = await store.collection("projects").find_one({"username": clean_user, "slug": slug.lower(), "visibility": "public"}, _NO_THUMB_PROJ)
     if not project:
         raise HTTPException(404, "Game not found")
     creator = await store.collection("users").find_one({"username": clean_user})
@@ -2397,19 +2589,26 @@ async def public_game_meta(username: str, slug: str, user: dict[str, Any] | None
 
 @app.post("/api/games/{username}/{slug}/play")
 async def register_game_play(username: str, slug: str, request: Request):
+    origin = (request.headers.get("origin") or "").rstrip("/")
+    if origin and origin != APP_ORIGIN:
+        raise HTTPException(403, "Untrusted request origin")
     ip = client_ip(request)
     await rate_limit("play-ip", ip, 40)
     clean_u = username.strip().lstrip("@").lower()
     clean_s = slug.lower()
-    # 10-minute per-IP/project dedupe stops inflation (BUG-03)
+    # Atomic 10-minute per-IP/project dedupe stops concurrent race inflation (BUG-03)
     dedupe_key = f"play-dedupe:{ip}:{clean_u}:{clean_s}:{_now() // 600}"
-    existing_hit = await store.collection("rate_limits").find_one({"_id": dedupe_key})
-    if existing_hit:
-        proj = await store.collection("projects").find_one({"username": clean_u, "slug": clean_s, "visibility": "public"})
+    hit = await store.collection("rate_limits").find_one_and_update(
+        {"_id": dedupe_key},
+        {"$inc": {"count": 1}, "$set": {"expires_at": _expires(660)}},
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+    if hit and int(hit.get("count", 0)) > 1:
+        proj = await store.collection("projects").find_one({"username": clean_u, "slug": clean_s, "visibility": "public"}, {"plays": 1})
         if not proj:
             raise HTTPException(404, "Game not found")
         return {"plays": proj.get("plays", 0), "deduped": True}
-    await store.collection("rate_limits").update_one({"_id": dedupe_key}, {"$set": {"count": 1, "expires_at": _expires(660)}}, upsert=True)
     res = await store.collection("projects").find_one_and_update(
         {"username": clean_u, "slug": clean_s, "visibility": "public"},
         {"$inc": {"plays": 1}},
@@ -2423,7 +2622,7 @@ async def register_game_play(username: str, slug: str, request: Request):
 @app.post("/api/games/{username}/{slug}/like")
 async def toggle_game_like(username: str, slug: str, user: dict[str, Any] = Depends(mutating_user)):
     await rate_limit("like", user["id"], 30)
-    project = await store.collection("projects").find_one({"username": username.lstrip("@").lower(), "slug": slug.lower(), "visibility": "public"})
+    project = await store.collection("projects").find_one({"username": username.lstrip("@").lower(), "slug": slug.lower(), "visibility": "public"}, {"id": 1})
     if not project:
         raise HTTPException(404, "Game not found")
     pid = project["id"]
@@ -2446,8 +2645,9 @@ async def toggle_game_like(username: str, slug: str, user: dict[str, Any] = Depe
 
 
 @app.get("/api/games/{username}/{slug}/comments")
-async def list_game_comments(username: str, slug: str, limit: int = Query(default=40, ge=1, le=100)):
-    project = await store.collection("projects").find_one({"username": username.lstrip("@").lower(), "slug": slug.lower(), "visibility": "public"})
+async def list_game_comments(username: str, slug: str, request: Request, limit: int = Query(default=40, ge=1, le=100)):
+    await rate_limit("comments-get-ip", client_ip(request), 120)
+    project = await store.collection("projects").find_one({"username": username.lstrip("@").lower(), "slug": slug.lower(), "visibility": "public"}, {"id": 1})
     if not project:
         raise HTTPException(404, "Game not found")
     rows = await store.collection("game_comments").find({"project_id": project["id"]}).sort("created_at", -1).limit(limit).to_list(limit)
@@ -2459,7 +2659,7 @@ async def add_game_comment(username: str, slug: str, body: CommentBody, user: di
     await rate_limit("comment", user["id"], 10)
     if not user.get("username"):
         raise HTTPException(409, "Choose a username before commenting")
-    project = await store.collection("projects").find_one({"username": username.lstrip("@").lower(), "slug": slug.lower(), "visibility": "public"})
+    project = await store.collection("projects").find_one({"username": username.lstrip("@").lower(), "slug": slug.lower(), "visibility": "public"}, {"id": 1})
     if not project:
         raise HTTPException(404, "Game not found")
     text = body.body.strip()
@@ -2481,7 +2681,7 @@ async def add_game_comment(username: str, slug: str, body: CommentBody, user: di
 
 @app.delete("/api/games/{username}/{slug}/comments/{comment_id}")
 async def delete_game_comment(username: str, slug: str, comment_id: str, user: dict[str, Any] = Depends(mutating_user)):
-    project = await store.collection("projects").find_one({"username": username.lstrip("@").lower(), "slug": slug.lower(), "visibility": "public"})
+    project = await store.collection("projects").find_one({"username": username.lstrip("@").lower(), "slug": slug.lower(), "visibility": "public"}, {"id": 1, "owner_id": 1})
     if not project:
         raise HTTPException(404, "Game not found")
     comment = await store.collection("game_comments").find_one({"id": comment_id, "project_id": project["id"]})
@@ -2501,55 +2701,60 @@ async def remix_public_game(username: str, slug: str, user: dict[str, Any] = Dep
         raise HTTPException(409, "Choose a username first")
     if not any(get_connected_providers_map(user).values()):
         raise HTTPException(428, "Connect a Gemini or Anthropic Claude API key first")
-    source = await store.collection("projects").find_one({"username": username.lstrip("@").lower(), "slug": slug.lower(), "visibility": "public"})
+    source = await store.collection("projects").find_one({"username": username.lstrip("@").lower(), "slug": slug.lower(), "visibility": "public"}, _NO_THUMB_PROJ)
     if not source:
         raise HTTPException(404, "Game not found")
     if not source.get("allow_remix"):
         raise HTTPException(403, "The creator has disabled remixing for this project")
-    count = await store.collection("projects").count_documents({"owner_id": user["id"]})
-    if count >= MAX_PROJECTS_PER_USER:
-        raise HTTPException(413, f"Maximum project limit ({MAX_PROJECTS_PER_USER}) reached")
+    async with _user_op_lock(user["id"]):
+        count = await store.collection("projects").count_documents({"owner_id": user["id"]})
+        if count >= MAX_PROJECTS_PER_USER:
+            raise HTTPException(413, f"Maximum project limit ({MAX_PROJECTS_PER_USER}) reached")
 
-    base_slug = f"{source['slug'][:36]}-remix"
-    new_slug = base_slug
-    if await store.collection("projects").find_one({"username": user["username"], "slug": new_slug}):
-        new_slug = f"{source['slug'][:30]}-{uuid.uuid4().hex[:6]}"
-    new_proj = {
-        "id": uuid.uuid4().hex,
-        "owner_id": user["id"],
-        "username": user["username"],
-        "slug": new_slug,
-        "title": f"{source['title'][:48]} (Remix)",
-        "visibility": "private",
-        "genre": source.get("genre", "ARCADE"),
-        "allow_remix": False,
-        "remixed_from": f"{source['username']}/{source['slug']}",
-        "likes_count": 0,
-        "created_at": _now(),
-        "updated_at": _now(),
-        "description": f"Remixed from @{source['username']}/{source['slug']}",
-        "plays": 0,
-    }
-    try:
-        await store.collection("projects").insert_one(new_proj)
-    except DuplicateKeyError:
-        new_proj["slug"] = f"{source['slug'][:28]}-{uuid.uuid4().hex[:8]}"
+        base_slug = f"{source['slug'][:36]}-remix"
+        new_slug = base_slug
+        if await store.collection("projects").find_one({"username": user["username"], "slug": new_slug}, {"id": 1}):
+            new_slug = f"{source['slug'][:30]}-{uuid.uuid4().hex[:6]}"
+        new_proj = {
+            "id": uuid.uuid4().hex,
+            "owner_id": user["id"],
+            "username": user["username"],
+            "slug": new_slug,
+            "title": f"{source['title'][:48]} (Remix)",
+            "visibility": "private",
+            "genre": source.get("genre", "ARCADE"),
+            "allow_remix": False,
+            "has_thumbnail": False,
+            "remixed_from": f"{source['username']}/{source['slug']}",
+            "likes_count": 0,
+            "created_at": _now(),
+            "updated_at": _now(),
+            "description": f"Remixed from @{source['username']}/{source['slug']}",
+            "plays": 0,
+        }
         try:
             await store.collection("projects").insert_one(new_proj)
         except DuplicateKeyError:
-            raise HTTPException(409, "Could not create remix due to a slug conflict. Please retry.")
-    src_files = await store.collection("files").find({"project_id": source["id"]}).to_list(200)
-    for f in src_files:
-        raw = f.get("content")
-        if isinstance(raw, (bytes, bytearray)):
+            new_proj["slug"] = f"{source['slug'][:28]}-{uuid.uuid4().hex[:8]}"
+            try:
+                await store.collection("projects").insert_one(new_proj)
+            except DuplicateKeyError:
+                raise HTTPException(409, "Could not create remix due to a slug conflict. Please retry.")
+        # Copy files one-by-one using metadata index so a 50 MiB remix never spikes RAM
+        src_meta = await file_index(source["id"])
+        for f in src_meta[:200]:
+            try:
+                raw = await project_file_content(source, f["path"])
+            except Exception:
+                continue
             await store.collection("files").insert_one(
                 {
                     "owner_id": user["id"],
                     "project_id": new_proj["id"],
                     "path": f["path"],
-                    "content": bytes(raw),
+                    "content": raw,
                     "size": len(raw),
-                    "etag": f.get("etag") or hashlib.sha256(bytes(raw)).hexdigest(),
+                    "etag": f.get("etag") or hashlib.sha256(raw).hexdigest(),
                     "updated_at": _now(),
                 }
             )
@@ -2590,8 +2795,9 @@ async def report_public_game(username: str, slug: str, body: ReportBody, request
 
 
 @app.get("/api/games/{username}/{slug}/scores")
-async def list_game_scores(username: str, slug: str, limit: int = Query(default=20, ge=1, le=50)):
-    project = await store.collection("projects").find_one({"username": username.lstrip("@").lower(), "slug": slug.lower(), "visibility": "public"})
+async def list_game_scores(username: str, slug: str, request: Request, limit: int = Query(default=20, ge=1, le=50)):
+    await rate_limit("scores-get-ip", client_ip(request), 120)
+    project = await store.collection("projects").find_one({"username": username.lstrip("@").lower(), "slug": slug.lower(), "visibility": "public"}, {"id": 1})
     if not project:
         raise HTTPException(404, "Game not found")
     rows = await store.collection("game_scores").find({"project_id": project["id"]}).sort("score", -1).limit(limit).to_list(limit)
@@ -2604,7 +2810,7 @@ async def submit_game_score(username: str, slug: str, body: ScoreBody, request: 
     await rate_limit("score-ip", client_ip(request), 15)
     if not (-1e9 <= body.score <= 1e9):
         raise HTTPException(400, "Score value out of bounds")
-    project = await store.collection("projects").find_one({"username": username.lstrip("@").lower(), "slug": slug.lower(), "visibility": "public"})
+    project = await store.collection("projects").find_one({"username": username.lstrip("@").lower(), "slug": slug.lower(), "visibility": "public"}, {"id": 1})
     if not project:
         raise HTTPException(404, "Game not found")
     player = (user.get("username") if user else None) or (body.player_name or "Guest").strip()[:24] or "Guest"
@@ -2776,12 +2982,26 @@ async def ai_generate_image(project_id: str, body: GenerateImageBody, user: dict
     raw, mime = await generate_image_nano_banana(api_key, GEMINI_API_BASE, body.prompt, body.model)
     etag = await persist_project_file(project, rel, raw, enforce_etag=False)
     thumb_url = None
-    if body.set_as_thumbnail and len(raw) <= 350_000:
-        data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
-        now = _now()
-        await store.collection("projects").update_one({"id": project["id"]}, {"$set": {"thumbnail": data_url, "updated_at": now}})
-        thumb_url = f"/api/projects/{project['id']}/thumbnail?v={now}"
-    return {"path": rel, "etag": etag, "size": len(raw), "mime_type": mime, "thumbnail_url": thumb_url}
+    thumb_skipped_reason = None
+    if body.set_as_thumbnail:
+        if len(raw) <= 350_000:
+            data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+            now = _now()
+            await store.collection("projects").update_one(
+                {"id": project["id"]},
+                {"$set": {"thumbnail": data_url, "has_thumbnail": True, "updated_at": now}},
+            )
+            thumb_url = f"/api/projects/{project['id']}/thumbnail?v={now}"
+        else:
+            thumb_skipped_reason = f"Generated image ({len(raw) // 1024} KiB) exceeds the 350 KiB thumbnail limit; saved as project file only."
+    return {
+        "path": rel,
+        "etag": etag,
+        "size": len(raw),
+        "mime_type": mime,
+        "thumbnail_url": thumb_url,
+        "thumbnail_skipped_reason": thumb_skipped_reason,
+    }
 
 
 @app.post("/api/projects/{project_id}/ai/generate-audio")
@@ -4314,7 +4534,10 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 cov_url = (captured_cov or {}).get("dataUrl", "")
                                 if parse_data_url_image(cov_url, max_bytes=500_000):
                                     now_ts = _now()
-                                    await store.collection("projects").update_one({"id": pid}, {"$set": {"thumbnail": cov_url, "updated_at": now_ts}})
+                                    await store.collection("projects").update_one(
+                                        {"id": pid},
+                                        {"$set": {"thumbnail": cov_url, "has_thumbnail": True, "updated_at": now_ts}},
+                                    )
                                     thumb_ep = f"/api/projects/{pid}/thumbnail?v={now_ts}"
                                     media_item = {"kind": "image", "path": "Arcade Cover", "url": thumb_ep, "caption": "Saved as official Arcade Cover", "mime_type": "image/jpeg"}
                                     turn_media.append(media_item)
@@ -4678,7 +4901,7 @@ async def public_game_file(username: str, slug: str, request: Request, file_path
     if IS_SEPARATE_PLAY_ORIGIN and not _is_play_host_request(request):
         raise HTTPException(403, "User game files are served exclusively from the isolated sandbox origin.")
     clean_u = username.strip().lstrip("@").lower()
-    project = await store.collection("projects").find_one({"username": clean_u, "slug": slug.lower(), "visibility": "public"})
+    project = await store.collection("projects").find_one({"username": clean_u, "slug": slug.lower(), "visibility": "public"}, _NO_THUMB_PROJ)
     if not project:
         raise HTTPException(404, "Game not found")
     rel = files_store._relative(file_path or "index.html")
@@ -4710,7 +4933,7 @@ async def private_preview_file(user_id: str, project_id: str, token: str, reques
             raise ValueError
     except Exception:
         raise HTTPException(403, "Preview token invalid or expired")
-    project = await store.collection("projects").find_one({"id": project_id, "owner_id": user_id})
+    project = await store.collection("projects").find_one({"id": project_id, "owner_id": user_id}, _NO_THUMB_PROJ)
     if not project:
         raise HTTPException(404, "Preview not found")
     rel = files_store._relative(file_path or "index.html")
@@ -4794,7 +5017,14 @@ def _render_spa_html(
 
     ld_tag = ""
     if json_ld:
-        safe_json = json.dumps(json_ld, ensure_ascii=False).replace("</", "<\\/")
+        safe_json = (
+            json.dumps(json_ld, ensure_ascii=False)
+            .replace("&", "\\u0026")
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
         ld_tag = f'\n    <script type="application/ld+json">{safe_json}</script>'
 
     seo_block = f"""<!-- YULYA_SEO_START -->
@@ -4984,7 +5214,8 @@ def frontend_file(path: str = "") -> Response:
 
 
 @app.get("/og/game/{username}/{slug}.png", include_in_schema=False)
-async def og_game_image(username: str, slug: str):
+async def og_game_image(username: str, slug: str, request: Request):
+    await rate_limit("og-ip", client_ip(request), 120)
     uname = username.lstrip("@").strip().lower()
     clean_slug = slug.strip().lower()
     try:
@@ -5003,14 +5234,17 @@ async def og_game_image(username: str, slug: str):
 
 
 @app.get("/og/profile/{username}.png", include_in_schema=False)
-async def og_profile_image(username: str):
+async def og_profile_image(username: str, request: Request):
+    await rate_limit("og-ip", client_ip(request), 120)
     uname = username.lstrip("@").strip().lower()
     try:
+        # Fetch at most ONE project with a thumbnail (prevents fetching 10×500KB base64 blobs per request)
         projects = (
             await store.collection("projects")
-            .find({"username": uname, "visibility": "public"}, {"thumbnail": 1, "plays": 1})
+            .find({"username": uname, "visibility": "public", "has_thumbnail": True}, {"thumbnail": 1, "plays": 1})
             .sort("plays", -1)
-            .to_list(10)
+            .limit(1)
+            .to_list(1)
         )
         for p in projects:
             decoded = _decode_thumbnail_data_url(p.get("thumbnail"))

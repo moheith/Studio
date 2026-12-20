@@ -24,6 +24,45 @@ from google.oauth2 import id_token as google_id_token
 
 logger = logging.getLogger("yulya.security")
 
+# Official Cloudflare proxy CIDR ranges (https://www.cloudflare.com/ips-v4 & /ips-v6)
+_CLOUDFLARE_NETS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = tuple(
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        "173.245.48.0/20",
+        "103.21.244.0/22",
+        "103.22.200.0/22",
+        "103.31.4.0/22",
+        "141.101.64.0/18",
+        "108.162.192.0/18",
+        "190.93.240.0/20",
+        "188.114.96.0/20",
+        "197.234.240.0/22",
+        "198.41.128.0/17",
+        "162.158.0.0/15",
+        "104.16.0.0/13",
+        "104.24.0.0/14",
+        "172.64.0.0/13",
+        "131.0.72.0/22",
+        "2400:cb00::/32",
+        "2606:4700::/32",
+        "2803:f800::/32",
+        "2405:b500::/32",
+        "2405:8100::/32",
+        "2a06:98c0::/29",
+        "2c0f:f248::/32",
+    )
+)
+
+
+class _TimeoutGoogleRequest(google_requests.Request):
+    """Shared google-auth Request transport with cached session and strict socket timeout."""
+
+    def __call__(self, url, method="GET", body=None, headers=None, timeout=10, **kwargs):
+        return super().__call__(url, method=method, body=body, headers=headers, timeout=timeout or 10, **kwargs)
+
+
+_GOOGLE_AUTH_REQUEST = _TimeoutGoogleRequest()
+
 SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._\- ()+\[\]]+$")
 
 ALLOWED_EXTENSIONS = {
@@ -55,7 +94,7 @@ def resolve_play_origin(app_env: str, app_origin: str, raw_play_origin: str) -> 
         return cleaned
     parsed_app = urlparse(app_origin)
     host = (parsed_app.hostname or "").lower()
-    if app_env == "production":
+    if app_env not in {"development", "test"}:
         if host == "studio.yulya.me":
             return "https://play.yulya.me"
         if host.startswith("studio."):
@@ -99,33 +138,56 @@ def _valid_ip(candidate: str) -> str | None:
         return None
 
 
+def _is_cloudflare_ip(ip_str: str | None) -> bool:
+    if not ip_str:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip_str)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+        return any(addr in net for net in _CLOUDFLARE_NETS)
+    except ValueError:
+        return False
+
+
 def client_ip(request: Request) -> str:
-    """Extract client IP safely without trusting spoofable leftmost X-Forwarded-For or unverified CF headers."""
+    """Extract client IP safely without trusting spoofable X-Forwarded-For or unverified CF headers."""
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    parts = [p.strip() for p in xff.split(",") if p.strip()] if xff else []
+    try:
+        hops = max(1, min(5, int(os.getenv("TRUSTED_PROXY_HOPS", "1") or "1")))
+    except ValueError:
+        hops = 1
+    direct_peer = _valid_ip(request.client.host if (request.client and request.client.host) else "")
+    xff_edge = _valid_ip(parts[-hops] if len(parts) >= hops else (parts[0] if parts else "")) if parts else None
+
     if os.getenv("TRUST_CLOUDFLARE", "").strip().lower() in {"1", "true", "yes"}:
-        req_h = request_host(request)
-        if req_h and not req_h.endswith(".onrender.com"):
+        # Only trust CF-Connecting-IP when the immediate proxy peer (Render's rightmost XFF hop or socket peer) is a verified Cloudflare CIDR
+        connecting_proxy = _valid_ip(parts[-1]) if parts else direct_peer
+        if _is_cloudflare_ip(connecting_proxy) or _is_cloudflare_ip(direct_peer):
             cf_ip = _valid_ip(request.headers.get("cf-connecting-ip") or "")
             if cf_ip:
                 return cf_ip
-    xff = (request.headers.get("x-forwarded-for") or "").strip()
-    if xff:
-        parts = [p.strip() for p in xff.split(",") if p.strip()]
-        if parts:
-            try:
-                hops = max(1, min(5, int(os.getenv("TRUSTED_PROXY_HOPS", "1") or "1")))
-            except ValueError:
-                hops = 1
-            cand = parts[-hops] if len(parts) >= hops else parts[0]
-            valid = _valid_ip(cand)
-            if valid:
-                return valid
-    if request.client and request.client.host:
-        return request.client.host
+
+    if xff_edge:
+        return xff_edge
+    if direct_peer:
+        return direct_peer
     return "unknown"
 
 
-def allowed_trusted_hosts(app_origin: str, api_origin: str, play_origin: str) -> list[str]:
-    hosts = {"localhost", "127.0.0.1", "testserver", "*.onrender.com"}
+def allowed_trusted_hosts(
+    app_origin: str,
+    api_origin: str,
+    play_origin: str,
+    app_env: str = "production",
+) -> list[str]:
+    hosts: set[str] = set()
+    if app_env in {"development", "test"}:
+        hosts.update({"localhost", "127.0.0.1", "testserver", "*.onrender.com"})
+    render_host = extract_hostname(os.getenv("RENDER_EXTERNAL_HOSTNAME", ""))
+    if render_host:
+        hosts.add(render_host)
     for origin in (app_origin, api_origin, play_origin):
         h = extract_hostname(origin)
         if h:
@@ -150,12 +212,8 @@ def safe_relative_path(path: str) -> str:
         if not seg or seg == ".":
             continue
         if seg == "..":
-            if segments:
-                segments.pop()
-            else:
-                raise HTTPException(400, "Invalid project-relative path")
-        else:
-            segments.append(seg)
+            raise HTTPException(400, "Invalid project-relative path")
+        segments.append(seg)
     if not segments:
         segments = ["index.html"]
     for seg in segments:
@@ -178,21 +236,29 @@ def app_security_headers(app_origin: str, play_origin: str, is_https: bool) -> d
         frame_sources.append(play_origin)
     connect_sources = [
         "'self'",
+        "data:",
+        "blob:",
         "https://accounts.google.com",
         "https://cdn.jsdelivr.net",
+        "https://cdnjs.cloudflare.com",
         "https://esm.sh",
         "https://unpkg.com",
         "https://cdn.tailwindcss.com",
+        "https://fonts.googleapis.com",
+        "https://fonts.gstatic.com",
     ]
     if play_origin and play_origin not in connect_sources:
         connect_sources.append(play_origin)
     csp = (
         "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://accounts.google.com https://cdn.jsdelivr.net https://unpkg.com https://esm.sh https://cdn.tailwindcss.com https://cdnjs.cloudflare.com; "
-        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com https://cdn.jsdelivr.net; "
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: "
+        "https://accounts.google.com https://cdn.jsdelivr.net https://unpkg.com https://esm.sh "
+        "https://cdn.tailwindcss.com https://cdnjs.cloudflare.com https://cdn.skypack.dev "
+        "https://threejs.org https://cdn.babylonjs.com https://ga.jspm.io https://cdn.p5js.org https://code.jquery.com; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com; "
         "img-src 'self' data: blob: https:; "
         "media-src 'self' data: blob: https:; "
-        "font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net; "
+        "font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com; "
         f"connect-src {' '.join(connect_sources)}; "
         "worker-src 'self' blob: https://cdn.jsdelivr.net; "
         f"frame-src {' '.join(frame_sources)}; "
@@ -236,7 +302,7 @@ def game_security_headers(app_origin: str, rel_path: str, is_https: bool, embedd
             "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://fonts.googleapis.com https://unpkg.com; "
             "img-src 'self' data: blob: https:; "
             "media-src 'self' data: blob: https:; "
-            "font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; "
+            "font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com; "
             "connect-src 'self' data: blob: https:; "
             "worker-src 'self' blob:; "
             "object-src 'none'; "
@@ -322,9 +388,12 @@ class KeyCipher:
 
 async def verify_google_credential_local(credential: str, client_id: str) -> dict[str, Any]:
     """Verify Google Sign-In ID token locally using Google's official JWKS keys (google-auth)."""
+    token = (credential or "").strip()
+    if not token or len(token) > 4096 or token.count(".") != 2:
+        raise HTTPException(401, "Invalid Google credential format")
+
     def _verify() -> dict[str, Any]:
-        req = google_requests.Request()
-        return google_id_token.verify_oauth2_token(credential, req, audience=client_id)
+        return google_id_token.verify_oauth2_token(token, _GOOGLE_AUTH_REQUEST, audience=client_id)
 
     try:
         payload = await asyncio.to_thread(_verify)
@@ -530,7 +599,15 @@ def build_sandbox_bridge_html(
         "      function fmtVal(v) { if (v === undefined) return 'undefined'; try { return typeof v === 'object' ? JSON.stringify(v, null, 2) : String(v); } catch(fe) { return String(v); } }\n"
         "      try {\n"
         "        var rawCode = String(e.data.code || '');\n"
-        "        var res = /\\bawait\\b/.test(rawCode) ? (new Function('return (async function(){ ' + rawCode + ' })()'))() : (0, eval)(rawCode);\n"
+        "        var res;\n"
+        "        if (/\\bawait\\b/.test(rawCode)) {\n"
+        "          var asyncFn;\n"
+        "          try { asyncFn = new Function('return (async function(){ return (' + rawCode + '); })()'); }\n"
+        "          catch (_) { asyncFn = new Function('return (async function(){ ' + rawCode + ' })()'); }\n"
+        "          res = asyncFn();\n"
+        "        } else {\n"
+        "          res = (0, eval)(rawCode);\n"
+        "        }\n"
         "        if (res && typeof res.then === 'function') {\n"
         "          res.then(function(val) { postToHost({ type: 'yulya:eval-result', evalId: evalId, ok: true, output: fmtVal(val) }); })\n"
         "             .catch(function(err) { postToHost({ type: 'yulya:eval-result', evalId: evalId, ok: false, output: String(err && err.message || err) }); });\n"
@@ -598,7 +675,7 @@ def build_sandbox_bridge_html(
         "        for (var si = 1; si <= steps; si++) {\n"
         "          (function(stepIdx) {\n"
         "            var mx = x1 + ((x2 - x1) * stepIdx) / steps; var my = y1 + ((y2 - y1) * stepIdx) / steps;\n"
-        "            setTimeout(function() {\n"
+        "            var dragTid = setTimeout(function() {\n"
         "              try { dTarget.dispatchEvent(new PointerEvent('pointermove', { clientX: mx, clientY: my, buttons: 1, bubbles: true })); } catch(pe2) {}\n"
         "              try { dTarget.dispatchEvent(new MouseEvent('mousemove', { clientX: mx, clientY: my, buttons: 1, bubbles: true })); } catch(me2) {}\n"
         "              if (stepIdx === steps) {\n"
@@ -606,6 +683,7 @@ def build_sandbox_bridge_html(
         "                try { dTarget.dispatchEvent(new MouseEvent('mouseup', { clientX: x2, clientY: y2, button: 0, bubbles: true })); } catch(me3) {}\n"
         "              }\n"
         "            }, stepIdx * 18);\n"
+        "            activeTimers.push(dragTid);\n"
         "          })(si);\n"
         "        }\n"
         "      } else if (kind === 'mousemove' || kind === 'mousedown' || kind === 'mouseup' || kind === 'click' || kind === 'dblclick' || kind === 'contextmenu') {\n"
@@ -615,12 +693,26 @@ def build_sandbox_bridge_html(
         "        if (d.selector) { try { target = document.querySelector(d.selector); } catch(err) {} }\n"
         "        if (!target && d.text) {\n"
         "          var needle = String(d.text).toLowerCase().trim();\n"
-        "          var allCandidates = document.querySelectorAll('button, a, input, select, [role=\"button\"], h1, h2, h3, h4, span, div, p');\n"
-        "          for (var ci = 0; ci < allCandidates.length; ci++) {\n"
-        "            var elCandidate = allCandidates[ci];\n"
-        "            var txt = (elCandidate.innerText || elCandidate.textContent || '').toLowerCase().trim();\n"
-        "            if (txt === needle || (needle.length >= 2 && txt.indexOf(needle) !== -1)) { target = elCandidate; break; }\n"
+        "          function findBestByText(selectorList, pickDeepest) {\n"
+        "            var nodes = document.querySelectorAll(selectorList);\n"
+        "            var exactBest = null; var subBest = null; var bestArea = Infinity;\n"
+        "            for (var ci = 0; ci < nodes.length; ci++) {\n"
+        "              var elC = nodes[ci];\n"
+        "              var rc = elC.getBoundingClientRect();\n"
+        "              if (rc.width < 2 || rc.height < 2) continue;\n"
+        "              var txt = (elC.innerText || elC.value || elC.textContent || '').toLowerCase().trim();\n"
+        "              var area = rc.width * rc.height;\n"
+        "              if (txt === needle) {\n"
+        "                if (!pickDeepest) return elC;\n"
+        "                if (!exactBest || area <= bestArea) { exactBest = elC; bestArea = area; }\n"
+        "              } else if (needle.length >= 2 && txt.indexOf(needle) !== -1) {\n"
+        "                if (!pickDeepest && !subBest) { subBest = elC; }\n"
+        "                else if (pickDeepest && (!subBest || area <= bestArea)) { subBest = elC; bestArea = area; }\n"
+        "              }\n"
+        "            }\n"
+        "            return exactBest || subBest;\n"
         "          }\n"
+        "          target = findBestByText('button, a, input, select, [role=\"button\"]', false) || findBestByText('h1, h2, h3, h4, span, p, div', true);\n"
         "        }\n"
         "        if (target && typeof target.closest === 'function') {\n"
         "          var btnAncestor = target.closest('button, a, input, [role=\"button\"]');\n"
@@ -723,30 +815,34 @@ def build_sandbox_bridge_html(
         "</script>\n"
     )
 
-    # Rewrite accidental leading-slash references (e.g. src="/app.js", href="/style.css") to relative paths
+    # Rewrite accidental leading-slash references (e.g. src="/app.js?v=2", href="/style.css") to relative paths
     # ONLY when that file actually exists in this project, so <base href> resolves cleanly instead of 404ing!
     known_paths = {str(pf.get("path") or "").lstrip("/") for pf in project_files if pf.get("path")}
     if known_paths:
         raw_html = re.sub(
-            r'(src|href)=(["\'])/([^"\'/?#][^"\']*)(\2)',
-            lambda m: f"{m.group(1)}={m.group(2)}{m.group(3)}{m.group(2)}" if m.group(3) in known_paths else m.group(0),
+            r'(src|href)=(["\'])/([^"\'/?#<>][^"\'<>]*)(\2)',
+            lambda m: (
+                f"{m.group(1)}={m.group(2)}{m.group(3)}{m.group(2)}"
+                if m.group(3).split("?", 1)[0].split("#", 1)[0] in known_paths
+                else m.group(0)
+            ),
             raw_html,
             flags=re.IGNORECASE,
         )
 
     # Live in-sandbox esbuild-wasm boot loader for TypeScript / React / JSX projects served from play.yulya.me!
-    # Ensures published Arcade games, New Tab previews, and 24h private preview links run .ts/.tsx/.jsx cleanly.
+    # Uses [^<>]* instead of [^>]* everywhere to guarantee O(N) linear time (zero ReDoS backtracking on malformed HTML).
     ts_files = sorted(
         p for p in known_paths
         if p.lower().endswith((".ts", ".tsx", ".jsx")) and not p.lower().endswith(".d.ts")
     )
     ts_script_re = re.compile(
-        r'<script\b[^>]*\bsrc=["\']([^"\']+\.(?:tsx|ts|jsx))(?:\?[^"\']*)?["\'][^>]*>\s*</script>',
+        r'<script\b[^<>]*\bsrc=["\']([^"\'<>]+\.(?:tsx|ts|jsx))(?:\?[^"\'<>]*)?["\'][^<>]*>\s*</script>',
         re.IGNORECASE,
     )
     ts_script_match = ts_script_re.search(raw_html)
     has_local_js_script = bool(
-        re.search(r'<script\b[^>]*\bsrc=["\'](?!https?://|//)[^"\']+\.(?:m?js)(?:\?[^"\']*)?["\']', raw_html, flags=re.IGNORECASE)
+        re.search(r'<script\b[^<>]*\bsrc=["\'](?!https?://|//)[^"\'<>]+\.(?:m?js)(?:\?[^"\'<>]*)?["\']', raw_html, flags=re.IGNORECASE)
     )
     ts_entry = ""
     if ts_script_match:
@@ -790,18 +886,21 @@ def build_sandbox_bridge_html(
             "      else out.push(part);\n"
             "    }\n"
             "    const base = out.join('/');\n"
-            "    const cands = [base, base + '.tsx', base + '.ts', base + '.jsx', base + '.js', base + '/index.tsx', base + '/index.ts', base + '/index.js'];\n"
+            "    const cands = [base, base + '.tsx', base + '.ts', base + '.jsx', base + '.js', base + '.mjs', base + '/index.tsx', base + '/index.ts', base + '/index.jsx', base + '/index.js'];\n"
             "    for (const c of cands) { if (KNOWN.has(c)) return c; }\n"
             "    return null;\n"
             "  }\n"
             "  function loaderFor(p) {\n"
-            "    if (p.endsWith('.tsx')) return 'tsx';\n"
-            "    if (p.endsWith('.ts')) return 'ts';\n"
-            "    if (p.endsWith('.jsx')) return 'jsx';\n"
-            "    if (p.endsWith('.css')) return 'css';\n"
-            "    if (p.endsWith('.json')) return 'json';\n"
+            "    const lp = p.toLowerCase();\n"
+            "    if (lp.endsWith('.tsx')) return 'tsx';\n"
+            "    if (lp.endsWith('.ts')) return 'ts';\n"
+            "    if (lp.endsWith('.jsx')) return 'jsx';\n"
+            "    if (lp.endsWith('.css')) return 'css';\n"
+            "    if (lp.endsWith('.json')) return 'json';\n"
+            "    if (/\\.(glsl|vert|frag|txt|md|svg|csv|obj|mtl)$/.test(lp)) return 'text';\n"
             "    return 'js';\n"
             "  }\n"
+            "  const USES_REACT = Array.from(KNOWN).some((k) => /\\.(tsx|jsx)$/i.test(k));\n"
             "  async function fetchSrc(p) {\n"
             "    if (cache.has(p)) return cache.get(p);\n"
             "    const r = await fetch(new URL(p, document.baseURI));\n"
@@ -829,7 +928,7 @@ def build_sandbox_bridge_html(
             "            mapped = 'https://esm.sh/' + args.path.replace(/^react(?=\\/|$)/, 'react@18.3.1').replace(/^react-dom(?=\\/|$)/, 'react-dom@18.3.1');\n"
             "          } else {\n"
             "            const sep = args.path.includes('?') ? '&' : '?';\n"
-            "            mapped = 'https://esm.sh/' + args.path + (ENTRY.endsWith('.tsx') || ENTRY.endsWith('.jsx') ? (sep + 'deps=react@18.3.1,react-dom@18.3.1') : '');\n"
+            "            mapped = 'https://esm.sh/' + args.path + (USES_REACT ? (sep + 'deps=react@18.3.1,react-dom@18.3.1') : '');\n"
             "          }\n"
             "          return { path: mapped, external: true };\n"
             "        });\n"
@@ -866,7 +965,7 @@ def build_sandbox_bridge_html(
 
     # Only auto-link omitted root .js files when index.html has NO local <script src=...> AND project isn't TS/JSX.
     # Blindly auto-injecting root .js files as classic scripts crashes ES6 module imports (export/import) and Web Workers!
-    has_local_script = bool(re.search(r'<script\b[^>]*\bsrc=["\'](?!https?://|//)[^"\']+["\']', raw_html, flags=re.IGNORECASE))
+    has_local_script = bool(re.search(r'<script\b[^<>]*\bsrc=["\'](?!https?://|//)[^"\'<>]+["\']', raw_html, flags=re.IGNORECASE))
     js_injections: list[str] = []
     if not has_local_script and not ts_files:
         for pf in project_files:
@@ -891,8 +990,8 @@ def build_sandbox_bridge_html(
         f'<meta property="og:type" content="game">\n'
     )
     base_tag = f'<base href="{safe_base}">\n{seo_tags}{bridge}'
-    existing_base = re.search(r"<base\b[^>]*>", raw_html, flags=re.IGNORECASE)
+    existing_base = re.search(r"<base\b[^<>]*>", raw_html, flags=re.IGNORECASE)
     if existing_base:
         return raw_html[:existing_base.start()] + base_tag + raw_html[existing_base.end():]
-    head = re.search(r"<head(?:\s[^>]*)?>", raw_html, flags=re.IGNORECASE)
+    head = re.search(r"<head(?:\s[^<>]*)?>", raw_html, flags=re.IGNORECASE)
     return raw_html[:head.end()] + "\n" + base_tag + raw_html[head.end():] if head else base_tag + raw_html

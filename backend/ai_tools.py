@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
+import html as html_lib
 import io
 import ipaddress
 import json
@@ -151,8 +153,9 @@ async def fetch_all_chat_models(
                     err_msg = resp.json().get("error", {}).get("message", "")
                 except Exception:
                     pass
+                out_status = 400 if resp.status_code in {400, 401, 403} else 502
                 raise HTTPException(
-                    502,
+                    out_status,
                     f"Could not load Gemini models ({resp.status_code}): {err_msg}"
                     if err_msg
                     else f"Could not load Gemini models (HTTP {resp.status_code})",
@@ -266,9 +269,9 @@ def analyze_project_diagnostics(file_texts: dict[str, str], all_paths: list[str]
             except json.JSONDecodeError as exc:
                 issues.append({"severity": "error", "path": p, "line": exc.lineno, "message": f"Invalid JSON: {exc.msg}"})
 
-    # Validate local references & script module compatibility in HTML files
-    ref_re = re.compile(r'''<(?:script|link|img|audio|video|source)\b[^>]*\b(?:src|href)=["']([^"']+)["']''', re.IGNORECASE)
-    classic_script_re = re.compile(r'''<script(?![^>]*\btype=["']module["'])[^>]*\bsrc=["']([^"']+)["']''', re.IGNORECASE)
+    # Validate local references & script module compatibility in HTML files ([^<>]* prevents quadratic ReDoS)
+    ref_re = re.compile(r'''<(?:script|link|img|audio|video|source)\b[^<>]*\b(?:src|href)=["']([^"'<>]+)["']''', re.IGNORECASE)
+    classic_script_re = re.compile(r'''<script(?![^<>]*\btype=["']module["'])[^<>]*\bsrc=["']([^"'<>]+)["']''', re.IGNORECASE)
 
     def _resolve_rel_path(base_file: str, ref_spec: str) -> str:
         raw = ref_spec.split("?", 1)[0].split("#", 1)[0].strip()
@@ -378,7 +381,7 @@ def extract_project_outline(file_texts: dict[str, str]) -> dict[str, Any]:
         r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function\s+([A-Za-z_$][\w$]*)|class\s+([A-Za-z_$][\w$]*)|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)\s*=>|function\b|React\.memo|React\.forwardRef))",
         re.MULTILINE,
     )
-    html_id_re = re.compile(r'''<([a-zA-Z][\w-]*)\b[^>]*\bid=["']([^"']+)["']''')
+    html_id_re = re.compile(r'''<([a-zA-Z][\w-]*)\b[^<>]*\bid=["']([^"'<>]+)["']''')
     css_sel_re = re.compile(r"^\s*([.#@][A-Za-z0-9_.:,\s>+~-]{1,64})\s*\{", re.MULTILINE)
 
     outline: list[dict[str, Any]] = []
@@ -431,6 +434,65 @@ def _is_public_ip(ip_str: str) -> bool:
         return False
 
 
+def _strip_html_linear(raw_html: str, max_chars: int) -> str:
+    """Strictly O(N) single-pass HTML-to-text stripper (immune to regex AND stdlib HTMLParser quadratic unclosed-tag stalls)."""
+    n = len(raw_html)
+    lower = raw_html.lower()
+    out: list[str] = []
+    out_len = 0
+    limit = max_chars + 128
+    i = 0
+    skip_tags = ("script", "style", "noscript", "svg")
+    while i < n and out_len < limit:
+        lt = raw_html.find("<", i)
+        if lt == -1:
+            chunk = raw_html[i:]
+            out.append(chunk)
+            out_len += len(chunk)
+            break
+        if lt > i:
+            chunk = raw_html[i:lt]
+            out.append(chunk)
+            out_len += len(chunk)
+            if out_len >= limit:
+                break
+        # Find the closing '>' of this tag, but if another '<' appears first, treat '<' as malformed text start and advance
+        gt = raw_html.find(">", lt + 1)
+        next_lt = raw_html.find("<", lt + 1)
+        if gt == -1:
+            break
+        if next_lt != -1 and next_lt < gt:
+            i = next_lt
+            continue
+        tag_inner = lower[lt + 1 : gt].lstrip()
+        # Extract tag name (up to whitespace or '/')
+        matched_skip = ""
+        for stag in skip_tags:
+            if tag_inner.startswith(stag) and (
+                len(tag_inner) == len(stag) or tag_inner[len(stag)] in " \t\r\n/>"
+            ):
+                matched_skip = stag
+                break
+        if matched_skip and not tag_inner.rstrip().endswith("/"):
+            close_pat = f"</{matched_skip}"
+            close_pos = lower.find(close_pat, gt + 1)
+            if close_pos == -1:
+                break
+            close_gt = raw_html.find(">", close_pos + len(close_pat))
+            if close_gt == -1:
+                break
+            out.append(" ")
+            out_len += 1
+            i = close_gt + 1
+            continue
+        out.append(" ")
+        out_len += 1
+        i = gt + 1
+
+    text = html_lib.unescape("".join(out))
+    return " ".join(text.split())[:max_chars]
+
+
 async def safe_url_fetch(url: str, max_chars: int = 16000) -> dict[str, Any]:
     """SSRF-hardened fetcher allowing the AI agent to read public documentation, APIs, or CDN manifests safely."""
     clean_url = (url or "").strip()
@@ -441,7 +503,15 @@ async def safe_url_fetch(url: str, max_chars: int = 16000) -> dict[str, Any]:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
     except ValueError:
         raise HTTPException(400, "url_fetch URL contains an invalid port")
-    host = parsed.hostname.lower()
+    if port not in {80, 443}:
+        raise HTTPException(403, "url_fetch only allows standard HTTP/HTTPS ports (80, 443)")
+    raw_host = parsed.hostname.lower().strip(".")
+    if not raw_host:
+        raise HTTPException(400, "url_fetch URL has an empty hostname")
+    try:
+        host = raw_host if ":" in raw_host else raw_host.encode("idna").decode("ascii")
+    except Exception:
+        raise HTTPException(400, "url_fetch URL contains an invalid hostname")
     if host in {"localhost", "127.0.0.1", "0.0.0.0", "::1"} or host.endswith((".local", ".internal", ".localhost")):
         raise HTTPException(403, "Blocked private or local hostname")
 
@@ -452,80 +522,109 @@ async def safe_url_fetch(url: str, max_chars: int = 16000) -> dict[str, Any]:
         raise HTTPException(400, f"Could not resolve hostname '{host}'")
     if not infos:
         raise HTTPException(400, f"Could not resolve hostname '{host}'")
-    pinned_ip = ""
+    ipv4_ips: list[str] = []
+    ipv6_ips: list[str] = []
+    seen_ips: set[str] = set()
     for info in infos:
         ip_str = str(info[4][0])
         if not _is_public_ip(ip_str):
             raise HTTPException(403, "Access to private, loopback, or metadata IP addresses is blocked")
-        if not pinned_ip:
-            pinned_ip = ip_str
+        if ip_str in seen_ips:
+            continue
+        seen_ips.add(ip_str)
+        if info[0] == socket.AF_INET:
+            ipv4_ips.append(ip_str)
+        else:
+            ipv6_ips.append(ip_str)
+    # Prefer IPv4 first so IPv4-only containers (e.g. Render Free) don't 502 on dual-stack AAAA records
+    ordered_ips = (ipv4_ips + ipv6_ips)[:4]
+    if not ordered_ips:
+        raise HTTPException(400, f"Could not resolve public IP for '{host}'")
 
-    # Pin the resolved public IP into the request URL to eliminate DNS-rebinding TOCTOU while keeping Host + TLS SNI
-    pinned_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
     default_port = 443 if parsed.scheme == "https" else 80
-    pinned_netloc = f"{pinned_host}:{port}" if port != default_port else pinned_host
-    orig_netloc = f"{host}:{port}" if port != default_port else host
+    header_host = f"[{host}]" if ":" in host else host
+    orig_netloc = f"{header_host}:{port}" if port != default_port else header_host
     path_and_query = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-    pinned_url = f"{parsed.scheme}://{pinned_netloc}{path_and_query}"
 
     max_download_bytes = 262_144  # Hard 256 KiB streaming cap prevents OOM on Render Free 512 MB workers
     buf = bytearray()
     truncated_stream = False
+    status_code = 0
+    ctype = ""
+    last_conn_err: Exception | None = None
+
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0), follow_redirects=False) as client:
-            async with client.stream(
-                "GET",
-                pinned_url,
-                headers={
-                    "Host": orig_netloc,
-                    "User-Agent": "YulyaStudioBot/3.0 (+https://studio.yulya.me)",
-                    "Accept": "text/html,application/json,text/plain,*/*;q=0.8",
-                },
-                extensions={"sni_hostname": host} if parsed.scheme == "https" else None,
-            ) as resp:
-                # Verify connected peer IP BEFORE exposing any HTTP status or redirect Location header
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(10.0, connect=5.0),
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            for idx_ip, pinned_ip in enumerate(ordered_ips):
+                pinned_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+                pinned_netloc = f"{pinned_host}:{port}" if port != default_port else pinned_host
+                pinned_url = f"{parsed.scheme}://{pinned_netloc}{path_and_query}"
+                buf.clear()
+                truncated_stream = False
                 try:
-                    net_stream = resp.extensions.get("network_stream")
-                    if net_stream is not None and hasattr(net_stream, "get_extra_info"):
-                        peer = net_stream.get_extra_info("peername")
-                        if isinstance(peer, tuple) and peer and not _is_public_ip(str(peer[0])):
-                            raise HTTPException(403, "Blocked connection to non-public peer IP")
-                except HTTPException:
-                    raise
-                except Exception:
-                    pass
-                status_code = resp.status_code
-                ctype = (resp.headers.get("content-type") or "").lower()
-                if status_code in {301, 302, 303, 307, 308}:
-                    loc = resp.headers.get("location", "")
-                    return {"url": clean_url, "status": status_code, "redirect_to": loc, "note": "Redirect returned; call url_fetch on the target URL if public."}
-                if status_code >= 400:
-                    return {"url": clean_url, "status": status_code, "error": f"Remote server returned HTTP {status_code}"}
-                async for chunk in resp.aiter_bytes(chunk_size=16384):
-                    if not chunk:
+                    async with client.stream(
+                        "GET",
+                        pinned_url,
+                        headers={
+                            "Host": orig_netloc,
+                            "User-Agent": "YulyaStudioBot/3.0 (+https://studio.yulya.me)",
+                            "Accept": "text/html,application/json,text/plain,*/*;q=0.8",
+                        },
+                        extensions={"sni_hostname": host} if parsed.scheme == "https" else None,
+                    ) as resp:
+                        # Verify connected peer IP BEFORE exposing any HTTP status or redirect Location header
+                        try:
+                            net_stream = resp.extensions.get("network_stream")
+                            if net_stream is not None and hasattr(net_stream, "get_extra_info"):
+                                peer = net_stream.get_extra_info("peername")
+                                if isinstance(peer, tuple) and peer and not _is_public_ip(str(peer[0])):
+                                    raise HTTPException(403, "Blocked connection to non-public peer IP")
+                        except HTTPException:
+                            raise
+                        except Exception:
+                            pass
+                        status_code = resp.status_code
+                        ctype = (resp.headers.get("content-type") or "").lower()
+                        if status_code in {301, 302, 303, 307, 308}:
+                            loc = resp.headers.get("location", "")
+                            return {"url": clean_url, "status": status_code, "redirect_to": loc, "note": "Redirect returned; call url_fetch on the target URL if public."}
+                        if status_code >= 400:
+                            return {"url": clean_url, "status": status_code, "error": f"Remote server returned HTTP {status_code}"}
+                        async for chunk in resp.aiter_bytes(chunk_size=16384):
+                            if not chunk:
+                                continue
+                            remaining = max_download_bytes - len(buf)
+                            if remaining <= 0:
+                                truncated_stream = True
+                                break
+                            if len(chunk) > remaining:
+                                buf.extend(chunk[:remaining])
+                                truncated_stream = True
+                                break
+                            buf.extend(chunk)
+                    last_conn_err = None
+                    break
+                except httpx.ConnectError as exc:
+                    last_conn_err = exc
+                    if idx_ip + 1 < len(ordered_ips):
                         continue
-                    remaining = max_download_bytes - len(buf)
-                    if remaining <= 0:
-                        truncated_stream = True
-                        break
-                    if len(chunk) > remaining:
-                        buf.extend(chunk[:remaining])
-                        truncated_stream = True
-                        break
-                    buf.extend(chunk)
+                    raise
     except HTTPException:
         raise
     except httpx.TimeoutException:
         raise HTTPException(504, f"Timed out fetching '{host}'")
     except httpx.HTTPError:
         raise HTTPException(502, f"Could not connect to '{host}'")
+    if last_conn_err is not None:
+        raise HTTPException(502, f"Could not connect to '{host}'")
 
     raw_text = bytes(buf).decode("utf-8", "replace")[:120000]
     if "html" in ctype:
-        cleaned = re.sub(r"(?is)<(?:script|style|noscript|svg)[^>]*>.*?</(?:script|style|noscript|svg)>", " ", raw_text)
-        cleaned = re.sub(r"(?s)<[^>]+>", " ", cleaned)
-        cleaned = re.sub(r"\s+", " ", cleaned).strip()
-        excerpt = cleaned[:max_chars]
+        excerpt = _strip_html_linear(raw_text, max_chars=max_chars)
     else:
         excerpt = raw_text[:max_chars]
 
@@ -541,9 +640,10 @@ async def safe_url_fetch(url: str, max_chars: int = 16000) -> dict[str, Any]:
 class VisionToolBroker:
     """Bounded async rendezvous for browser-to-server client tools (inspect_game_screen, evaluate_in_preview, capture_cover_snapshot)."""
 
-    def __init__(self, max_pending: int = 200) -> None:
+    def __init__(self, max_pending: int = 200, max_per_user: int = 8) -> None:
         self._pending: dict[str, tuple[str, str, asyncio.Future[dict[str, Any]], float]] = {}
         self._max_pending = max_pending
+        self._max_per_user = max_per_user
 
     def _prune(self) -> None:
         now = time.time()
@@ -553,6 +653,12 @@ class VisionToolBroker:
 
     def register(self, user_id: str, project_id: str) -> tuple[str, asyncio.Future[dict[str, Any]]]:
         self._prune()
+        user_entries = [(cid, ts) for cid, (uid, _, _, ts) in self._pending.items() if uid == user_id]
+        if len(user_entries) >= self._max_per_user:
+            oldest_user_cid = min(user_entries, key=lambda kv: kv[1])[0]
+            _, _, old_fut, _ = self._pending.pop(oldest_user_cid)
+            if not old_fut.done():
+                old_fut.cancel()
         if len(self._pending) >= self._max_pending:
             oldest = min(self._pending.items(), key=lambda kv: kv[1][3])[0]
             _, _, old_fut, _ = self._pending.pop(oldest)
@@ -587,7 +693,7 @@ vision_broker = VisionToolBroker()
 
 
 def parse_data_url_image(data_url: str, max_bytes: int = 2_500_000) -> tuple[str, str] | None:
-    """Validate and extract (mime_type, base64_data) from a browser image data URL."""
+    """Validate and extract (mime_type, base64_data) from a browser image data URL with magic-byte verification."""
     if not data_url or not isinstance(data_url, str):
         return None
     m = re.match(r"^data:(image/(?:jpeg|jpg|png|webp|gif));base64,([A-Za-z0-9+/=\s]+)$", data_url.strip())
@@ -599,10 +705,35 @@ def parse_data_url_image(data_url: str, max_bytes: int = 2_500_000) -> tuple[str
     if approx_bytes == 0 or approx_bytes > max_bytes:
         return None
     try:
-        base64.b64decode(b64, validate=True)
+        raw = base64.b64decode(b64, validate=True)
     except Exception:
         return None
+    if not raw or len(raw) > max_bytes:
+        return None
+    # Verify genuine image magic headers matching declared MIME type
+    valid_magic = (
+        (mime_type == "image/png" and raw.startswith(b"\x89PNG\r\n\x1a\n"))
+        or (mime_type == "image/jpeg" and raw.startswith(b"\xff\xd8\xff"))
+        or (mime_type == "image/webp" and len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP")
+        or (mime_type == "image/gif" and raw[:6] in (b"GIF87a", b"GIF89a"))
+    )
+    if not valid_magic:
+        return None
     return mime_type, b64
+
+
+def _decode_media_b64(b64_str: str, max_bytes: int = 10_000_000) -> bytes | None:
+    if not isinstance(b64_str, str) or not b64_str:
+        return None
+    if len(b64_str) > (max_bytes * 4) // 3 + 16:
+        return None
+    try:
+        raw = base64.b64decode(b64_str)
+    except (binascii.Error, ValueError):
+        return None
+    if not raw or len(raw) > max_bytes:
+        return None
+    return raw
 
 
 def _extract_interaction_media(data: dict[str, Any], media_kind: str, default_mime: str) -> tuple[bytes, str] | None:
@@ -612,7 +743,9 @@ def _extract_interaction_media(data: dict[str, Any], media_kind: str, default_mi
             continue
         for block in reversed(step.get("content", []) or []):
             if block.get("type") == media_kind and block.get("data"):
-                raw = base64.b64decode(block["data"])
+                raw = _decode_media_b64(block["data"])
+                if raw is None:
+                    continue
                 mime = block.get("mime_type") or default_mime
                 return raw, mime
     for cand in data.get("candidates", []) or []:
@@ -620,10 +753,10 @@ def _extract_interaction_media(data: dict[str, Any], media_kind: str, default_mi
             inline = part.get("inlineData") or part.get("inline_data")
             if inline and inline.get("data"):
                 mime = inline.get("mimeType") or inline.get("mime_type") or default_mime
-                if media_kind == "image" and mime.startswith("image/"):
-                    return base64.b64decode(inline["data"]), mime
-                if media_kind == "audio" and mime.startswith("audio/"):
-                    return base64.b64decode(inline["data"]), mime
+                if (media_kind == "image" and mime.startswith("image/")) or (media_kind == "audio" and mime.startswith("audio/")):
+                    raw = _decode_media_b64(inline["data"])
+                    if raw is not None:
+                        return raw, mime
     return None
 
 
@@ -631,8 +764,9 @@ def _ensure_wav_bytes(raw: bytes, mime: str) -> tuple[bytes, str]:
     """Wrap raw L16 PCM bytes returned by Gemini TTS (:generateContent) in a valid 44-byte RIFF WAV header."""
     if not raw:
         return raw, "audio/wav"
-    # Already a real WAV / OGG / MP3 / FLAC container
-    if raw[:4] in (b"RIFF", b"OggS", b"fLaC") or raw[:3] == b"ID3" or raw[:2] == b"\xff\xfb":
+    # Already a real WAV / OGG / MP3 (ID3 or MPEG frame sync) / FLAC container
+    is_mpeg_sync = len(raw) >= 2 and raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0
+    if raw[:4] in (b"RIFF", b"OggS", b"fLaC") or raw[:3] == b"ID3" or is_mpeg_sync:
         clean_mime = mime.split(";", 1)[0].strip() if mime else "audio/wav"
         return raw, (clean_mime if clean_mime.startswith("audio/") else "audio/wav")
     low_mime = (mime or "").lower()
