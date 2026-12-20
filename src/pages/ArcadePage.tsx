@@ -51,6 +51,7 @@ export default function ArcadePage({
   const [selectedSort, setSelectedSort] = useState<'PLAYS' | 'LIKES' | 'NEWEST' | 'TITLE'>('PLAYS')
   const [featuredIndex, setFeaturedIndex] = useState(0)
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(() => new Set())
   const searchRef = useRef<HTMLInputElement | null>(null)
 
   // Keyboard "/" focuses search cleanly; Escape closes mobile drawer
@@ -453,11 +454,25 @@ export default function ArcadePage({
                   className="ar-card"
                   onClick={() => onSelectGame(game)}
                   tabIndex={0}
-                  onKeyDown={(e) => e.key === 'Enter' && onSelectGame(game)}
+                  onKeyDown={(e) => {
+                    if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                      e.preventDefault()
+                      onSelectGame(game)
+                    }
+                  }}
                 >
                   <div className="ar-card-media">
-                    {game.thumbnail ? (
-                      <img src={game.thumbnail} alt={game.title} className="ar-card-img" loading="lazy" />
+                    {game.thumbnail && !brokenThumbs.has(game.projectId ?? game.id) ? (
+                      <img
+                        src={game.thumbnail}
+                        alt={game.title}
+                        className="ar-card-img"
+                        loading="lazy"
+                        onError={() => {
+                          const key = game.projectId ?? game.id
+                          setBrokenThumbs((prev) => new Set(prev).add(key))
+                        }}
+                      />
                     ) : (
                       <div className={`ar-art-fallback ${genreAccentClass(game.genre)}`}>
                         <div className="ar-art-grid-pattern" aria-hidden="true" />

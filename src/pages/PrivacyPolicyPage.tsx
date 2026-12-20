@@ -49,7 +49,7 @@ export default function PrivacyPolicyPage({
     return () => window.removeEventListener('hashchange', handleHash)
   }, [])
 
-  const sections: PrivacySection[] = [
+  const sections: PrivacySection[] = useMemo(() => [
     {
       id: 'overview',
       title: '1. Introduction & Our Core Privacy Principles',
@@ -525,7 +525,7 @@ export default function PrivacyPolicyPage({
         </>
       )
     }
-  ]
+  ], [setPage])
 
   const filteredSections = useMemo(() => {
     if (!searchQuery.trim()) return sections

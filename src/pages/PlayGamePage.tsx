@@ -40,6 +40,7 @@ export default function PlayGamePage({
   const [theater, setTheater] = useState(false)
   const [frameKey, setFrameKey] = useState(0)
   const [liked, setLiked] = useState(false)
+  const [liking, setLiking] = useState(false)
   const [likesCount, setLikesCount] = useState(0)
   const [playsCount, setPlaysCount] = useState(0)
   const [comments, setComments] = useState<GameComment[]>([])
@@ -133,12 +134,16 @@ export default function PlayGamePage({
       notify('Sign in to like projects')
       return
     }
+    if (liking) return
+    setLiking(true)
     try {
       const res = await toggleGameLike(username, slug)
       setLiked(res.liked)
       setLikesCount(res.likes_count)
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Could not update like')
+    } finally {
+      setLiking(false)
     }
   }
 
@@ -210,7 +215,30 @@ export default function PlayGamePage({
     }
   }
 
-  const embedCode = `<iframe src="${iframeSrc}?embed=1" width="960" height="540" style="border:0;border-radius:12px;" sandbox="allow-scripts allow-same-origin allow-pointer-lock allow-forms" allowfullscreen></iframe>`
+  const enterFullscreen = () => {
+    const el = frameWrapRef.current as (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void }) | null
+    const req = el?.requestFullscreen || el?.webkitRequestFullscreen
+    if (typeof req === 'function') {
+      Promise.resolve(req.call(el)).catch(() => notify('Fullscreen unavailable'))
+    } else {
+      notify('Fullscreen is not supported on this browser')
+    }
+  }
+
+  useEffect(() => {
+    if (!showEmbed && !showReport) return
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowEmbed(false)
+        setShowReport(false)
+      }
+    }
+    window.addEventListener('keydown', onEsc)
+    return () => window.removeEventListener('keydown', onEsc)
+  }, [showEmbed, showReport])
+
+  const embedSrc = `${iframeSrc}${iframeSrc.includes('?') ? '&' : '?'}embed=1`
+  const embedCode = `<iframe src="${embedSrc}" width="960" height="540" style="border:0;border-radius:12px;" sandbox="allow-scripts allow-same-origin allow-pointer-lock allow-forms" allowfullscreen></iframe>`
 
   if (loading) {
     return (
@@ -273,6 +301,7 @@ export default function PlayGamePage({
               type="button"
               className={`lp-btn lp-btn-sm ${liked ? 'lp-btn-amber' : 'lp-btn-ghost'}`}
               onClick={handleLike}
+              disabled={liking}
               aria-label={liked ? 'Unlike project' : 'Like project'}
             >
               <Heart size={14} fill={liked ? 'currentColor' : 'none'} />
@@ -322,7 +351,7 @@ export default function PlayGamePage({
             <button
               type="button"
               className="pf-icon-btn"
-              onClick={() => frameWrapRef.current?.requestFullscreen().catch(() => notify('Fullscreen unavailable'))}
+              onClick={enterFullscreen}
               title="Fullscreen"
               aria-label="Fullscreen"
             >
@@ -368,7 +397,7 @@ export default function PlayGamePage({
               <button
                 type="button"
                 className="pg-stage-mini-btn"
-                onClick={() => frameWrapRef.current?.requestFullscreen().catch(() => notify('Fullscreen unavailable'))}
+                onClick={enterFullscreen}
               >
                 <Maximize2 size={12} /> Fullscreen
               </button>
@@ -586,8 +615,14 @@ export default function PlayGamePage({
       </footer>
 
       {showEmbed && (
-        <div className="modal-backdrop" onClick={() => setShowEmbed(false)}>
-          <div className="modal-card pg-modal-card" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Embed on Your Website"
+          onMouseDown={(e) => e.target === e.currentTarget && setShowEmbed(false)}
+        >
+          <div className="modal-card pg-modal-card">
             <button type="button" className="modal-close" onClick={() => setShowEmbed(false)} aria-label="Close embed modal">
               <X size={16} />
             </button>
@@ -620,8 +655,14 @@ export default function PlayGamePage({
       )}
 
       {showReport && (
-        <div className="modal-backdrop" onClick={() => setShowReport(false)}>
-          <div className="modal-card pg-modal-card" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Report Project"
+          onMouseDown={(e) => e.target === e.currentTarget && setShowReport(false)}
+        >
+          <div className="modal-card pg-modal-card">
             <button type="button" className="modal-close" onClick={() => setShowReport(false)} aria-label="Close report modal">
               <X size={16} />
             </button>

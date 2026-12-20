@@ -59,6 +59,15 @@ export default function PublicProfilePage({
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
 
   useEffect(() => {
+    if (!mobileMenuOpen) return
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false)
+    }
+    window.addEventListener('keydown', onEsc)
+    return () => window.removeEventListener('keydown', onEsc)
+  }, [mobileMenuOpen])
+
+  useEffect(() => {
     let active = true
     setLoading(true)
     setMissing(false)

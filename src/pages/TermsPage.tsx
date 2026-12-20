@@ -49,7 +49,7 @@ export default function TermsPage({
     return () => window.removeEventListener('hashchange', handleHash)
   }, [])
 
-  const sections: TermSection[] = [
+  const sections: TermSection[] = useMemo(() => [
     {
       id: 'acceptance',
       title: '1. Introduction, Definitions & Acceptance of Terms',
@@ -436,7 +436,7 @@ export default function TermsPage({
         </>
       )
     }
-  ]
+  ], [setPage])
 
   const filteredSections = useMemo(() => {
     if (!searchQuery.trim()) return sections

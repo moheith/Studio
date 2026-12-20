@@ -17,6 +17,8 @@ type SettingsPageProps = {
 
 export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, onAccountDeleted, notify }: SettingsPageProps) {
   const [sessions, setSessions] = useState<ActiveSession[]>([])
+  const [sessionsLoading, setSessionsLoading] = useState(true)
+  const [sessionsError, setSessionsError] = useState<string | null>(null)
   const [curPw, setCurPw] = useState('')
   const [newPw, setNewPw] = useState('')
   const [revokeOthers, setRevokeOthers] = useState(true)
@@ -27,10 +29,24 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
 
   useEffect(() => {
+    if (!mobileMenuOpen) return
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false)
+    }
+    window.addEventListener('keydown', onEsc)
+    return () => window.removeEventListener('keydown', onEsc)
+  }, [mobileMenuOpen])
+
+  useEffect(() => {
     if (!user) return
+    let active = true
+    setSessionsLoading(true)
+    setSessionsError(null)
     fetchActiveSessions()
-      .then((res) => setSessions(res.sessions || []))
-      .catch(() => {})
+      .then((res) => { if (active) setSessions(res.sessions || []) })
+      .catch((err) => { if (active) setSessionsError(err instanceof Error ? err.message : 'Could not load active sessions') })
+      .finally(() => { if (active) setSessionsLoading(false) })
+    return () => { active = false }
   }, [user])
 
   if (!user) {
@@ -250,7 +266,13 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
             </button>
           </div>
           <div className="st-session-list">
-            {sessions.map((s) => (
+            {sessionsLoading ? (
+              <div className="st-session-meta">Loading active sessions…</div>
+            ) : sessionsError ? (
+              <div className="st-session-meta" role="alert">{sessionsError}</div>
+            ) : sessions.length === 0 ? (
+              <div className="st-session-meta">No active sessions reported.</div>
+            ) : sessions.map((s) => (
               <div key={s.id} className={`st-session-item ${s.current ? 'is-current' : ''}`}>
                 <div className="st-session-info">
                   <div className="st-session-ua">{s.user_agent || 'Browser session'}</div>

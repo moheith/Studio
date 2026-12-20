@@ -83,7 +83,6 @@ export default function ProfilePage({
   onDeleteProject,
   onUpdateProjectDetails,
   onDownloadZip,
-  onTrackPlay,
   notify,
 }: ProfilePageProps) {
   const [usernameInput, setUsernameInput] = useState('')
@@ -123,11 +122,17 @@ export default function ProfilePage({
 
   useEffect(() => {
     const onEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMobileMenuOpen(false)
+      if (e.key === 'Escape') {
+        setMobileMenuOpen(false)
+        setOpenMenuId(null)
+        if (!savingProfile) setIsEditing(false)
+        if (!deleting) setProjectToDelete(null)
+        if (!savingDetails) setEditingProject(null)
+      }
     }
     window.addEventListener('keydown', onEsc)
     return () => window.removeEventListener('keydown', onEsc)
-  }, [])
+  }, [savingProfile, deleting, savingDetails])
 
   const displayName = user?.display_name || user?.username || (user?.email ? user.email.split('@')[0] : 'Creator')
   const bio = user?.bio || 'Building interactive browser games and tools in Yulya Studio.'
@@ -615,8 +620,7 @@ export default function ProfilePage({
                       className="lp-btn lp-btn-ghost lp-btn-sm"
                       href={`/${encodeURIComponent(user?.username || topPublicGame.creator)}/${encodeURIComponent(topPublicGame.id)}`}
                       target="_blank"
-                      rel="noreferrer"
-                      onClick={() => onTrackPlay?.(user?.username || topPublicGame.creator, topPublicGame.id)}
+                      rel="noopener noreferrer"
                     >
                       Play Live <ArrowUpRight size={13} />
                     </a>
@@ -770,8 +774,8 @@ export default function ProfilePage({
                                       className="pro-dropdown-item"
                                       href={`/${encodeURIComponent(user?.username || project.creator)}/${encodeURIComponent(project.id)}`}
                                       target="_blank"
-                                      rel="noreferrer"
-                                      onClick={() => { onTrackPlay?.(user?.username || project.creator, project.id); setOpenMenuId(null) }}
+                                      rel="noopener noreferrer"
+                                      onClick={() => setOpenMenuId(null)}
                                     >
                                       <Play size={13} /> <span>Play Live</span>
                                     </a>
@@ -812,8 +816,7 @@ export default function ProfilePage({
                                 className="lp-btn lp-btn-ghost lp-btn-sm"
                                 href={`/${encodeURIComponent(user?.username || project.creator)}/${encodeURIComponent(project.id)}`}
                                 target="_blank"
-                                rel="noreferrer"
-                                onClick={() => onTrackPlay?.(user?.username || project.creator, project.id)}
+                                rel="noopener noreferrer"
                               >
                                 Play <ArrowUpRight size={12} />
                               </a>
@@ -911,8 +914,14 @@ export default function ProfilePage({
 
       {/* Edit Profile Modal */}
       {isEditing && (
-        <div className="modal-backdrop" onClick={() => setIsEditing(false)}>
-          <div className="modal-card pro-edit-modal" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Edit Creator Profile"
+          onMouseDown={(e) => e.target === e.currentTarget && !savingProfile && setIsEditing(false)}
+        >
+          <div className="modal-card pro-edit-modal">
             <button className="modal-close" onClick={() => setIsEditing(false)} aria-label="Close modal">
               <X size={16} />
             </button>
@@ -939,8 +948,14 @@ export default function ProfilePage({
 
       {/* Delete Project Confirmation Modal */}
       {projectToDelete && (
-        <div className="modal-backdrop" onClick={() => !deleting && setProjectToDelete(null)}>
-          <div className="modal-card pro-delete-modal" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Delete project confirmation"
+          onMouseDown={(e) => e.target === e.currentTarget && !deleting && setProjectToDelete(null)}
+        >
+          <div className="modal-card pro-delete-modal">
             <button className="modal-close" onClick={() => !deleting && setProjectToDelete(null)} aria-label="Close modal" disabled={deleting}>
               <X size={16} />
             </button>
@@ -987,8 +1002,14 @@ export default function ProfilePage({
 
       {/* Edit Project Details Modal */}
       {editingProject && (
-        <div className="modal-backdrop pro-modal-backdrop" onClick={() => !savingDetails && setEditingProject(null)}>
-          <div className="pro-details-modal-card animate-menu-scale" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="modal-backdrop pro-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Edit Project Details"
+          onMouseDown={(e) => e.target === e.currentTarget && !savingDetails && setEditingProject(null)}
+        >
+          <div className="pro-details-modal-card animate-menu-scale">
             <div className="pro-details-modal-header">
               <div className="pro-details-modal-badge">
                 <Pencil size={14} />

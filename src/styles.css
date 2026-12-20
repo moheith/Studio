@@ -11267,12 +11267,14 @@ html, body {
 
 .vscode-ide {
   max-width: 100vw;
+  height: 100vh;
+  height: 100dvh;
   overflow: hidden;
 }
 
 .vsc-topbar {
   min-width: 0;
-  overflow: hidden;
+  overflow: visible;
 }
 
 .vsc-brand-group {
@@ -11694,7 +11696,7 @@ html, body {
     gap: 8px !important;
     max-width: 100vw;
     box-sizing: border-box;
-    overflow: hidden;
+    overflow: visible;
   }
   .docs-topbar-left {
     gap: 8px !important;
@@ -13879,7 +13881,7 @@ html, body {
 .legal-topbar {
   max-width: 100vw;
   box-sizing: border-box;
-  overflow: hidden;
+  overflow: visible;
 }
 
 .legal-content,
@@ -13915,7 +13917,8 @@ html, body {
     flex-shrink: 0;
   }
   .legal-topbar .button span,
-  .legal-back-btn span {
+  .legal-back-btn span,
+  .legal-nav-back-btn span {
     display: none;
   }
   .legal-hero {
@@ -13946,7 +13949,7 @@ html, body {
   --lp-border-strong: rgba(255, 244, 229, 0.18);
   --lp-text: #f7f4ee;
   --lp-muted: #9aa3b5;
-  --lp-dim: #6f798d;
+  --lp-dim: #8b95ab;
   --lp-amber: #f59e42;
   --lp-amber-hot: #ff7e47;
   --lp-emerald: #34d399;
@@ -15597,7 +15600,7 @@ html, body {
   --lp-border-strong: rgba(255, 244, 229, 0.18);
   --lp-text: #f7f4ee;
   --lp-muted: #9aa3b5;
-  --lp-dim: #6f798d;
+  --lp-dim: #8b95ab;
   --lp-amber: #f59e42;
   --lp-emerald: #34d399;
   --lp-sky: #38bdf8;
@@ -16560,7 +16563,7 @@ html, body {
   --lp-border-strong: rgba(255, 244, 229, 0.18);
   --lp-text: #f7f4ee;
   --lp-muted: #9aa3b5;
-  --lp-dim: #6f798d;
+  --lp-dim: #8b95ab;
   --lp-amber: #f59e42;
   --lp-emerald: #34d399;
   --lp-sky: #38bdf8;
@@ -17743,7 +17746,7 @@ html, body {
   --lp-border-strong: rgba(255, 244, 229, 0.18);
   --lp-text: #f7f4ee;
   --lp-muted: #9aa3b5;
-  --lp-dim: #6f798d;
+  --lp-dim: #8b95ab;
   --lp-amber: #f59e42;
   --lp-emerald: #34d399;
   --lp-sky: #38bdf8;
@@ -18704,5 +18707,81 @@ html, body {
   }
   .pg-comment-form button {
     width: 100%;
+  }
+}
+
+/* ==========================================================================
+   T3 ZERO-DEFECT LAYER: Z-INDEX, MODAL VIEWPORTS, FOCUS-VISIBLE, A11Y & MOBILE
+   ========================================================================== */
+
+/* S0-F3: Toast notifications ALWAYS render above all modals (z-index 9999) */
+.toast {
+  z-index: 100000 !important;
+  max-width: calc(100vw - 32px);
+}
+
+/* S1-F9: Modals stay scrollable and never clip on short/mobile viewports */
+.modal-backdrop {
+  max-height: 100dvh;
+  overflow-y: auto;
+  padding: 16px;
+}
+
+.modal-card,
+.pro-details-modal-card,
+.vsc-move-modal,
+.vsc-modal-box {
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+}
+
+.command-palette-backdrop {
+  align-items: flex-start !important;
+  padding-top: 11vh !important;
+}
+
+/* S1-F13: Universal keyboard accessibility focus ring */
+:where(a, button, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid #a78bfa;
+  outline-offset: 2px;
+}
+
+/* S2-F11: Anchor scroll offsets below sticky topbars */
+.doc-section,
+.lp-section,
+.legal-section {
+  scroll-margin-top: 84px;
+}
+
+/* S2-F9: Responsive docs tables & architecture diagrams on narrow viewports */
+@media (max-width: 768px) {
+  .diagram-split {
+    grid-template-columns: 1fr !important;
+  }
+  .docs-table {
+    display: block;
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .auth-screen {
+    padding-top: 72px;
+  }
+}
+
+/* WCAG AA dark-surface legal/muted contrast polish */
+.legal-footer,
+.legal-toc-title,
+.docs-sidebar-category {
+  color: rgba(226, 232, 240, 0.72);
+}
+
+/* Respect OS reduced-motion preference globally */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

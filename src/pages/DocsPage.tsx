@@ -322,7 +322,7 @@ export default function DocsPage({
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null)
 
-  // Listen for hash changes (e.g. browser back/forward or direct link navigation)
+  // Listen for hash changes and Escape to close mobile docs drawer
   useEffect(() => {
     const handleHash = () => {
       const hash = window.location.hash.replace('#', '').trim()
@@ -332,8 +332,15 @@ export default function DocsPage({
         setActiveTopicId(found.id)
       }
     }
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false)
+    }
     window.addEventListener('hashchange', handleHash)
-    return () => window.removeEventListener('hashchange', handleHash)
+    window.addEventListener('keydown', handleEsc)
+    return () => {
+      window.removeEventListener('hashchange', handleHash)
+      window.removeEventListener('keydown', handleEsc)
+    }
   }, [])
 
   // Filter topics based on search
@@ -813,7 +820,7 @@ function renderTopicContent(
             </p>
             <ul>
               <li><strong>Length:</strong> 3 to 24 characters.</li>
-              <li><strong>Allowed Characters:</strong> Lowercase English letters, digits (0-9), and single hyphens (no trailing or leading hyphens).</li>
+              <li><strong>Allowed Characters:</strong> Lowercase English letters, digits (0-9), and underscores (<code>_</code>), starting with a letter or digit (3–20 characters).</li>
               <li><strong>Reserved Words:</strong> System routes like <code>admin</code>, <code>api</code>, <code>arcade</code>, <code>docs</code>, and <code>studio</code> are protected.</li>
             </ul>
             <p>
@@ -984,7 +991,7 @@ function renderTopicContent(
                 </tr>
                 <tr>
                   <td><kbd>Ctrl</kbd> + <kbd>P</kbd> / <kbd>Cmd</kbd> + <kbd>P</kbd></td>
-                  <td>Quick file switch pallet</td>
+                  <td>Quick file switch palette</td>
                 </tr>
                 <tr>
                   <td><kbd>Enter</kbd> (in Copilot)</td>
@@ -1268,6 +1275,13 @@ HTMLCanvasElement.prototype.getContext = function(type, attribs) {
             </p>
             <p>
               The standard pattern uses <code>requestAnimationFrame(gameLoop)</code> with delta-time calculations for frame-rate independent movement.
+            </p>
+          </section>
+
+          <section id="engine-phaser" className="doc-section">
+            <h2>2D Games with Phaser or Pixi</h2>
+            <p>
+              Phaser 3 and PixiJS are whitelisted across Yulya Studio&apos;s sandbox CSP via <code>cdn.jsdelivr.net</code> and <code>unpkg.com</code>. Launch the built-in <strong>Phaser 3 Platformer</strong> template from <button className="inline-link" onClick={() => setPage('templates')}>Starter Templates</button> to get Arcade Physics, tilemaps, and sprite scenes wired up immediately.
             </p>
           </section>
         </>
@@ -1658,6 +1672,13 @@ function playLaser() {
               <li><strong>Cascade Notice:</strong> If a model fallback occurred, a transition badge displays the origin model, target model, and reason.</li>
             </ul>
           </section>
+
+          <section id="waterfall-custom" className="doc-section">
+            <h2>Configuring Your Model Priority Order</h2>
+            <p>
+              Click <strong>Setup</strong> on the Waterfall pill inside the Studio AI composer to reorder up to 15 Gemini and Claude models. Your cascade sequence is stored on your profile and automatically skips disconnected providers while preserving cross-provider handoff context.
+            </p>
+          </section>
         </>
       )
 
@@ -1758,7 +1779,7 @@ function playLaser() {
             <ul>
               <li>The server dynamically injects OpenGraph meta tags: <code>og:title</code>, <code>og:description</code>, <code>og:type="game"</code>, and <code>og:image</code>.</li>
               <li>A rich card preview appears automatically with your game title, description, and creator badge.</li>
-              <li>All public games are automatically indexed in <a href="/sitemap.xml" target="_blank" className="inline-link">sitemap.xml</a> for Google and Bing search indexing.</li>
+              <li>All public games are automatically indexed in <a href="/sitemap.xml" target="_blank" rel="noopener noreferrer" className="inline-link">sitemap.xml</a> for Google and Bing search indexing.</li>
             </ul>
           </section>
 
@@ -1815,6 +1836,13 @@ function playLaser() {
               <li><strong>No Reload Inflation:</strong> Refreshing the preview iframe inside the Studio IDE does NOT count as a play.</li>
               <li><strong>Atomic Concurrency:</strong> Database counters are synchronized atomically, preventing race conditions during viral traffic spikes.</li>
             </ul>
+          </section>
+
+          <section id="plays-profile" className="doc-section">
+            <h2>Creator Lifetime Play Totals</h2>
+            <p>
+              Your creator profile aggregates verified play counts and community likes across every published game. Public portfolios (<code>/@username</code>) highlight your top-played experience automatically while keeping private prototypes excluded from public totals.
+            </p>
           </section>
         </>
       )

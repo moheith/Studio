@@ -15,16 +15,25 @@ type TemplatesPageProps = {
 
 export default function TemplatesPage({ user, setPage, onCreateFromTemplate, notify }: TemplatesPageProps) {
   const [templates, setTemplates] = useState<TemplateItem[]>([])
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [category, setCategory] = useState('ALL')
   const [searchQuery, setSearchQuery] = useState('')
   const [creatingId, setCreatingId] = useState<string | null>(null)
   const [customTitles, setCustomTitles] = useState<Record<string, string>>({})
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
 
-  useEffect(() => {
+  const loadTemplateCatalog = () => {
+    setLoading(true)
+    setLoadError(null)
     fetchTemplates()
       .then((res) => setTemplates(res.templates || []))
-      .catch(() => {})
+      .catch((err) => setLoadError(err instanceof Error ? err.message : 'Could not load starter templates'))
+      .finally(() => setLoading(false))
+  }
+
+  useEffect(() => {
+    loadTemplateCatalog()
   }, [])
 
   useEffect(() => {
@@ -192,6 +201,25 @@ export default function TemplatesPage({ user, setPage, onCreateFromTemplate, not
         </section>
 
         {/* Template Cards Grid */}
+        {loading ? (
+          <div className="ar-empty">
+            <span className="key-spinner" />
+            <p>Loading starter templates…</p>
+          </div>
+        ) : loadError ? (
+          <div className="ar-empty">
+            <h3>Could not load templates</h3>
+            <p>{loadError}</p>
+            <button type="button" className="lp-btn lp-btn-amber lp-btn-sm" onClick={loadTemplateCatalog}>
+              Retry
+            </button>
+          </div>
+        ) : filtered.length === 0 ? (
+          <div className="ar-empty">
+            <h3>No matching templates</h3>
+            <p>Try clearing your search or switching back to ALL categories.</p>
+          </div>
+        ) : (
         <section className="tp-grid" aria-label="Starter Templates">
           {filtered.map((tpl) => (
             <article key={tpl.id} className="tp-card">
@@ -230,7 +258,7 @@ export default function TemplatesPage({ user, setPage, onCreateFromTemplate, not
                 <button
                   type="button"
                   className="lp-btn lp-btn-amber lp-btn-full"
-                  disabled={creatingId === tpl.id}
+                  disabled={creatingId !== null}
                   onClick={() => launch(tpl)}
                 >
                   <Rocket size={15} />
@@ -240,6 +268,7 @@ export default function TemplatesPage({ user, setPage, onCreateFromTemplate, not
             </article>
           ))}
         </section>
+        )}
       </main>
 
       {/* Unified 3-Column Footer */}
