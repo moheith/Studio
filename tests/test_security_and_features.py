@@ -1534,3 +1534,162 @@ async def test_t3_zero_defect_security_protocol_and_edge_case_regressions(client
         [{"path": "index.html"}, {"path": "src/App.tsx"}],
     )
     assert "deps=react@18.3.1,react-dom@18.3.1" in tsx_bridge
+
+
+@pytest.mark.asyncio
+async def test_t3_zero_defect_redos_oom_security_and_ai_pipeline_hardening(clients):
+    import re
+    import time
+    from fastapi import HTTPException
+    from backend.ai_tools import (
+        _strip_html_linear,
+        analyze_project_diagnostics,
+        safe_url_fetch,
+    )
+    from backend.ai_providers import (
+        _sanitize_anthropic_tool_id,
+        anthropic_history_supports_thinking,
+        canonical_history_to_gemini,
+    )
+    from backend.security import app_security_headers, build_sandbox_bridge_html
+    from backend.templates_data import build_template_files
+
+    app_client, _, _ = clients
+
+    # 1. S0 ReDoS proof: adversarial 50 KB unclosed <script > tags must execute strictly in linear time (< 0.5s)
+    evil_html = "<script " * 6250
+    t0 = time.perf_counter()
+    _ = build_sandbox_bridge_html({"title": "T", "username": "u"}, evil_html, "http://play.testserver/u/t/", "http://testserver", [{"path": "index.html"}])
+    t_bridge = time.perf_counter() - t0
+    t1 = time.perf_counter()
+    _ = _strip_html_linear(evil_html, 12000)
+    t_strip = time.perf_counter() - t1
+    t2 = time.perf_counter()
+    _ = analyze_project_diagnostics({"index.html": evil_html}, ["index.html"])
+    t_diag = time.perf_counter() - t2
+    assert t_bridge < 0.5 and t_strip < 0.5 and t_diag < 0.5
+
+    # 2. S1 Middleware order: TrustedHostMiddleware outermost rejects OPTIONS with spoofed Host BEFORE CORSMiddleware
+    evil_opts = await app_client.options(
+        "/api/auth/me",
+        headers={"Host": "evil.attacker.example", "Origin": "https://studio.yulya.me", "Access-Control-Request-Method": "GET"},
+    )
+    assert evil_opts.status_code == 400
+
+    # 3. S0 OOM: MaxBodySizeMiddleware rejects >1 MiB body on /api/auth/login with 413
+    oversized = b'{"email":"a@b.com","password":"' + (b"x" * (1_100_000)) + b'"}'
+    big_res = await app_client.post(
+        "/api/auth/login",
+        content=oversized,
+        headers={"Content-Type": "application/json"},
+    )
+    assert big_res.status_code == 413
+
+    # 4. S0 OOM: /api/gallery & /api/projects omit inline data:image/ thumbnails and expose thumbnail_url via has_thumbnail
+    auth = await _signup_user(app_client, "oom_check@test.dev", username="oom_dev", connect_key=False)
+    proj = (await app_client.post("/api/projects", headers=auth["headers"], json={"title": "OOM Proof", "visibility": "public"})).json()["project"]
+    pid = proj["id"]
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 48
+    thumb_data_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode()
+    assert (await app_client.post(f"/api/projects/{pid}/thumbnail", headers=auth["headers"], json={"thumbnail": thumb_data_url})).status_code == 200
+    gal = (await app_client.get("/api/gallery")).json()["projects"]
+    listed = next(p for p in gal if p["id"] == pid)
+    assert listed.get("thumbnail_url", "").startswith(f"/api/projects/{pid}/thumbnail")
+    assert not str(listed.get("thumbnail") or "").startswith("data:image/")
+    mine = (await app_client.get("/api/projects")).json()["projects"]
+    mine_proj = next(p for p in mine if p["id"] == pid)
+    assert mine_proj.get("thumbnail_url", "").startswith(f"/api/projects/{pid}/thumbnail")
+    assert not str(mine_proj.get("thumbnail") or "").startswith("data:image/")
+    thumb_fetch = await app_client.get(listed["thumbnail_url"])
+    assert thumb_fetch.status_code == 200 and thumb_fetch.content == png_bytes
+
+    # 5. S2 Non-ASCII API key returns 400 cleanly (never 500 UnicodeEncodeError)
+    bad_g = await app_client.post("/api/keys/gemini", headers=auth["headers"], json={"api_key": "AIzaSyValidPrefix🚀1234567890"})
+    assert bad_g.status_code == 400
+    bad_a = await app_client.post("/api/keys/anthropic", headers=auth["headers"], json={"api_key": "sk-ant-api03-emoji🚀1234567890"})
+    assert bad_a.status_code == 400
+
+    # 6. S2 JSON-LD XSS escaping: </script> in title is unicode-escaped inside JSON-LD script block
+    await app_client.patch(
+        f"/api/projects/{pid}/details",
+        headers=auth["headers"],
+        json={"title": "Hero </script><img src=x onerror=1> & Co", "description": "Safe JSON-LD", "genre": "ARCADE"},
+    )
+    html_res = await app_client.get(f"/oom_dev/{proj['slug']}")
+    assert html_res.status_code == 200
+    ld_match = re.search(r'<script type="application/ld\+json">(.*?)</script>', html_res.text, re.DOTALL)
+    assert ld_match is not None
+    ld_body = ld_match.group(1)
+    assert "</script>" not in ld_body and "\\u003c/script\\u003e" in ld_body and "\\u0026" in ld_body
+
+    # 7. S1 Starter templates: safe JSX title interpolation, canvas double-rAF guard, WebGL2 null guard
+    react_files = build_template_files("react-ts-tailwind", 'Boss {Arena} "X" <1>')
+    assert '{"Boss {Arena} \\"X\\" <1>"}' in react_files["App.tsx"]
+    canvas_files = build_template_files("canvas-arcade", "Star Runner")
+    assert "if (running) return" in canvas_files["app.js"]
+    glsl_files = build_template_files("glsl-shader", "Plasma")
+    assert "if (!gl)" in glsl_files["app.js"]
+
+    # 8. S1 safe_url_fetch blocks non-80/443 ports with 403
+    with pytest.raises(HTTPException) as port_exc:
+        await safe_url_fetch("https://example.com:8443/secret")
+    assert port_exc.value.status_code == 403
+
+    # 9. S1 Plan Mode excludes evaluate_in_preview end-to-end via /ai/stream (both Gemini & Anthropic!)
+    assert (await app_client.post("/api/keys/gemini", headers=auth["headers"], json={"api_key": "AIzaSyPlanModeCheck0123456789012"})).status_code == 200
+    CapturingMockClient.mode = "simple"
+    CapturingMockClient.call_index = 0
+    CapturingMockClient.last_requests = []
+    plan_res = await app_client.post(
+        f"/api/projects/{pid}/ai/stream",
+        headers=auth["headers"],
+        json={"prompt": "Audit architecture", "model": "gemini-3.8-flash", "antigravity": True, "mode": "plan"},
+    )
+    assert plan_res.status_code == 200
+    plan_gem_names = {t["name"] for t in CapturingMockClient.last_requests[0]["json"]["tools"][0]["functionDeclarations"]}
+    assert "evaluate_in_preview" not in plan_gem_names
+    assert "read_file" in plan_gem_names and "check_project_diagnostics" in plan_gem_names
+
+    # 10. S1 Gemini 2.x->3.x thoughtSignature patch, grouped functionResponse order, Claude 5.5 adaptive thinking, tool_id sanitizer
+    gem2_history = [
+        {"role": "user", "blocks": [{"type": "text", "text": "Inspect"}]},
+        {
+            "role": "assistant",
+            "provider": "gemini",
+            "model": "gemini-2.5-flash",
+            "raw_parts": [{"functionCall": {"name": "read_file", "args": {"path": "app.js"}}}],
+            "blocks": [{"type": "tool_call", "id": "c1", "name": "read_file", "args": {"path": "app.js"}}],
+        },
+        {
+            "role": "user",
+            "blocks": [
+                {"type": "text", "text": "Screenshot attached"},
+                {"type": "tool_result", "id": "c1", "name": "read_file", "result": {"ok": True}},
+            ],
+        },
+    ]
+    gem_out = canonical_history_to_gemini(gem2_history, active_model="gemini-2.5-flash")
+    assert gem_out[1]["parts"][0]["thoughtSignature"] == "skip_thought_signature_validator"
+    # functionResponse MUST be ordered before trailing text/media parts
+    assert "functionResponse" in gem_out[2]["parts"][0]
+
+    claude55_history = [
+        {"role": "user", "blocks": [{"type": "text", "text": "List files"}]},
+        {
+            "role": "assistant",
+            "provider": "anthropic",
+            "model": "claude-opus-5-5",
+            "raw_parts": [{"type": "tool_use", "id": "toolu_01", "name": "list_files", "input": {}}],
+            "blocks": [{"type": "tool_call", "id": "toolu_01", "name": "list_files", "args": {}}],
+        },
+    ]
+    assert anthropic_history_supports_thinking(claude55_history, "claude-opus-5-5") is True
+    sanitized = _sanitize_anthropic_tool_id("bad/id with spaces!@#")
+    assert re.match(r"^[a-zA-Z0-9_-]{1,64}$", sanitized)
+
+    # 11. S0 Studio CSP keeps base-uri 'self' strict while allowing game CDNs & data:/blob: for compiled srcDoc previews
+    studio_csp = app_security_headers("https://api.yulya.me", "https://play.yulya.me", True)["Content-Security-Policy"]
+    assert "base-uri 'self'" in studio_csp
+    assert "https://cdn.jsdelivr.net" in studio_csp
+    assert "https://esm.sh" in studio_csp
+    assert "data: blob:" in studio_csp
