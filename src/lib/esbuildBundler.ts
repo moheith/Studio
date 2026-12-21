@@ -85,6 +85,20 @@ function normalizeAssetBase(assetBaseUrl?: string): string {
   return cleanBase.endsWith('/') ? cleanBase : `${cleanBase}/`
 }
 
+function rewriteRelativeAssetsInCss(css: string, assetBaseUrl?: string): string {
+  const baseHref = normalizeAssetBase(assetBaseUrl)
+  if (!baseHref || !css) return css
+  const resolveRel = (raw: string): string => {
+    const t = raw.trim()
+    if (!t || /^(?:https?:|\/\/|data:|blob:|mailto:|javascript:|#)/i.test(t)) return raw
+    return `${baseHref}${t.replace(/^\.?\//, '')}`
+  }
+  return css.replace(/(?<![A-Za-z0-9_$-])url\(\s*(["']?)([^)"']+)\1\s*\)/gi, (full, quote, val) => {
+    const resolved = resolveRel(val)
+    return resolved === val ? full : `url(${quote}${resolved}${quote})`
+  })
+}
+
 function rewriteRelativeAssetsInHtml(html: string, assetBaseUrl?: string): string {
   const baseHref = normalizeAssetBase(assetBaseUrl)
   if (!baseHref) return html
@@ -93,17 +107,21 @@ function rewriteRelativeAssetsInHtml(html: string, assetBaseUrl?: string): strin
     if (!t || /^(?:https?:|\/\/|data:|blob:|mailto:|javascript:|#)/i.test(t)) return raw
     return `${baseHref}${t.replace(/^\.?\//, '')}`
   }
-  // Rewrite relative src/href attributes on media/asset tags without injecting cross-origin <base> (respects Studio base-uri 'self')
-  let out = html.replace(
-    /(<(?:img|audio|video|source|link|track)\b[^<>]*\b(?:src|href)=)(["'])([^"'<>]+)\2/gi,
-    (_full, prefix, quote, val) => `${prefix}${quote}${resolveRel(val)}${quote}`,
-  )
-  // Rewrite relative CSS url(...) references inside inline <style> blocks
-  out = out.replace(/url\(\s*(["']?)([^)"']+)\1\s*\)/gi, (full, quote, val) => {
-    const resolved = resolveRel(val)
-    return resolved === val ? full : `url(${quote}${resolved}${quote})`
-  })
-  return out
+  // Split around <script>...</script> blocks so JavaScript (e.g. canvas.toDataURL / URL.revokeObjectURL) is NEVER touched!
+  return html
+    .split(/(<script\b[^<>]*>[\s\S]*?<\/script>)/gi)
+    .map((chunk, idx) => {
+      if (idx % 2 === 1) return chunk
+      let seg = chunk.replace(
+        /(<(?:img|audio|video|source|link|track)\b[^<>]*\b(?:src|href)=)(["'])([^"'<>]+)\2/gi,
+        (_full, prefix, quote, val) => `${prefix}${quote}${resolveRel(val)}${quote}`,
+      )
+      seg = seg.replace(/(<style\b[^<>]*>)([\s\S]*?)(<\/style>)/gi, (_full, open, cssBody, close) => {
+        return `${open}${rewriteRelativeAssetsInCss(cssBody, baseHref)}${close}`
+      })
+      return seg
+    })
+    .join('')
 }
 
 function buildSrcdocBridgeScript(parentOrigin: string, assetBaseUrl?: string): string {
@@ -601,6 +619,11 @@ export async function bundleProjectToHtml(files: Record<string, string>, parentO
         })
 
         build.onLoad({ filter: /.*/, namespace: 'yulya-vfs' }, (args) => {
+          if (/\.(png|jpe?g|webp|gif|ico|mp3|wav|ogg|m4a|mp4|webm|woff2?|ttf|otf|glb|gltf)$/i.test(args.path)) {
+            const base = normalizeAssetBase(assetBaseUrl)
+            const assetUrl = base ? `${base}${args.path.replace(/^\.?\//, '')}` : args.path
+            return { contents: `export default ${JSON.stringify(assetUrl)};`, loader: 'js' }
+          }
           const contents = files[args.path] ?? ''
           return { contents, loader: inferLoader(args.path) }
         })
@@ -620,7 +643,7 @@ export async function bundleProjectToHtml(files: Record<string, string>, parentO
     const jsOut = result.outputFiles.find((f) => f.path.endsWith('.js') || !f.path.endsWith('.css'))?.text || ''
     const cssOut = result.outputFiles.find((f) => f.path.endsWith('.css'))?.text || ''
     const safeJs = jsOut.replace(/<\/script>/gi, '<\\/script>')
-    const safeCss = cssOut.replace(/<\/style>/gi, '<\\/style>')
+    const safeCss = rewriteRelativeAssetsInCss(cssOut.replace(/<\/style>/gi, '<\\/style>'), assetBaseUrl)
     const normAsset = (p: string) => p.split('?')[0].split('#')[0].replace(/^\.?\//, '')
 
     // Match <link> stylesheets regardless of whether rel or href comes first
@@ -683,6 +706,7 @@ export function buildLocalPreviewFallbackHtml(files: Record<string, string>, par
     }
     return full
   })
+  html = rewriteRelativeAssetsInHtml(html, assetBaseUrl)
   html = html.replace(/<script\b([^<>]*)src=["']([^"'<>]+)["']([^<>]*)>\s*<\/script>/gi, (full, before, src, after) => {
     if (/^https?:\/\//i.test(src)) return full
     const key = norm(src)
@@ -693,7 +717,6 @@ export function buildLocalPreviewFallbackHtml(files: Record<string, string>, par
     }
     return full
   })
-  html = rewriteRelativeAssetsInHtml(html, assetBaseUrl)
   const bridgeTag = buildSrcdocBridgeScript(parentOrigin || (typeof window !== 'undefined' ? window.location.origin : '*'), assetBaseUrl)
   if (/<head(?:\s[^<>]*)?>/i.test(html)) {
     html = html.replace(/<head(?:\s[^<>]*)?>/i, (m) => `${m}\n${bridgeTag}`)
@@ -711,6 +734,6 @@ export function buildCompileErrorHtml(errorMessage: string, parentOrigin?: strin
   const safeOrigin = parentOrigin || (typeof window !== 'undefined' ? window.location.origin : '*')
   const bridgeTag = buildSrcdocBridgeScript(safeOrigin)
   const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-  const errJson = JSON.stringify(errorMessage || 'TypeScript / JSX compile failed')
+  const errJson = JSON.stringify(errorMessage || 'TypeScript / JSX compile failed').replace(/<\//g, '<\\/')
   return `<!doctype html><html><head><meta charset="UTF-8">${bridgeTag}<style>body{margin:0;min-height:100vh;background:#0e1017;color:#fda4af;font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;padding:20px;box-sizing:border-box}h2{margin:0 0 10px;font-size:15px;color:#fb7185}pre{margin:0;white-space:pre-wrap;word-break:break-word;background:#161925;border:1px solid rgba(244,63,94,.4);border-radius:10px;padding:14px}</style></head><body><h2>TypeScript / JSX Compile Error</h2><pre>${esc(errorMessage)}</pre><script>console.error('[esbuild] ' + ${errJson});</script></body></html>`
 }

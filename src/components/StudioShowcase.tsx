@@ -735,7 +735,7 @@ export default function StudioShowcase({ onLaunchStudio }: StudioShowcaseProps) 
                 type="button"
                 className="lp-arcade-btn lp-arcade-btn-jump"
                 onPointerDown={(e) => { e.preventDefault(); controlsRef.current.jump() }}
-                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); controlsRef.current.jump() } }}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); controlsRef.current.jump() } }}
               >
                 <Play size={14} fill="currentColor" />
                 <span>Jump (2x)</span>
@@ -745,7 +745,7 @@ export default function StudioShowcase({ onLaunchStudio }: StudioShowcaseProps) 
                 type="button"
                 className="lp-arcade-btn lp-arcade-btn-dash"
                 onPointerDown={(e) => { e.preventDefault(); controlsRef.current.dash() }}
-                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); controlsRef.current.dash() } }}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); controlsRef.current.dash() } }}
               >
                 <Zap size={14} />
                 <span>Smash Dash</span>

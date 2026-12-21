@@ -12,16 +12,11 @@ interface ArcadePageProps {
   user: User | null
   games: Game[]
   onSelectGame: (game: Game) => void
-  onTrackPlay?: (username: string, slug: string) => void
   onOpenStudio: (game?: Game) => void
   onLogout: () => void
   setPage: (page: Page, customPath?: string) => void
   notify: (msg: string) => void
   onLogin?: (user: User, csrf: string) => void
-  modal: string | null
-  currentGame: Game | null
-  setModal: (modal: any) => void
-  toast: string
 }
 
 function genreAccentClass(genre: string): string {
@@ -304,8 +299,16 @@ export default function ArcadePage({
         {!searchQuery && selectedGenre === 'ALL' && featuredGame && (
           <section className="ar-spotlight" aria-label="Featured Community Game">
             <div className="ar-spotlight-media" onClick={() => onSelectGame(featuredGame)}>
-              {featuredGame.thumbnail ? (
-                <img src={featuredGame.thumbnail} alt={featuredGame.title} className="ar-spotlight-img" />
+              {featuredGame.thumbnail && !brokenThumbs.has(featuredGame.projectId ?? featuredGame.id) ? (
+                <img
+                  src={featuredGame.thumbnail}
+                  alt={featuredGame.title}
+                  className="ar-spotlight-img"
+                  onError={() => {
+                    const key = featuredGame.projectId ?? featuredGame.id
+                    setBrokenThumbs((prev) => new Set(prev).add(key))
+                  }}
+                />
               ) : (
                 <div className={`ar-art-fallback ${genreAccentClass(featuredGame.genre)}`}>
                   <div className="ar-art-grid-pattern" aria-hidden="true" />

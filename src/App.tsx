@@ -9,7 +9,7 @@ import {
 import {
   api, clearProjectEtags, deleteFile, deleteFileEtag, downloadProjectZip, getFile,
   renameProjectFileApi, resolveApiUrl, saveFile, saveProjectThumbnail, seedFileEtag,
-  setCsrfToken, streamSse, trackGamePlay, updateProjectDetails, uploadAsset
+  setCsrfToken, streamSse, updateProjectDetails, uploadAsset
 } from './api'
 import { projectNeedsTranspile } from './lib/esbuildBundler'
 import LoginPage from './pages/LoginPage'
@@ -153,6 +153,7 @@ export default function App() {
       '/terms': 'terms',
       '/privacy': 'privacy',
       '/login': 'login',
+      '/reset-password': 'login',
       '/register': 'register',
       '/verify-email': 'verify-email',
       '/setup-profile': 'setup-profile',
@@ -210,6 +211,8 @@ export default function App() {
   const [currentGame, setCurrentGame] = useState<Game | null>(null)
   const [previewModalGame, setPreviewModalGame] = useState<Game | null>(null)
   const [bootError, setBootError] = useState<string | null>(null)
+  const [bootRetryTick, setBootRetryTick] = useState(0)
+  const [brokenHomeThumbs, setBrokenHomeThumbs] = useState<Set<string>>(() => new Set())
   const [currentProjectId, setCurrentProjectId] = useState('')
   const [code, setCode] = useState<Record<string, string>>(starterFiles)
   const [activeFile, setActiveFile] = useState('app.js')
@@ -249,10 +252,13 @@ export default function App() {
   const fileEditRevRef = useRef<Map<string, number>>(new Map())
   const failedLazyPathsRef = useRef<Set<string>>(new Set())
   const loadProjectSeqRef = useRef(0)
+  const loadingProjectRef = useRef(false)
   const refreshModelsSeqRef = useRef(0)
   const modelsLoadedOnceRef = useRef(false)
   const codeRef = useRef(code)
   codeRef.current = code
+  const openFilesRef = useRef(openFiles)
+  openFilesRef.current = openFiles
   const dirtyFilesRef = useRef(dirtyFiles)
   dirtyFilesRef.current = dirtyFiles
   const currentProjectIdRef = useRef(currentProjectId)
@@ -524,6 +530,7 @@ export default function App() {
     const ownedCurrent = currentGame && currentGame.creator?.toLowerCase() === user.username.toLowerCase() ? currentGame : null
     const project = game ?? ownedCurrent
     if (project) {
+      if (game?.projectId) loadingProjectRef.current = true
       setPage('studio', editorPath(user.username, project.id))
       setModal(null)
       if (game?.projectId) await loadProject(game.projectId, game)
@@ -1034,15 +1041,6 @@ export default function App() {
     }
   }
 
-  const handleTrackPlay = (username: string, slug: string) => {
-    trackGamePlay(username, slug).then(newPlays => {
-      if (newPlays > 0) {
-        setGames(prev => prev.map(g => (g.creator.toLowerCase() === username.toLowerCase() && g.id.toLowerCase() === slug.toLowerCase()) ? { ...g, plays: String(newPlays) } : g))
-        setProjects(prev => prev.map(p => (p.creator.toLowerCase() === username.toLowerCase() && p.id.toLowerCase() === slug.toLowerCase()) ? { ...p, plays: String(newPlays) } : p))
-      }
-    }).catch(() => {})
-  }
-
   const handleDownloadZip = async (project: Game) => {
     const id = project.projectId || project.id
     if (!id) return
@@ -1325,8 +1323,9 @@ export default function App() {
         delete copy[filePath]
         return copy
       })
-      const remainingOpen = openFiles.filter((t) => t !== filePath)
+      const remainingOpen = openFilesRef.current.filter((t) => t !== filePath)
       const nextOpen = remainingOpen.length > 0 ? remainingOpen : ['index.html']
+      openFilesRef.current = nextOpen
       setOpenFiles(nextOpen)
       setActiveFile((curr) => (curr === filePath ? nextOpen[nextOpen.length - 1] : curr))
       setPreviewKey((v) => v + 1)
@@ -1354,6 +1353,7 @@ export default function App() {
 
   const loadProject = async (id: string, meta: Game) => {
     const loadSeq = ++loadProjectSeqRef.current
+    loadingProjectRef.current = true
     setBootError(null)
     failedLazyPathsRef.current.clear()
     try {
@@ -1487,6 +1487,10 @@ export default function App() {
       const msg = error instanceof Error ? error.message : 'Could not open project'
       setBootError(msg)
       notify(msg)
+    } finally {
+      if (loadProjectSeqRef.current === loadSeq) {
+        loadingProjectRef.current = false
+      }
     }
   }
 
@@ -1529,12 +1533,14 @@ export default function App() {
       return
     }
     if (!user.username) { setPage('setup-profile'); return }
-    if (currentProjectId) return
+    if (currentProjectId || loadingProjectRef.current) return
     const route = editorRoute()
     if (!route) { setPage('profile'); return }
     if (user.username.toLowerCase() !== route.username) { setPageState('not-found'); return }
+    let active = true
     api<{ projects: Array<Record<string, unknown>> }>('/api/projects')
       .then((result) => {
+        if (!active || loadingProjectRef.current) return
         const match = result.projects.find((project) => String(project.slug ?? '').toLowerCase() === route.slug)
         if (!match) { setPageState('not-found'); return }
         const game = projectToGame(match)
@@ -1542,9 +1548,10 @@ export default function App() {
         return loadProject(game.projectId ?? '', game)
       })
       .catch((err) => {
-        setBootError(err instanceof Error ? err.message : 'Could not load project workspace')
+        if (active) setBootError(err instanceof Error ? err.message : 'Could not load project workspace')
       })
-  }, [page, sessionReady, user, currentProjectId])
+    return () => { active = false }
+  }, [page, sessionReady, user, currentProjectId, bootRetryTick])
 
   useEffect(() => {
     if (!sessionReady || user) return
@@ -1562,7 +1569,7 @@ export default function App() {
       <StudioBootLoader
         game={currentGame}
         error={bootError}
-        onRetry={currentGame?.projectId ? () => void loadProject(currentGame.projectId!, currentGame) : () => { setBootError(null); setPageState('studio') }}
+        onRetry={currentGame?.projectId ? () => void loadProject(currentGame.projectId!, currentGame) : () => { setBootError(null); setBootRetryTick((v) => v + 1) }}
         onCancel={() => { setBootError(null); setPage(user ? 'profile' : 'home') }}
       />
     )
@@ -1759,7 +1766,6 @@ export default function App() {
             setPreviewModalGame(game)
             setPage('play', `/${encodeURIComponent(game.creator)}/${encodeURIComponent(game.id)}`)
           }}
-          onTrackPlay={handleTrackPlay}
           onOpenStudio={(game) => {
             if (game) { void openStudio(game); return }
             if (!user) { setPage('login'); return }
@@ -1770,10 +1776,6 @@ export default function App() {
           setPage={setPage}
           onLogin={completeLogin}
           notify={notify}
-          modal={modal}
-          currentGame={previewModalGame}
-          setModal={setModal}
-          toast={toast}
         />
         {modal === 'game' && previewModalGame && (
           <GameModal
@@ -2066,12 +2068,15 @@ export default function App() {
                 onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setPreviewModalGame(game); setModal('game') } }}
               >
                 <div className="lp-game-thumb">
-                  {game.thumbnail ? (
+                  {game.thumbnail && !brokenHomeThumbs.has(game.projectId ?? game.id) ? (
                     <img
                       src={game.thumbnail}
                       alt={game.title}
                       className="lp-game-img"
-                      onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none' }}
+                      onError={() => {
+                        const key = game.projectId ?? game.id
+                        setBrokenHomeThumbs((prev) => new Set(prev).add(key))
+                      }}
                     />
                   ) : (
                     <div className="lp-game-fallback">
@@ -2511,11 +2516,14 @@ function KeyModal({
   )
 }
 function GameModal({ game, close, play }: { game: Game; close: () => void; play: () => void }) {
+  const [thumbBroken, setThumbBroken] = useState(false)
+  useEffect(() => { setThumbBroken(false) }, [game.thumbnail])
+  const showThumb = Boolean(game.thumbnail && !thumbBroken)
   return (
     <Modal close={close} wide>
       <div className="game-modal-art" style={{ '--game-color': game.color } as React.CSSProperties}>
-        {game.thumbnail ? (
-          <img src={game.thumbnail} alt={game.title} className="game-modal-cover-img" />
+        {showThumb ? (
+          <img src={game.thumbnail} alt={game.title} className="game-modal-cover-img" onError={() => setThumbBroken(true)} />
         ) : (
           <>
             <span>{game.art}</span>
@@ -2534,8 +2542,8 @@ function GameModal({ game, close, play }: { game: Game; close: () => void; play:
         </div>
         <div className="modal-game-preview">
           <div className="preview-placeholder">
-            {game.thumbnail ? (
-              <img src={game.thumbnail} alt={game.title} className="modal-preview-thumb" />
+            {showThumb ? (
+              <img src={game.thumbnail} alt={game.title} className="modal-preview-thumb" onError={() => setThumbBroken(true)} />
             ) : (
               <>
                 <span>{game.art}</span>

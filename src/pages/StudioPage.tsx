@@ -445,7 +445,11 @@ export default function StudioPage(p: StudioProps) {
     onConfirm: () => Promise<void> | void
   } | null>(null)
   const [confirmBusy, setConfirmBusy] = useState(false)
+  const confirmBusyRef = useRef(false)
+  confirmBusyRef.current = confirmBusy
+  const [avatarBroken, setAvatarBroken] = useState(false)
   const pendingSnapshotRef = useRef(false)
+  useEffect(() => { setAvatarBroken(false) }, [p.user?.avatar])
 
   const formatDuration = (sec: number | null | undefined): string => {
     if (sec === null || sec === undefined) return '0s'
@@ -501,6 +505,7 @@ export default function StudioPage(p: StudioProps) {
   const remoteRetryRef = useRef(false)
   const pendingAiEvalIdsRef = useRef<Set<string>>(new Set())
   const esbuildCompilingRef = useRef(false)
+  const isCompileErrorDocRef = useRef(false)
   const dragCleanupRef = useRef<(() => void) | null>(null)
   const propsRef = useRef(p)
   propsRef.current = p
@@ -696,14 +701,17 @@ export default function StudioPage(p: StudioProps) {
     setCompiledSrcDoc(null)
     setEsbuildStatus('')
     esbuildCompilingRef.current = false
+    isCompileErrorDocRef.current = false
   }, [p.currentProjectId])
 
-  // Reset preview loading state on project/url/key/srcDoc changes WITHOUT clearing remoteRetryRef during watchdog auto-retry (S1-1 & S1-03)
+  // Reset preview loading state on project/url/key/srcDoc changes WITHOUT clearing compile errors or remoteRetryRef
   useEffect(() => {
     setPreviewLoaded(false)
     setPreviewBridgeReady(false)
     previewBridgeReadyRef.current = false
-    setPreviewCrashError(null)
+    if (!isCompileErrorDocRef.current) {
+      setPreviewCrashError(null)
+    }
   }, [p.currentProjectId, p.previewUrl, p.previewKey, effectiveSrcDoc])
 
   // Watchdog: if remote preview doesn't report bridge-ready within 4.5s (e.g., expired token, cold start, or 403/500 error page), auto-renew once, then fall back to instant local srcDoc so preview NEVER gets stuck!
@@ -841,22 +849,27 @@ export default function StudioPage(p: StudioProps) {
   useEffect(() => {
     if (!projectNeedsTranspile(p.code)) {
       esbuildCompilingRef.current = false
+      isCompileErrorDocRef.current = false
       setCompiledSrcDoc(null)
       setEsbuildStatus('')
       return
     }
     let cancelled = false
     esbuildCompilingRef.current = true
+    previewBridgeReadyRef.current = false
     const timer = window.setTimeout(() => {
       setEsbuildStatus('Bundling TS/JSX…')
       bundleProjectToHtml(p.code, window.location.origin, previewAssetBaseUrl)
         .then((res) => {
           if (cancelled) return
+          previewBridgeReadyRef.current = false
           if (res.ok) {
+            isCompileErrorDocRef.current = false
             setCompiledSrcDoc(res.html)
             setPreviewCrashError(null)
             setEsbuildStatus(`esbuild ${res.buildMs}ms`)
           } else {
+            isCompileErrorDocRef.current = true
             setEsbuildStatus('Build error')
             setPreviewCrashError(res.error)
             setCompiledSrcDoc(buildCompileErrorHtml(res.error, window.location.origin))
@@ -870,6 +883,8 @@ export default function StudioPage(p: StudioProps) {
         .catch((err) => {
           if (cancelled) return
           const msg = err instanceof Error ? err.message : String(err)
+          previewBridgeReadyRef.current = false
+          isCompileErrorDocRef.current = true
           setEsbuildStatus('Build error')
           setPreviewCrashError(msg)
           setCompiledSrcDoc(buildCompileErrorHtml(msg, window.location.origin))
@@ -1069,7 +1084,6 @@ export default function StudioPage(p: StudioProps) {
         setPreviewLoaded(true)
         setPreviewBridgeReady(true)
         previewBridgeReadyRef.current = true
-        setPreviewCrashError(null)
         return
       }
       if (event.data.type === 'yulya:state-snapshot') {
@@ -1496,6 +1510,7 @@ export default function StudioPage(p: StudioProps) {
               setAiCursor({ active: true, x: x1, y: y1, clicking: true, label: action.label || 'Dragging…' })
               postToPreview({ type: 'yulya:simulate-input', inputKind: 'drag', selector: action.selector, x: x1, y: y1, toX: x2, toY: y2, steps: 10 })
               await sleep(240)
+              if (isCancelled()) return
               setAiCursor({ active: true, x: x2, y: y2, clicking: false, label: action.label || 'Dropped' })
               await sleep(120)
               continue
@@ -1506,9 +1521,11 @@ export default function StudioPage(p: StudioProps) {
               postToPreview({ type: 'yulya:simulate-input', inputKind: 'touchstart', x: tx, y: ty })
               if (actKind === 'swipe') {
                 await sleep(80)
+                if (isCancelled()) return
                 postToPreview({ type: 'yulya:simulate-input', inputKind: 'touchmove', x: action.toX ?? tx + 120, y: action.toY ?? ty })
               }
               await sleep(120)
+              if (isCancelled()) return
               postToPreview({ type: 'yulya:simulate-input', inputKind: 'touchend', x: action.toX ?? tx, y: action.toY ?? ty })
               await sleep(100)
               continue
@@ -1533,6 +1550,7 @@ export default function StudioPage(p: StudioProps) {
                 postToPreview({ type: 'yulya:simulate-input', inputKind: 'keydown', key: action.key })
                 const holdTime = action.duration_ms && action.duration_ms > 0 ? Math.min(3000, action.duration_ms) : 200
                 await sleep(holdTime)
+                if (isCancelled()) return
                 postToPreview({ type: 'yulya:simulate-input', inputKind: 'keyup', key: action.key })
                 setAiActiveKeys(prev => prev.filter(k => k !== keyLabel))
                 await sleep(60)
@@ -1546,6 +1564,7 @@ export default function StudioPage(p: StudioProps) {
               setAiCursor({ active: true, x: targetX, y: targetY, clicking: false, label: actionLabel })
               postToPreview({ type: 'yulya:simulate-input', inputKind: 'mousemove', selector: action.selector, text: action.text, label: action.label, x: targetX, y: targetY })
               await sleep(160)
+              if (isCancelled()) return
 
               if (actKind === 'down') {
                 setAiCursor(prev => ({ ...prev, clicking: true, label: action.label || 'Mouse down' }))
@@ -1559,9 +1578,11 @@ export default function StudioPage(p: StudioProps) {
                 setAiCursor(prev => ({ ...prev, clicking: true, label: action.label || 'Click' }))
                 postToPreview({ type: 'yulya:simulate-input', inputKind: 'mousedown', selector: action.selector, text: action.text, label: action.label, x: targetX, y: targetY, button: btnCode })
                 await sleep(110)
+                if (isCancelled()) return
                 postToPreview({ type: 'yulya:simulate-input', inputKind: 'mouseup', selector: action.selector, text: action.text, label: action.label, x: targetX, y: targetY, button: btnCode })
                 postToPreview({ type: 'yulya:simulate-input', inputKind: actKind === 'right_click' ? 'contextmenu' : actKind === 'double_click' ? 'dblclick' : 'click', selector: action.selector, text: action.text, label: action.label, x: targetX, y: targetY, button: btnCode })
                 await sleep(120)
+                if (isCancelled()) return
                 setAiCursor(prev => ({ ...prev, clicking: false }))
               }
             }
@@ -1949,7 +1970,7 @@ export default function StudioPage(p: StudioProps) {
         setWaterfallModalOpen(false)
         setShowCoverModal(false)
         setChatLightboxUrl(null)
-        setConfirmDialog(null)
+        if (!confirmBusyRef.current) setConfirmDialog(null)
       }
     }
     window.addEventListener('click', handleGlobalClick)
@@ -2580,8 +2601,8 @@ export default function StudioPage(p: StudioProps) {
               title={`Logged in as ${p.user?.username || 'Creator'} (Click for menu)`}
               aria-expanded={ideProfileMenuOpen === 'top'}
             >
-              {p.user?.avatar ? (
-                <img src={p.user.avatar} alt={p.user?.username || 'Profile'} className="vsc-avatar-img" referrerPolicy="no-referrer" />
+              {p.user?.avatar && !avatarBroken ? (
+                <img src={p.user.avatar} alt={p.user?.username || 'Profile'} className="vsc-avatar-img" referrerPolicy="no-referrer" onError={() => setAvatarBroken(true)} />
               ) : (
                 p.user?.username?.[0]?.toUpperCase() ?? 'Y'
               )}
@@ -2706,8 +2727,8 @@ export default function StudioPage(p: StudioProps) {
                 onClick={() => setIdeProfileMenuOpen(prev => prev === 'bottom' ? null : 'bottom')}
                 aria-expanded={ideProfileMenuOpen === 'bottom'}
               >
-                {p.user?.avatar ? (
-                  <img src={p.user.avatar} alt={p.user?.username || 'Profile'} className="vsc-avatar-img" />
+                {p.user?.avatar && !avatarBroken ? (
+                  <img src={p.user.avatar} alt={p.user?.username || 'Profile'} className="vsc-avatar-img" referrerPolicy="no-referrer" onError={() => setAvatarBroken(true)} />
                 ) : (
                   p.user?.username?.[0]?.toUpperCase() ?? 'Y'
                 )}
@@ -5277,6 +5298,8 @@ export default function StudioPage(p: StudioProps) {
                   try {
                     await action()
                     setConfirmDialog(null)
+                  } catch (err) {
+                    p.notify(err instanceof Error ? err.message : 'Could not complete action')
                   } finally {
                     setConfirmBusy(false)
                   }
