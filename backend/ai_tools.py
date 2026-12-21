@@ -416,11 +416,23 @@ def extract_project_outline(file_texts: dict[str, str]) -> dict[str, Any]:
     return {"files": outline, "total_files": len(outline)}
 
 
+_NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_NET = ipaddress.ip_network("64:ff9b:1::/48")
+
+
 def _is_public_ip(ip_str: str) -> bool:
     try:
         addr = ipaddress.ip_address(ip_str)
-        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
-            addr = addr.ipv4_mapped
+        if isinstance(addr, ipaddress.IPv6Address):
+            if addr in _NAT64_WELL_KNOWN_NET or addr in _NAT64_LOCAL_NET:
+                return False
+            if addr.ipv4_mapped is not None:
+                return _is_public_ip(str(addr.ipv4_mapped))
+            if addr.sixtofour is not None:
+                return _is_public_ip(str(addr.sixtofour))
+            if addr.teredo is not None:
+                server_ip, client_ip_addr = addr.teredo
+                return _is_public_ip(str(server_ip)) and _is_public_ip(str(client_ip_addr))
         return bool(
             addr.is_global
             and not addr.is_private

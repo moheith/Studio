@@ -592,6 +592,7 @@ export default function ArcadePage({
             <div className="lp-footer-col">
               <h4>Platform</h4>
               <a href="/" onClick={(e) => { e.preventDefault(); setPage('home') }}>Studio Home</a>
+              <a href="/arcade" onClick={(e) => { e.preventDefault(); window.scrollTo({ top: 0, behavior: 'smooth' }) }}>Community Arcade</a>
               <a href="/templates" onClick={(e) => { e.preventDefault(); setPage('templates') }}>Starter Templates</a>
               <a href="/docs" onClick={(e) => { e.preventDefault(); setPage('docs') }}>Documentation</a>
             </div>

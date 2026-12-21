@@ -1023,7 +1023,7 @@ export default function App() {
         const filtered = items.filter(item => item.projectId !== currentProjectId)
         return next === 'public' ? [updated, ...filtered] : filtered
       })
-      if (next === 'public') setPreviewUrl(visRes.play_url || `${resolveSafePlayOrigin()}/${encodeURIComponent(user?.username ?? currentGame.creator)}/${encodeURIComponent(updated.id)}/`)
+      if (next === 'public') setPreviewUrl(visRes.play_url || `${resolveSafePlayOrigin()}/api/games/${encodeURIComponent(user?.username ?? currentGame.creator)}/${encodeURIComponent(updated.id)}/index.html`)
       else { const token = await api<{url:string; play_origin?: string}>(`/api/projects/${currentProjectId}/preview-token`, { method: 'POST', body: '{}' }); if (token.play_origin) setPlayOrigin(token.play_origin); setPreviewUrl(token.url) }
       setPreviewKey(v => v + 1); notify(next === 'public' ? 'Project is now public in the Arcade' : 'Project is now private')
     }
@@ -1068,12 +1068,13 @@ export default function App() {
 
   const handleUpdateThumbnail = async (projectId: string, thumbnailDataUrl: string) => {
     try {
-      await saveProjectThumbnail(projectId, thumbnailDataUrl)
+      const saved = await saveProjectThumbnail(projectId, thumbnailDataUrl)
+      const resolvedThumb = saved?.thumbnail ? resolveApiUrl(saved.thumbnail) : thumbnailDataUrl
       const pIdLow = projectId.toLowerCase()
-      setProjects(prev => prev.map(p => (p.projectId === projectId || p.id === projectId || p.id.toLowerCase() === pIdLow || (p.projectId && p.projectId.toLowerCase() === pIdLow)) ? { ...p, thumbnail: thumbnailDataUrl } : p))
-      setGames(prev => prev.map(g => (g.projectId === projectId || g.id === projectId || g.id.toLowerCase() === pIdLow || (g.projectId && g.projectId.toLowerCase() === pIdLow)) ? { ...g, thumbnail: thumbnailDataUrl } : g))
+      setProjects(prev => prev.map(p => (p.projectId === projectId || p.id === projectId || p.id.toLowerCase() === pIdLow || (p.projectId && p.projectId.toLowerCase() === pIdLow)) ? { ...p, thumbnail: resolvedThumb } : p))
+      setGames(prev => prev.map(g => (g.projectId === projectId || g.id === projectId || g.id.toLowerCase() === pIdLow || (g.projectId && g.projectId.toLowerCase() === pIdLow)) ? { ...g, thumbnail: resolvedThumb } : g))
       if (currentGame && (currentGame.projectId === projectId || currentGame.id === projectId || currentGame.id.toLowerCase() === pIdLow || (currentGame.projectId && currentGame.projectId.toLowerCase() === pIdLow))) {
-        setCurrentGame(prev => prev ? { ...prev, thumbnail: thumbnailDataUrl } : prev)
+        setCurrentGame(prev => prev ? { ...prev, thumbnail: resolvedThumb } : prev)
       }
       notify('📸 Cover snapshot saved')
     } catch (err) {
@@ -1728,6 +1729,9 @@ export default function App() {
     onHome={() => setPage('home')} onArcade={() => setPage('arcade')}
     onTemplates={() => setPage('templates')}
     onSettings={() => setPage('settings')}
+    onDocs={() => setPage('docs')}
+    onTerms={() => setPage('terms')}
+    onPrivacy={() => setPage('privacy')}
     onCreate={() => {
       if (!user?.username) {
         notify('Claim your unique username before creating a project')

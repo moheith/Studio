@@ -161,15 +161,19 @@ function beep(freq, dur, type = 'sine') {
 }
 
 function resize() {
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
   W = window.innerWidth; H = window.innerHeight;
-  canvas.width = W * dpr; canvas.height = H * dpr;
+  canvas.width = Math.max(1, Math.floor(W * dpr)); canvas.height = Math.max(1, Math.floor(H * dpr));
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 }
 window.addEventListener('resize', resize);
 resize();
 
-window.addEventListener('keydown', (e) => { keys[e.key.toLowerCase()] = true; });
+window.addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
+  keys[k] = true;
+});
 window.addEventListener('keyup', (e) => { keys[e.key.toLowerCase()] = false; });
 canvas.addEventListener('pointermove', (e) => { if (running && e.buttons) { player.x = e.clientX; player.y = e.clientY; } });
 canvas.addEventListener('pointerdown', (e) => { if (running) { player.x = e.clientX; player.y = e.clientY; } });
@@ -428,13 +432,24 @@ void main() {
   col += vec3(0.15, 0.45, 0.9) * exp(-d * 3.5);
   gl_FragColor = vec4(col * 0.85, 1.0);
 }`;
-  function compile(type, src) {
-    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s;
+  function compile(type, src, label) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      const info = gl.getShaderInfoLog(s) || 'Unknown GLSL compile error';
+      console.error('GLSL ' + label + ' compile error: ' + info);
+    }
+    return s;
   }
   const prog = gl.createProgram();
-  gl.attachShader(prog, compile(gl.VERTEX_SHADER, vs));
-  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fs));
-  gl.linkProgram(prog); gl.useProgram(prog);
+  gl.attachShader(prog, compile(gl.VERTEX_SHADER, vs, 'vertex'));
+  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fs, 'fragment'));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    console.error('GLSL program link error: ' + (gl.getProgramInfoLog(prog) || 'Unknown link error'));
+  }
+  gl.useProgram(prog);
   const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
   const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
@@ -478,12 +493,18 @@ void main() {
   <script src="app.js"></script>
 </body>
 </html>""",
-            "app.js": """let player, cursors, coins, scoreText, score = 0;
+            "app.js": """let player, cursors, wasd, coins, scoreText, score = 0;
+let touchLeft = false, touchRight = false, touchJump = false;
 new Phaser.Game({
-  type: Phaser.AUTO, width: 800, height: 480, backgroundColor: '#0f172a',
+  type: Phaser.AUTO,
+  width: 800,
+  height: 480,
+  backgroundColor: '#0f172a',
+  scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH },
   physics: { default: 'arcade', arcade: { gravity: { y: 650 }, debug: false } },
   scene: {
     create() {
+      this.input.addPointer(1);
       const g = this.add.graphics();
       g.fillStyle(0x334155); g.fillRect(0, 0, 200, 24); g.generateTexture('plat', 200, 24); g.clear();
       g.fillStyle(0xa78bfa); g.fillRoundedRect(0, 0, 28, 36, 6); g.generateTexture('hero', 28, 36); g.clear();
@@ -498,21 +519,42 @@ new Phaser.Game({
       player = this.physics.add.sprite(100, 380, 'hero').setBounce(0.1).setCollideWorldBounds(true);
       this.physics.add.collider(player, platforms);
       cursors = this.input.keyboard.createCursorKeys();
+      wasd = this.input.keyboard.addKeys('W,A,D,SPACE');
 
       coins = this.physics.add.group({ key: 'coin', repeat: 7, setXY: { x: 70, y: 40, stepX: 95 } });
       coins.children.iterate((c) => c.setBounceY(Phaser.Math.FloatBetween(0.3, 0.6)));
       this.physics.add.collider(coins, platforms);
       this.physics.add.overlap(player, coins, (_, c) => {
-        c.disableBody(true, true); score += 10; scoreText.setText('Coins: ' + score);
+        c.disableBody(true, true);
+        score += 10;
+        scoreText.setText('Coins: ' + score);
+        if (window.YulyaSDK) window.YulyaSDK.submitScore(score);
         if (coins.countActive(true) === 0) coins.children.iterate((k) => k.enableBody(true, k.x, 20, true, true));
       });
-      scoreText = this.add.text(16, 16, 'Coins: 0  (Arrow keys to move & jump)', { fontSize: '18px', fill: '#e2e8f0' });
+      scoreText = this.add.text(16, 16, 'Coins: 0  (Arrows / WASD / Touch sides & top)', { fontSize: '17px', fill: '#e2e8f0' });
+
+      const syncPointers = () => {
+        touchLeft = false; touchRight = false; touchJump = false;
+        [this.input.activePointer, this.input.pointer1, this.input.pointer2].forEach((pt) => {
+          if (!pt || !pt.isDown) return;
+          if (pt.y < 250) touchJump = true;
+          if (pt.x < 360) touchLeft = true;
+          else if (pt.x > 440) touchRight = true;
+          else touchJump = true;
+        });
+      };
+      this.input.on('pointerdown', syncPointers);
+      this.input.on('pointermove', syncPointers);
+      this.input.on('pointerup', syncPointers);
     },
     update() {
-      if (cursors.left.isDown) player.setVelocityX(-230);
-      else if (cursors.right.isDown) player.setVelocityX(230);
+      const goLeft = cursors.left.isDown || wasd.A.isDown || touchLeft;
+      const goRight = cursors.right.isDown || wasd.D.isDown || touchRight;
+      const goJump = cursors.up.isDown || wasd.W.isDown || wasd.SPACE.isDown || touchJump;
+      if (goLeft && !goRight) player.setVelocityX(-230);
+      else if (goRight && !goLeft) player.setVelocityX(230);
       else player.setVelocityX(0);
-      if (cursors.up.isDown && player.body.touching.down) player.setVelocityY(-430);
+      if (goJump && player.body.touching.down) player.setVelocityY(-430);
     }
   }
 });

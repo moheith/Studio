@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { ArrowRight, Check, LogOut, Sparkles, AlertCircle } from 'lucide-react'
 import { api } from '../api'
@@ -31,6 +31,11 @@ export default function SetupProfilePage({ user, onComplete, onLogout, notify }:
   const [username, setUsername] = useState(initialUsername)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [avatarFailed, setAvatarFailed] = useState(false)
+
+  useEffect(() => {
+    setAvatarFailed(false)
+  }, [user.avatar])
 
   const isValidUsername = /^[a-z0-9_]{3,24}$/.test(username)
 
@@ -98,8 +103,8 @@ export default function SetupProfilePage({ user, onComplete, onLogout, notify }:
         {/* User Identity Preview */}
         <div className="setup-user-preview">
           <div className="setup-avatar-preview">
-            {user.avatar ? (
-              <img src={user.avatar} alt="Avatar" referrerPolicy="no-referrer" />
+            {user.avatar && !avatarFailed ? (
+              <img src={user.avatar} alt="Avatar" referrerPolicy="no-referrer" onError={() => setAvatarFailed(true)} />
             ) : (
               <span>{(displayName[0] || 'C').toUpperCase()}</span>
             )}

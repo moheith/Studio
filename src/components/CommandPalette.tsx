@@ -22,6 +22,7 @@ export default function CommandPalette({ open, onClose, files, onOpenFile, actio
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
+  const listRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     if (!open) return
@@ -61,6 +62,14 @@ export default function CommandPalette({ open, onClose, files, onOpenFile, actio
   useEffect(() => {
     setSelected(0)
   }, [query])
+
+  const safeSelected = items.length > 0 ? Math.min(selected, items.length - 1) : 0
+
+  useEffect(() => {
+    if (!open || !listRef.current) return
+    const activeBtn = listRef.current.querySelector<HTMLElement>(`[data-palette-idx="${safeSelected}"]`)
+    activeBtn?.scrollIntoView({ block: 'nearest' })
+  }, [open, safeSelected])
 
   if (!open) return null
 
@@ -107,9 +116,9 @@ export default function CommandPalette({ open, onClose, files, onOpenFile, actio
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Escape') onClose()
-              else if (e.key === 'ArrowDown') { e.preventDefault(); if (items.length > 0) setSelected((s) => Math.min(items.length - 1, s + 1)) }
-              else if (e.key === 'ArrowUp') { e.preventDefault(); if (items.length > 0) setSelected((s) => Math.max(0, s - 1)) }
-              else if (e.key === 'Enter' && items[selected]) { e.preventDefault(); items[selected].run(); onClose() }
+              else if (e.key === 'ArrowDown') { e.preventDefault(); if (items.length > 0) setSelected((s) => Math.min(items.length - 1, Math.min(s, items.length - 1) + 1)) }
+              else if (e.key === 'ArrowUp') { e.preventDefault(); if (items.length > 0) setSelected((s) => Math.max(0, Math.min(s, items.length - 1) - 1)) }
+              else if (e.key === 'Enter' && items[safeSelected]) { e.preventDefault(); items[safeSelected].run(); onClose() }
             }}
             placeholder="Search files or type '>' for studio commands..."
             style={{
@@ -131,7 +140,7 @@ export default function CommandPalette({ open, onClose, files, onOpenFile, actio
           </button>
         </div>
 
-        <div style={{ maxHeight: 380, overflowY: 'auto', padding: 8 }}>
+        <div ref={listRef} style={{ maxHeight: 380, overflowY: 'auto', padding: 8 }}>
           {items.length === 0 ? (
             <div style={{ padding: '24px 16px', textAlign: 'center', color: '#64748b', fontSize: 13 }}>
               No matching files or commands
@@ -141,6 +150,7 @@ export default function CommandPalette({ open, onClose, files, onOpenFile, actio
               <button
                 key={item.id}
                 type="button"
+                data-palette-idx={idx}
                 onMouseEnter={() => setSelected(idx)}
                 onClick={() => { item.run(); onClose() }}
                 style={{
@@ -154,8 +164,8 @@ export default function CommandPalette({ open, onClose, files, onOpenFile, actio
                   border: 'none',
                   cursor: 'pointer',
                   textAlign: 'left',
-                  background: idx === selected ? 'rgba(139, 92, 246, 0.2)' : 'transparent',
-                  color: idx === selected ? '#ffffff' : '#cbd5e1',
+                  background: idx === safeSelected ? 'rgba(139, 92, 246, 0.2)' : 'transparent',
+                  color: idx === safeSelected ? '#ffffff' : '#cbd5e1',
                   fontSize: 13,
                 }}
               >

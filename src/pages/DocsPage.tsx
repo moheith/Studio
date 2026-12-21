@@ -14,7 +14,7 @@ type DocsPageProps = {
   user: User | null
   setPage: (page: Page) => void
   onOpenStudio?: () => void
-  onLogin?: (user: User, csrfToken: string) => void
+  onLogin?: (user: User, csrfToken: string, needsUsername?: boolean) => void
   onLogout?: () => void
   notify: (msg: string) => void
 }
@@ -1646,20 +1646,20 @@ function playLaser() {
             <div className="docs-waterfall-flow">
               <div className="wf-step">
                 <span className="wf-badge primary">Primary</span>
-                <b>Gemini 3.8 Flash</b>
-                <p>Executes request with flagship reasoning &amp; speed</p>
+                <b>Flagship Model (Gemini / Claude / OpenAI)</b>
+                <p>Executes request with adaptive deep reasoning &amp; tools</p>
               </div>
-              <div className="wf-arrow">➔ 429 Quota Exceeded ➔</div>
+              <div className="wf-arrow">➔ 429 / 529 Busy ➔</div>
               <div className="wf-step">
                 <span className="wf-badge fallback">Fallback 1</span>
-                <b>Gemini 3.6 Flash</b>
-                <p>Automatically retries request</p>
+                <b>Next Configured Model or Provider</b>
+                <p>Seamlessly cascades across Gemini ⇄ Claude ⇄ OpenAI</p>
               </div>
               <div className="wf-arrow">➔ If Busy ➔</div>
               <div className="wf-step">
                 <span className="wf-badge fallback">Fallback 2</span>
-                <b>Gemini 3.5 Flash-Lite</b>
-                <p>Guarantees response delivery</p>
+                <b>High-Quota Flash / Haiku / Mini</b>
+                <p>Guarantees uninterrupted response delivery</p>
               </div>
             </div>
             <p>

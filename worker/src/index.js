@@ -3,7 +3,12 @@ const allowed = new Set([
   'png','jpg','jpeg','webp','gif','svg','ico','mp3','wav','ogg','m4a','mp4','webm',
   'woff','woff2','ttf','otf','txt','csv','tsv','atlas','fnt','glb','gltf','obj','mtl'
 ]);
-const reserved = new Set(['api','auth','studio','profile','settings','assets','static','admin','health','templates','arcade','docs','terms','privacy']);
+const reserved = new Set([
+  'api','auth','studio','profile','settings','assets','static','admin','health','templates','arcade','docs','terms','privacy',
+  'login','register','logout','verify-email','forgot-password','reset-password','setup-profile',
+  'play','game','games','user','users','u','p','me','www','mail','support',
+  'robots.txt','sitemap.xml','llms.txt','llms-full.txt','favicon.ico','favicon.svg'
+]);
 const safeSegmentRe = /^[A-Za-z0-9._\- ()+\[\]]+$/;
 
 function securityHeaders(appOrigin, isSvg = false, embeddable = false) {
@@ -91,13 +96,31 @@ export default {
     }
     // Proxy mode (recommended with MongoDB-backed FastAPI so runtime bridge + esbuild-wasm boot loader are always injected):
     if (env.PLAY_BACKEND_ORIGIN && env.USE_R2_STORAGE !== 'true') {
+      const segs = raw.split('/').filter(Boolean);
+      const isHealth = raw === 'health' || raw === 'api/health';
+      const isPrivatePreview = raw.startsWith('__preview/') || raw.startsWith('api/worker/private/');
+      const isGameApiAsset =
+        raw.startsWith('api/games/') &&
+        !(segs.length === 5 && (segs[4] === 'comments' || segs[4] === 'scores'));
+      const isNamedPublicGame =
+        segs.length >= 2 &&
+        !(segs.length === 3 && segs[2].toLowerCase() === 'edit') &&
+        !reserved.has(segs[0].toLowerCase()) &&
+        /^[a-z0-9_]{3,24}$/.test(segs[0].toLowerCase()) &&
+        /^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$/.test(segs[1].toLowerCase());
+      if (!isHealth && !isPrivatePreview && !isGameApiAsset && !isNamedPublicGame) {
+        return new Response('Not found on sandbox origin', { status: 404, headers: securityHeaders(appOrigin) });
+      }
       const upstream = new URL(url.pathname + url.search, env.PLAY_BACKEND_ORIGIN);
       const fwdHeaders = new Headers(request.headers);
       fwdHeaders.delete('cookie');
       fwdHeaders.delete('authorization');
+      fwdHeaders.set('X-Forwarded-Host', url.host);
       const resp = await fetch(upstream.toString(), { method: request.method, headers: fwdHeaders, redirect: 'manual' });
       const outHeaders = new Headers(resp.headers);
       outHeaders.delete('set-cookie');
+      if (!outHeaders.has('X-Content-Type-Options')) outHeaders.set('X-Content-Type-Options', 'nosniff');
+      if (!outHeaders.has('Cache-Control')) outHeaders.set('Cache-Control', 'no-store');
       return new Response(resp.body, { status: resp.status, headers: outHeaders });
     }
     if (raw.startsWith('__preview/') || raw.startsWith('api/worker/private/')) {

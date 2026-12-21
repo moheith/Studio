@@ -297,6 +297,7 @@ export default function TemplatesPage({ user, setPage, onCreateFromTemplate, not
               <h4>Platform</h4>
               <a href="/" onClick={(e) => { e.preventDefault(); setPage('home') }}>Studio Home</a>
               <a href="/arcade" onClick={(e) => { e.preventDefault(); setPage('arcade') }}>Community Arcade</a>
+              <a href="/templates" onClick={(e) => { e.preventDefault(); window.scrollTo({ top: 0, behavior: 'smooth' }) }}>Starter Templates</a>
               <a href="/docs" onClick={(e) => { e.preventDefault(); setPage('docs') }}>Documentation</a>
             </div>
 

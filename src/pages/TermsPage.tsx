@@ -11,7 +11,7 @@ type TermsPageProps = {
   user: User | null
   setPage: (page: Page) => void
   onOpenStudio?: () => void
-  onLogin?: (user: User, csrfToken: string) => void
+  onLogin?: (user: User, csrfToken: string, needsUsername?: boolean) => void
   onLogout?: () => void
   notify: (msg: string) => void
 }

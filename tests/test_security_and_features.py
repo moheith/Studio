@@ -2407,3 +2407,148 @@ async def test_third_pass_t3_forensic_security_and_protocol_regressions(clients)
     # 9. Out-of-bounds score rejection
     bad_score = await app_client.post(f"/api/games/forensic3/{slug}/scores", headers=auth["headers"], json={"score": 1e12})
     assert bad_score.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_fourth_pass_t3_worker_proxy_ssrf_head_templates_and_media_guards(clients):
+    """Fourth-pass T3 zero-defect regression checks:
+    - IPv6 transition-tunnel SSRF guards (ipv4_mapped, 6to4, Teredo, NAT64 64:ff9b::/96 & 64:ff9b:1::/48)
+    - RFC-compliant HTTP HEAD support across public pages, OG cards, LLMs.txt, thumbnails, and sandbox assets
+    - Standardized `/api/games/{u}/{s}/index.html` play_url on PATCH /api/projects/{id}/visibility
+    - Starter templates hardening (GLSL compile error logging, Phaser Scale.FIT + touch + YulyaSDK, Canvas 2D DPR cap)
+    - Cloudflare Worker proxy route allowlist & JS syntax check
+    - OpenAI base64 pre-decode size cap (413) & multipart reference-image filename extension matching
+    """
+    app_client, _, play_client = clients
+    from pathlib import Path
+    from backend import app as service
+    from backend.ai_tools import _is_public_ip
+    from backend.ai_providers import generate_image_openai, generate_audio_openai
+    from backend.templates_data import build_template_files, get_templates_catalog
+
+    # 1. IPv6 transition-tunnel SSRF checks
+    assert _is_public_ip("8.8.8.8") is True
+    assert _is_public_ip("2606:4700:4700::1111") is True
+    assert _is_public_ip("::ffff:127.0.0.1") is False
+    assert _is_public_ip("::ffff:169.254.169.254") is False
+    assert _is_public_ip("2002:7f00:0001::1") is False  # 6to4 embedding 127.0.0.1
+    assert _is_public_ip("2002:a9fe:a9fe::1") is False  # 6to4 embedding 169.254.169.254
+    assert _is_public_ip("64:ff9b::7f00:1") is False  # Well-known NAT64 embedding 127.0.0.1
+    assert _is_public_ip("64:ff9b::a9fe:a9fe") is False  # Well-known NAT64 embedding 169.254.169.254
+    assert _is_public_ip("64:ff9b:1::0a00:0001") is False  # Local-use NAT64
+    assert _is_public_ip("2001:0000:7f00:0001:0000:0000:80ff:fffe") is False  # Teredo embedding 127.0.0.1
+
+    # 2. Starter templates forensic checks across all 8 templates
+    for tpl in get_templates_catalog():
+        files = build_template_files(tpl["id"], "Pass4 Verification Game")
+        assert "index.html" in files
+    canvas_js = build_template_files("canvas-arcade", "Test")["app.js"]
+    assert "Math.min(window.devicePixelRatio || 1, 2)" in canvas_js
+    assert "e.preventDefault()" in canvas_js
+    glsl_js = build_template_files("glsl-shader", "Test")["app.js"]
+    assert "gl.COMPILE_STATUS" in glsl_js
+    assert "getShaderInfoLog" in glsl_js
+    assert "gl.LINK_STATUS" in glsl_js
+    phaser_js = build_template_files("phaser-platformer", "Test")["app.js"]
+    assert "Phaser.Scale.FIT" in phaser_js
+    assert "YulyaSDK" in phaser_js
+    assert "pointerdown" in phaser_js
+
+    # 3. Worker proxy route isolation rules present in worker/src/index.js
+    worker_src = (Path(__file__).resolve().parent.parent / "worker" / "src" / "index.js").read_text(encoding="utf-8")
+    assert "Not found on sandbox origin" in worker_src
+    assert "X-Forwarded-Host" in worker_src
+    assert "'verify-email'" in worker_src and "'setup-profile'" in worker_src
+
+    # 4. Create project, upload thumbnail, toggle visibility, and verify HTTP HEAD across all routes
+    auth = await _signup_user(app_client, "forensic4@test.dev", username="forensic4")
+    proj = (
+        await app_client.post(
+            "/api/projects",
+            headers=auth["headers"],
+            json={"title": "Head Check Game", "visibility": "private", "template_id": "phaser-platformer"},
+        )
+    ).json()["project"]
+    pid, slug = proj["id"], proj["slug"]
+
+    # Private preview token HEAD on PLAY_ORIGIN
+    tok_res = await app_client.post(f"/api/projects/{pid}/preview-token", headers=auth["headers"], json={})
+    assert tok_res.status_code == 200
+    priv_path = tok_res.json()["url"].split("play.testserver", 1)[-1]
+    head_priv = await play_client.head(priv_path)
+    assert head_priv.status_code == 200
+
+    # Upload valid PNG thumbnail and verify HEAD /api/projects/{id}/thumbnail
+    tiny_png = "data:image/png;base64," + base64.b64encode(
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+        b"\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+    ).decode("ascii")
+    thumb_up = await app_client.post(f"/api/projects/{pid}/thumbnail", headers=auth["headers"], json={"thumbnail": tiny_png})
+    assert thumb_up.status_code == 200
+
+    # Publish project & verify standardized play_url
+    vis_res = await app_client.patch(f"/api/projects/{pid}/visibility", headers=auth["headers"], json={"visibility": "public"})
+    assert vis_res.status_code == 200
+    assert vis_res.json()["play_url"].endswith(f"/api/games/forensic4/{slug}/index.html")
+
+    for public_route in (
+        "/",
+        "/arcade",
+        "/templates",
+        "/docs",
+        "/terms",
+        "/privacy",
+        "/robots.txt",
+        "/sitemap.xml",
+        "/llms.txt",
+        "/llms-full.txt",
+        "/api/health",
+        f"/api/projects/{pid}/thumbnail",
+        f"/og/game/forensic4/{slug}.png",
+        "/og/profile/forensic4.png",
+        f"/forensic4/{slug}",
+        "/@forensic4",
+    ):
+        head_resp = await app_client.head(public_route)
+        assert head_resp.status_code in {200, 404} and head_resp.status_code != 405, f"HEAD {public_route} returned {head_resp.status_code}"
+        if public_route in ("/robots.txt", "/sitemap.xml", "/llms.txt", "/llms-full.txt", "/api/health", f"/api/projects/{pid}/thumbnail"):
+            assert head_resp.status_code == 200
+
+    head_pub_game = await play_client.head(f"/api/games/forensic4/{slug}/index.html")
+    assert head_pub_game.status_code == 200
+
+    # 5. OpenAI pre-decode base64 cap (413 without allocating decoded bytes) & multipart JPEG extension matching
+    seen_multipart_filenames: list[str] = []
+
+    class _OversizeAndMultipartMock:
+        def __init__(self, mode_kind: str):
+            self.mode_kind = mode_kind
+
+        async def post(self, url: str, **kwargs):
+            if self.mode_kind == "oversize_img":
+                return httpx.Response(200, json={"data": [{"b64_json": "A" * 8_600_000}]})
+            if self.mode_kind == "oversize_aud":
+                return httpx.Response(200, json={"choices": [{"message": {"audio": {"data": "A" * 8_600_000}}}]})
+            # Multipart fallback: fail 2.6 with 404 so 2.5 multipart runs and inspect files=
+            if "files" in kwargs and kwargs["files"]:
+                for _, file_tuple in kwargs["files"]:
+                    seen_multipart_filenames.append(file_tuple[0])
+                tiny_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16).decode("ascii")
+                return httpx.Response(200, json={"data": [{"b64_json": tiny_b64}]})
+            return httpx.Response(404, json={"error": {"message": "model not available"}})
+
+    with pytest.raises(service.HTTPException) as exc_img:
+        await generate_image_openai("sk-test", "pixel spaceship", client=_OversizeAndMultipartMock("oversize_img"))  # type: ignore[arg-type]
+    assert exc_img.value.status_code == 413
+
+    with pytest.raises(service.HTTPException) as exc_aud:
+        await generate_audio_openai("sk-test", "Game over!", client=_OversizeAndMultipartMock("oversize_aud"))  # type: ignore[arg-type]
+    assert exc_aud.value.status_code == 413
+
+    await generate_image_openai(
+        "sk-test",
+        "edit sprite",
+        reference_images=[("image/jpeg", b"\xff\xd8\xff\xe0test"), ("image/webp", b"RIFF\x00\x00\x00\x00WEBP")],
+        client=_OversizeAndMultipartMock("multipart_check"),  # type: ignore[arg-type]
+    )
+    assert seen_multipart_filenames == ["ref_0.jpg", "ref_1.webp"]

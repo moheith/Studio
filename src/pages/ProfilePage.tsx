@@ -18,6 +18,9 @@ type ProfilePageProps = {
   onArcade: () => void
   onTemplates?: () => void
   onSettings?: () => void
+  onDocs?: () => void
+  onTerms?: () => void
+  onPrivacy?: () => void
   onCreate: () => void
   onOpen: (game: Game) => void
   onKey: () => void
@@ -73,6 +76,9 @@ export default function ProfilePage({
   onArcade,
   onTemplates,
   onSettings,
+  onDocs,
+  onTerms,
+  onPrivacy,
   onCreate,
   onOpen,
   onKey,
@@ -607,12 +613,12 @@ export default function ProfilePage({
             {topPublicGame && projectFilter !== 'private' && !searchQuery && (
               <div className="pf-spotlight-strip">
                 <div className="pf-spotlight-thumb" onClick={() => onOpen(topPublicGame)}>
-                  {topPublicGame.thumbnail && !brokenThumbs.has(topPublicGame.projectId || topPublicGame.id) ? (
+                  {topPublicGame.thumbnail && !brokenThumbs.has(`${topPublicGame.projectId || topPublicGame.id}:${topPublicGame.thumbnail}`) ? (
                     <img
                       src={topPublicGame.thumbnail}
                       alt={topPublicGame.title}
                       onError={() => {
-                        const key = topPublicGame.projectId || topPublicGame.id
+                        const key = `${topPublicGame.projectId || topPublicGame.id}:${topPublicGame.thumbnail}`
                         setBrokenThumbs((prev) => new Set(prev).add(key))
                       }}
                     />
@@ -742,13 +748,13 @@ export default function ProfilePage({
                   return (
                     <article className={`pf-card ${viewMode === 'list' ? 'is-list' : ''} ${isMenuOpen ? 'menu-active' : ''}`} key={projectId}>
                       <div className="pf-card-media" onClick={() => onOpen(project)}>
-                        {project.thumbnail && !brokenThumbs.has(projectId) ? (
+                        {project.thumbnail && !brokenThumbs.has(`${projectId}:${project.thumbnail}`) ? (
                           <img
                             src={project.thumbnail}
                             alt={project.title}
                             className="pf-card-img"
                             loading="lazy"
-                            onError={() => setBrokenThumbs((prev) => new Set(prev).add(projectId))}
+                            onError={() => setBrokenThumbs((prev) => new Set(prev).add(`${projectId}:${project.thumbnail}`))}
                           />
                         ) : (
                           <div className={`ar-art-fallback ${genreArtClass(project.genre)}`}>
@@ -918,13 +924,15 @@ export default function ProfilePage({
               <a href="/" onClick={(e) => { e.preventDefault(); onHome() }}>Studio Home</a>
               <a href="/arcade" onClick={(e) => { e.preventDefault(); onArcade() }}>Community Arcade</a>
               {onTemplates && <a href="/templates" onClick={(e) => { e.preventDefault(); onTemplates() }}>Starter Templates</a>}
+              {onDocs && <a href="/docs" onClick={(e) => { e.preventDefault(); onDocs() }}>Documentation</a>}
             </div>
 
             <div className="lp-footer-col">
-              <h4>Account &amp; Support</h4>
+              <h4>Account &amp; Legal</h4>
               {onSettings && <a href="/settings" onClick={(e) => { e.preventDefault(); onSettings() }}>Security Settings</a>}
+              {onTerms && <a href="/terms" onClick={(e) => { e.preventDefault(); onTerms() }}>Terms of Service</a>}
+              {onPrivacy && <a href="/privacy" onClick={(e) => { e.preventDefault(); onPrivacy() }}>Privacy Policy</a>}
               <a href="mailto:support@yulya.me">support@yulya.me</a>
-              <a href="https://moheith.tech" target="_blank" rel="noreferrer">moheith.tech</a>
             </div>
           </div>
 

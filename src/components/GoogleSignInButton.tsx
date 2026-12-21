@@ -44,6 +44,7 @@ export default function GoogleSignInButton({
   onErrorRef.current = onError
   const [busy, setBusy] = useState(false)
   const [ready, setReady] = useState(false)
+  const initFnRef = useRef<() => boolean>(() => false)
 
   useEffect(() => {
     let interval: number | undefined
@@ -107,6 +108,7 @@ export default function GoogleSignInButton({
       }
       return false
     }
+    initFnRef.current = initGoogle
 
     if (!initGoogle()) {
       interval = window.setInterval(() => {
@@ -145,9 +147,10 @@ export default function GoogleSignInButton({
           disabled={busy}
           onClick={() => {
             if (window.google?.accounts?.id) {
+              initFnRef.current()
               window.google.accounts.id.prompt()
             } else {
-              notify('Loading Google services… please try again in a few seconds.')
+              notifyRef.current('Loading Google services… please try again in a few seconds.')
             }
           }}
         >

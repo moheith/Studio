@@ -2658,7 +2658,7 @@ async def set_visibility(project_id: str, body: VisibilityBody, user: dict[str, 
         return {
             "visibility": project["visibility"],
             "url": f"{APP_ORIGIN}/{project['username']}/{project['slug']}" if body.visibility == "public" else None,
-            "play_url": f"{PLAY_ORIGIN}/{project['username']}/{project['slug']}/" if body.visibility == "public" else None,
+            "play_url": f"{PLAY_ORIGIN}/api/games/{project['username']}/{project['slug']}/index.html" if body.visibility == "public" else None,
         }
     rows = await file_index(pid)
     if body.visibility == "public" and not any(x["path"] == "index.html" for x in rows):
@@ -2667,7 +2667,7 @@ async def set_visibility(project_id: str, body: VisibilityBody, user: dict[str, 
     return {
         "visibility": body.visibility,
         "url": f"{APP_ORIGIN}/{project['username']}/{project['slug']}" if body.visibility == "public" else None,
-        "play_url": f"{PLAY_ORIGIN}/{project['username']}/{project['slug']}/" if body.visibility == "public" else None,
+        "play_url": f"{PLAY_ORIGIN}/api/games/{project['username']}/{project['slug']}/index.html" if body.visibility == "public" else None,
     }
 
 
@@ -2703,13 +2703,14 @@ async def update_project_thumbnail(project_id: str, body: ProjectThumbnailBody, 
     return {"success": True, "thumbnail": f"/api/projects/{project['id']}/thumbnail?v={now}"}
 
 
-@app.get("/api/projects/{project_id}/thumbnail")
+@app.api_route("/api/projects/{project_id}/thumbnail", methods=["GET", "HEAD"])
 async def get_project_thumbnail(
     project_id: str,
     request: Request,
     user: dict[str, Any] | None = Depends(optional_user),
 ):
     """Serve cached binary thumbnail instead of 30 MB inline base64 gallery payloads (SEC-08)."""
+    await rate_limit("thumb-ip", client_ip(request), 240)
     project = await store.collection("projects").find_one({"id": project_id})
     if not project:
         raise HTTPException(404, "Thumbnail not found")
@@ -5813,9 +5814,9 @@ async def prepare_game_html(project: dict[str, Any], raw_html: str, base_href: s
     return build_sandbox_bridge_html(project, raw_html, base_href, APP_ORIGIN, project_files)
 
 
-@app.get("/api/games/{username}/{slug}/{file_path:path}")
-@app.get("/api/games/{username}/{slug}")
-@app.get("/api/games/{username}/{slug}/")
+@app.api_route("/api/games/{username}/{slug}/{file_path:path}", methods=["GET", "HEAD"])
+@app.api_route("/api/games/{username}/{slug}", methods=["GET", "HEAD"])
+@app.api_route("/api/games/{username}/{slug}/", methods=["GET", "HEAD"])
 async def public_game_file(username: str, slug: str, request: Request, file_path: str = "index.html"):
     if IS_SEPARATE_PLAY_ORIGIN and not _is_play_host_request(request):
         raise HTTPException(403, "User game files are served exclusively from the isolated sandbox origin.")
@@ -5834,11 +5835,11 @@ async def public_game_file(username: str, slug: str, request: Request, file_path
     return Response(content, media_type=_mime(rel), headers=headers)
 
 
-@app.get("/__preview/{user_id}/{project_id}/{token}/{file_path:path}")
-@app.get("/__preview/{user_id}/{project_id}/{token}")
-@app.get("/api/worker/private/{user_id}/{project_id}/{token}/{file_path:path}")
-@app.get("/api/worker/private/{user_id}/{project_id}/{token}")
-@app.get("/api/worker/private/{user_id}/{project_id}/{token}/")
+@app.api_route("/__preview/{user_id}/{project_id}/{token}/{file_path:path}", methods=["GET", "HEAD"])
+@app.api_route("/__preview/{user_id}/{project_id}/{token}", methods=["GET", "HEAD"])
+@app.api_route("/api/worker/private/{user_id}/{project_id}/{token}/{file_path:path}", methods=["GET", "HEAD"])
+@app.api_route("/api/worker/private/{user_id}/{project_id}/{token}", methods=["GET", "HEAD"])
+@app.api_route("/api/worker/private/{user_id}/{project_id}/{token}/", methods=["GET", "HEAD"])
 async def private_preview_file(user_id: str, project_id: str, token: str, request: Request, file_path: str = "index.html"):
     if IS_SEPARATE_PLAY_ORIGIN and not _is_play_host_request(request):
         raise HTTPException(403, "Private previews are served exclusively from the isolated sandbox origin.")
@@ -6132,7 +6133,7 @@ def frontend_file(path: str = "") -> Response:
     raise HTTPException(404, "File not found")
 
 
-@app.get("/og/game/{username}/{slug}.png", include_in_schema=False)
+@app.api_route("/og/game/{username}/{slug}.png", methods=["GET", "HEAD"], include_in_schema=False)
 async def og_game_image(username: str, slug: str, request: Request):
     await rate_limit("og-ip", client_ip(request), 120)
     uname = username.lstrip("@").strip().lower()
@@ -6152,7 +6153,7 @@ async def og_game_image(username: str, slug: str, request: Request):
     return _serve_fallback_og("og-arcade.png")
 
 
-@app.get("/og/profile/{username}.png", include_in_schema=False)
+@app.api_route("/og/profile/{username}.png", methods=["GET", "HEAD"], include_in_schema=False)
 async def og_profile_image(username: str, request: Request):
     await rate_limit("og-ip", client_ip(request), 120)
     uname = username.lstrip("@").strip().lower()
@@ -6175,12 +6176,12 @@ async def og_profile_image(username: str, request: Request):
     return _serve_fallback_og("og-profile.png")
 
 
-@app.get("/", include_in_schema=False)
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
 async def frontend_root():
     return frontend_file()
 
 
-@app.get("/{username}/{slug}/edit", include_in_schema=False)
+@app.api_route("/{username}/{slug}/edit", methods=["GET", "HEAD"], include_in_schema=False)
 async def editor_route(username: str, slug: str, request: Request):
     if _is_play_host_request(request):
         raise HTTPException(404, "Not found on sandbox origin")
@@ -6294,22 +6295,22 @@ Sitemap: {base_url}/sitemap.xml
     return Response(content=content, media_type="text/plain; charset=utf-8", headers={"Cache-Control": "public, max-age=3600"})
 
 
-@app.get("/llms.txt", include_in_schema=False)
+@app.api_route("/llms.txt", methods=["GET", "HEAD"], include_in_schema=False)
 async def llms_txt():
     # Fixed undefined STATIC_DIR NameError -> FRONTEND_DIST (BUG-01)
     p = FRONTEND_DIST / "llms.txt"
     if p.is_file():
-        return Response(content=p.read_text(encoding="utf-8"), media_type="text/plain; charset=utf-8")
-    return Response(content=f"# Yulya Studio\n{APP_ORIGIN}", media_type="text/plain; charset=utf-8")
+        return Response(content=p.read_text(encoding="utf-8"), media_type="text/plain; charset=utf-8", headers={"Cache-Control": "public, max-age=3600"})
+    return Response(content=f"# Yulya Studio\n{APP_ORIGIN}", media_type="text/plain; charset=utf-8", headers={"Cache-Control": "public, max-age=3600"})
 
 
-@app.get("/llms-full.txt", include_in_schema=False)
+@app.api_route("/llms-full.txt", methods=["GET", "HEAD"], include_in_schema=False)
 async def llms_full_txt():
     # Fixed undefined STATIC_DIR NameError -> FRONTEND_DIST (BUG-01)
     p = FRONTEND_DIST / "llms-full.txt"
     if p.is_file():
-        return Response(content=p.read_text(encoding="utf-8"), media_type="text/plain; charset=utf-8")
-    return Response(content=f"# Yulya Studio Documentation\n{APP_ORIGIN}/docs", media_type="text/plain; charset=utf-8")
+        return Response(content=p.read_text(encoding="utf-8"), media_type="text/plain; charset=utf-8", headers={"Cache-Control": "public, max-age=3600"})
+    return Response(content=f"# Yulya Studio Documentation\n{APP_ORIGIN}/docs", media_type="text/plain; charset=utf-8", headers={"Cache-Control": "public, max-age=3600"})
 
 
 def _iso_date(ts: Any) -> str:
@@ -6369,7 +6370,7 @@ async def sitemap_xml(request: Request):
     return Response(content=content, media_type="application/xml; charset=utf-8", headers={"Cache-Control": "public, max-age=900"})
 
 
-@app.get("/{username}/{slug}", include_in_schema=False)
+@app.api_route("/{username}/{slug}", methods=["GET", "HEAD"], include_in_schema=False)
 async def named_public_game(username: str, slug: str, request: Request):
     if username.lower() == "api":
         raise HTTPException(404, "API route not found")
@@ -6432,7 +6433,7 @@ async def named_public_game(username: str, slug: str, request: Request):
     )
 
 
-@app.get("/{username}/{slug}/{file_path:path}", include_in_schema=False)
+@app.api_route("/{username}/{slug}/{file_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
 async def named_public_game_file(username: str, slug: str, file_path: str, request: Request):
     if username.lower() == "api":
         raise HTTPException(404, "API route not found")
@@ -6446,7 +6447,7 @@ async def named_public_game_file(username: str, slug: str, file_path: str, reque
     raise HTTPException(404, "Game assets are served exclusively from the sandbox origin")
 
 
-@app.get("/{username}", include_in_schema=False)
+@app.api_route("/{username}", methods=["GET", "HEAD"], include_in_schema=False)
 async def named_profile(username: str):
     if username.lower() == "api":
         raise HTTPException(404, "API route not found")
@@ -6499,6 +6500,6 @@ async def named_profile(username: str):
     return frontend_file(username)
 
 
-@app.get("/{path:path}", include_in_schema=False)
+@app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
 async def frontend_routes(path: str):
     return frontend_file(path)

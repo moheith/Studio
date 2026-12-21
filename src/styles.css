@@ -14354,6 +14354,10 @@ html, body {
 
 .lp-3d-loading,
 .lp-3d-fallback {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: rgba(9, 12, 20, 0.92);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -18676,8 +18680,10 @@ html, body {
 
 .docs-nav-item.active,
 .docs-sidebar-link.active,
+.docs-topic-btn.active,
 .legal-toc-item.active,
-.legal-toc-btn.active {
+.legal-toc-btn.active,
+.legal-toc-link.active {
   background: rgba(245, 158, 66, 0.14) !important;
   color: #ffd188 !important;
   border-color: rgba(245, 158, 66, 0.34) !important;
@@ -18704,11 +18710,14 @@ html, body {
 
 .docs-eyebrow,
 .docs-breadcrumb-current,
-.docs-callout-icon {
+.breadcrumb-active,
+.docs-callout-icon,
+.callout-icon {
   color: #f59e42 !important;
 }
 
-.docs-callout {
+.docs-callout,
+.doc-callout {
   background: rgba(245, 158, 66, 0.06) !important;
   border-color: rgba(245, 158, 66, 0.24) !important;
 }
@@ -18806,7 +18815,8 @@ html, body {
 /* S2-F11: Anchor scroll offsets below sticky topbars */
 .doc-section,
 .lp-section,
-.legal-section {
+.legal-section,
+.legal-article {
   scroll-margin-top: 84px;
 }
 
@@ -18829,7 +18839,8 @@ html, body {
 /* WCAG AA dark-surface legal/muted contrast polish */
 .legal-footer,
 .legal-toc-title,
-.docs-sidebar-category {
+.docs-sidebar-category,
+.docs-cat-heading {
   color: rgba(226, 232, 240, 0.72);
 }
 

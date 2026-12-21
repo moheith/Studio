@@ -940,13 +940,21 @@ export default function Hero3DCanvas() {
       try { renderer.domElement.releasePointerCapture(e.pointerId) } catch { /* ignore */ }
     }
 
+    let contextLost = false
     const onContextLost = (e: Event) => {
       e.preventDefault()
+      contextLost = true
       setWebglFailed(true)
+    }
+
+    const onContextRestored = () => {
+      contextLost = false
+      setWebglFailed(false)
     }
 
     renderer.domElement.addEventListener('pointerdown', onPointerDown)
     renderer.domElement.addEventListener('webglcontextlost', onContextLost)
+    renderer.domElement.addEventListener('webglcontextrestored', onContextRestored)
     window.addEventListener('pointermove', onPointerMove)
     window.addEventListener('pointerup', onPointerUp)
     window.addEventListener('pointercancel', onPointerCancel)
@@ -1026,7 +1034,7 @@ export default function Hero3DCanvas() {
 
     const tick = (now: number) => {
       rafId = requestAnimationFrame(tick)
-      if (!isVisible || document.hidden) {
+      if (contextLost || !isVisible || document.hidden) {
         prevNow = now
         fpsFrames = 0
         fpsLast = now
@@ -1145,6 +1153,7 @@ export default function Hero3DCanvas() {
       interObs.disconnect()
       renderer.domElement.removeEventListener('pointerdown', onPointerDown)
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost)
+      renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored)
       window.removeEventListener('pointermove', onPointerMove)
       window.removeEventListener('pointerup', onPointerUp)
       window.removeEventListener('pointercancel', onPointerCancel)
@@ -1166,13 +1175,12 @@ export default function Hero3DCanvas() {
 
   return (
     <div className="lp-3d-frame">
-      {webglFailed ? (
+      <div ref={hostRef} className="lp-3d-mount" aria-label="Interactive 3D archipelago game world rendered in Three.js" />
+      {webglFailed && (
         <div className="lp-3d-fallback">
           <div className="lp-3d-fallback-title">Interactive Three.js WebGL2 World</div>
           <p>Enable hardware WebGL in your browser to explore the live 3D archipelago.</p>
         </div>
-      ) : (
-        <div ref={hostRef} className="lp-3d-mount" aria-label="Interactive 3D archipelago game world rendered in Three.js" />
       )}
 
       <div className="lp-3d-hud-top">

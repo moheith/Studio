@@ -819,8 +819,16 @@ async def generate_image_openai(
                             form_data["background"] = "transparent"
                         if safety_id:
                             form_data["safety_identifier"] = safety_id
+                        def _ext_for_mime(mt: str) -> str:
+                            low_mt = (mt or "").lower()
+                            if "jpeg" in low_mt or "jpg" in low_mt:
+                                return "jpg"
+                            if "webp" in low_mt:
+                                return "webp"
+                            return "png"
+
                         files_payload = [
-                            ("image[]" if len(reference_images) > 1 else "image", (f"ref_{idx}.png", raw_b, mime_t))
+                            ("image[]" if len(reference_images) > 1 else "image", (f"ref_{idx}.{_ext_for_mime(mime_t)}", raw_b, mime_t))
                             for idx, (mime_t, raw_b) in enumerate(reference_images[:4])
                         ]
                         resp = await client.post(
@@ -858,7 +866,9 @@ async def generate_image_openai(
                 data_list = payload.get("data") or []
                 if data_list and isinstance(data_list[0], dict):
                     b64_img = data_list[0].get("b64_json")
-                    if b64_img:
+                    if isinstance(b64_img, str) and b64_img:
+                        if len(b64_img) > 8_500_000:
+                            raise HTTPException(413, "Generated OpenAI image exceeded 6 MiB project asset cap")
                         raw_bytes = base64.b64decode(b64_img)
                         if len(raw_bytes) > 6 * 1024 * 1024:
                             raise HTTPException(413, "Generated OpenAI image exceeded 6 MiB project asset cap")
@@ -944,7 +954,9 @@ async def generate_audio_openai(
                 choices = payload.get("choices") or []
                 audio_obj = ((choices[0].get("message") or {}).get("audio") or {}) if choices else {}
                 b64_wav = audio_obj.get("data")
-                if b64_wav:
+                if isinstance(b64_wav, str) and b64_wav:
+                    if len(b64_wav) > 8_500_000:
+                        raise HTTPException(413, "Generated audio exceeded 6 MiB asset cap")
                     raw_wav = base64.b64decode(b64_wav)
                     if len(raw_wav) > 6 * 1024 * 1024:
                         raise HTTPException(413, "Generated audio exceeded 6 MiB asset cap")
