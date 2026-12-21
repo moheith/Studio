@@ -57,6 +57,13 @@ export default function PublicProfilePage({
   const [copied, setCopied] = useState(false)
   const [selectedGenre, setSelectedGenre] = useState('ALL')
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const [avatarBroken, setAvatarBroken] = useState(false)
+  const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(() => new Set())
+
+  useEffect(() => {
+    setAvatarBroken(false)
+    setBrokenThumbs(new Set())
+  }, [username])
 
   useEffect(() => {
     if (!mobileMenuOpen) return
@@ -233,8 +240,8 @@ export default function PublicProfilePage({
           <div className="pf-identity-bar">
             <div className="pf-avatar-wrap">
               <div className="pf-avatar">
-                {creator.avatar ? (
-                  <img src={creator.avatar} alt={displayName} referrerPolicy="no-referrer" />
+                {creator.avatar && !avatarBroken ? (
+                  <img src={creator.avatar} alt={displayName} referrerPolicy="no-referrer" onError={() => setAvatarBroken(true)} />
                 ) : (
                   <span>{(displayName[0] || 'C').toUpperCase()}</span>
                 )}
@@ -354,8 +361,15 @@ export default function PublicProfilePage({
                     }
                   }}
                 >
-                  {topGame.thumbnail ? (
-                    <img src={topGame.thumbnail} alt={topGame.title} />
+                  {topGame.thumbnail && !brokenThumbs.has(topGame.projectId || topGame.id) ? (
+                    <img
+                      src={topGame.thumbnail}
+                      alt={topGame.title}
+                      onError={() => {
+                        const key = topGame.projectId || topGame.id
+                        setBrokenThumbs((prev) => new Set(prev).add(key))
+                      }}
+                    />
                   ) : (
                     <div className={`ar-art-fallback ${genreArtClass(topGame.genre)}`}>
                       <div className="ar-art-grid-pattern" aria-hidden="true" />
@@ -429,8 +443,17 @@ export default function PublicProfilePage({
                     }}
                   >
                     <div className="ar-card-media">
-                      {game.thumbnail ? (
-                        <img src={game.thumbnail} alt={game.title} className="ar-card-img" loading="lazy" />
+                      {game.thumbnail && !brokenThumbs.has(game.projectId || game.id) ? (
+                        <img
+                          src={game.thumbnail}
+                          alt={game.title}
+                          className="ar-card-img"
+                          loading="lazy"
+                          onError={() => {
+                            const key = game.projectId || game.id
+                            setBrokenThumbs((prev) => new Set(prev).add(key))
+                          }}
+                        />
                       ) : (
                         <div className={`ar-art-fallback ${genreArtClass(game.genre)}`}>
                           <div className="ar-art-grid-pattern" aria-hidden="true" />

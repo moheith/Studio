@@ -1059,7 +1059,7 @@ export default function App() {
       await api(`/api/projects/${encodeURIComponent(projectId)}`, { method: 'DELETE' })
       setProjects((current) => current.filter((p) => p.projectId !== projectId && p.id !== projectId))
       setGames((current) => current.filter((g) => g.projectId !== projectId && g.id !== projectId))
-      if (currentProjectId === projectId) {
+      if (currentProjectId === projectId || currentGame?.projectId === projectId) {
         stopAiGeneration()
         clearAllSaveTimers()
         clearProjectEtags(projectId)
@@ -1325,11 +1325,10 @@ export default function App() {
         delete copy[filePath]
         return copy
       })
-      setOpenFiles((tabs) => {
-        const next = tabs.filter((t) => t !== filePath)
-        return next.length > 0 ? next : ['index.html']
-      })
-      setActiveFile((curr) => (curr === filePath ? 'index.html' : curr))
+      const remainingOpen = openFiles.filter((t) => t !== filePath)
+      const nextOpen = remainingOpen.length > 0 ? remainingOpen : ['index.html']
+      setOpenFiles(nextOpen)
+      setActiveFile((curr) => (curr === filePath ? nextOpen[nextOpen.length - 1] : curr))
       setPreviewKey((v) => v + 1)
       notify(`Deleted ${filePath}`)
     } catch (error) {
@@ -1697,7 +1696,6 @@ export default function App() {
     onDeleteProject={deleteProject}
     onUpdateProjectDetails={handleUpdateProjectDetails}
     onDownloadZip={handleDownloadZip}
-    onTrackPlay={handleTrackPlay}
     notify={notify}
     />
     {modal === 'new-project' && <NewProjectModal name={projectName} setName={setProjectName} visibility={visibility} setVisibility={setVisibility} templateId={projectTemplate} setTemplateId={setProjectTemplate} close={() => setModal(null)} create={handleNewProject}/>}

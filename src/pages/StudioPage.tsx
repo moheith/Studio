@@ -224,7 +224,7 @@ function MarkdownBody({ text, projectId, onOpenImage }: { text: string; projectI
   const [copiedId, setCopiedId] = useState<string | null>(null)
 
   const handleCopy = (code: string, id: string) => {
-    navigator.clipboard?.writeText(code)
+    navigator.clipboard?.writeText(code)?.catch(() => {})
     setCopiedId(id)
     window.setTimeout(() => setCopiedId(null), 2000)
   }
@@ -437,6 +437,14 @@ export default function StudioPage(p: StudioProps) {
   const [lastSnapshot, setLastSnapshot] = useState<string | null>(null)
   const [shutterFlash, setShutterFlash] = useState(false)
   const [showCoverModal, setShowCoverModal] = useState(false)
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string
+    message: string
+    confirmLabel: string
+    danger?: boolean
+    onConfirm: () => Promise<void> | void
+  } | null>(null)
+  const [confirmBusy, setConfirmBusy] = useState(false)
   const pendingSnapshotRef = useRef(false)
 
   const formatDuration = (sec: number | null | undefined): string => {
@@ -916,7 +924,7 @@ export default function StudioPage(p: StudioProps) {
   }, [p.isAiGenerating])
 
   const copyMessageText = (id: string, text: string) => {
-    navigator.clipboard?.writeText(text)
+    navigator.clipboard?.writeText(text)?.catch(() => {})
     setCopiedMsgId(id)
     window.setTimeout(() => setCopiedMsgId(null), 1500)
     p.notify('Copied to clipboard')
@@ -1692,14 +1700,8 @@ export default function StudioPage(p: StudioProps) {
     }
   }
 
-  const deleteFolder = async (folderPath: string) => {
+  const executeDeleteFolder = async (folderPath: string) => {
     const filesInFolder = p.tree.filter(f => f.name === folderPath || f.name.startsWith(`${folderPath}/`))
-    const visibleFilesInFolder = filesInFolder.filter(f => !f.name.endsWith('/.keep.json') && f.name !== '.keep.json')
-    const confirmMsg = visibleFilesInFolder.length > 0
-      ? `Delete folder "${folderPath}" and all ${visibleFilesInFolder.length} file(s) inside it?`
-      : `Delete empty folder "${folderPath}"?`
-    if (!window.confirm(confirmMsg)) return
-
     setProcessingPath(folderPath)
     try {
       for (const file of filesInFolder) {
@@ -1719,6 +1721,21 @@ export default function StudioPage(p: StudioProps) {
     } finally {
       setProcessingPath(null)
     }
+  }
+
+  const deleteFolder = (folderPath: string) => {
+    const filesInFolder = p.tree.filter(f => f.name === folderPath || f.name.startsWith(`${folderPath}/`))
+    const visibleFilesInFolder = filesInFolder.filter(f => !f.name.endsWith('/.keep.json') && f.name !== '.keep.json')
+    const confirmMsg = visibleFilesInFolder.length > 0
+      ? `Delete folder "${folderPath}" and all ${visibleFilesInFolder.length} file(s) inside it?`
+      : `Delete empty folder "${folderPath}"?`
+    setConfirmDialog({
+      title: 'Delete Folder',
+      message: confirmMsg,
+      confirmLabel: 'Delete Folder',
+      danger: true,
+      onConfirm: () => executeDeleteFolder(folderPath),
+    })
   }
 
   const renameFolder = async (oldFolderPath: string, newFolderName: string) => {
@@ -1932,6 +1949,7 @@ export default function StudioPage(p: StudioProps) {
         setWaterfallModalOpen(false)
         setShowCoverModal(false)
         setChatLightboxUrl(null)
+        setConfirmDialog(null)
       }
     }
     window.addEventListener('click', handleGlobalClick)
@@ -2176,10 +2194,16 @@ export default function StudioPage(p: StudioProps) {
                   title={`Delete ${node.name}`}
                   onClick={e => {
                     e.stopPropagation()
-                    if (window.confirm(`Delete ${node.name}?`)) {
-                      setProcessingPath(node.path)
-                      Promise.resolve(p.deleteProjectFile(node.path)).finally(() => setProcessingPath(null))
-                    }
+                    setConfirmDialog({
+                      title: `Delete ${node.name}?`,
+                      message: `Permanently delete "${node.path}" from this project?`,
+                      confirmLabel: 'Delete File',
+                      danger: true,
+                      onConfirm: async () => {
+                        setProcessingPath(node.path)
+                        try { await p.deleteProjectFile(node.path) } finally { setProcessingPath(null) }
+                      },
+                    })
                   }}
                 >
                   <Trash2 size={11} />
@@ -2990,7 +3014,7 @@ export default function StudioPage(p: StudioProps) {
                           title="Copy Asset Path"
                           onClick={(e) => {
                             e.stopPropagation()
-                            navigator.clipboard?.writeText(asset.name)
+                            navigator.clipboard?.writeText(asset.name)?.catch(() => {})
                             p.notify(`Copied "${asset.name}"`)
                           }}
                         >
@@ -3001,9 +3025,13 @@ export default function StudioPage(p: StudioProps) {
                           title="Delete Asset"
                           onClick={(e) => {
                             e.stopPropagation()
-                            if (window.confirm(`Delete ${asset.name}?`)) {
-                              p.deleteProjectFile(asset.name)
-                            }
+                            setConfirmDialog({
+                              title: `Delete ${asset.name}?`,
+                              message: `Permanently delete media asset "${asset.name}" from this project?`,
+                              confirmLabel: 'Delete Asset',
+                              danger: true,
+                              onConfirm: () => p.deleteProjectFile(asset.name),
+                            })
                           }}
                         >
                           <Trash2 size={12} />
@@ -3756,9 +3784,13 @@ export default function StudioPage(p: StudioProps) {
                   title="New Chat Session"
                   onClick={() => {
                     if (p.chatMessages.length === 0) return
-                    if (window.confirm('Start a new chat session? This will clear the current chat history.')) {
-                      p.onClearChat()
-                    }
+                    setConfirmDialog({
+                      title: 'Start New Chat Session?',
+                      message: 'This will clear the current AI chat history for this project.',
+                      confirmLabel: 'Clear Chat',
+                      danger: true,
+                      onConfirm: () => p.onClearChat(),
+                    })
                   }}
                 >
                   <Plus size={14} />
@@ -3788,9 +3820,13 @@ export default function StudioPage(p: StudioProps) {
                       </button>
                       <button onClick={() => {
                         setAiMenuOpen(false)
-                        if (window.confirm('Clear saved AI chat for this project?')) {
-                          p.onClearChat()
-                        }
+                        setConfirmDialog({
+                          title: 'Clear Chat History?',
+                          message: 'Remove all saved AI conversation messages for this project?',
+                          confirmLabel: 'Clear History',
+                          danger: true,
+                          onConfirm: () => p.onClearChat(),
+                        })
                       }}>
                         <Trash2 size={13} />
                         <span>Clear Chat History</span>
@@ -3802,7 +3838,7 @@ export default function StudioPage(p: StudioProps) {
                       <button onClick={() => {
                         setAiMenuOpen(false)
                         const transcript = p.chatMessages.map(m => `### ${m.role === 'user' ? 'User' : 'Copilot'}\n${m.text}`).join('\n\n')
-                        navigator.clipboard?.writeText(transcript)
+                        navigator.clipboard?.writeText(transcript)?.catch(() => {})
                         p.notify('Chat transcript copied to clipboard')
                       }}>
                         <Copy size={13} />
@@ -3835,7 +3871,7 @@ export default function StudioPage(p: StudioProps) {
                       <code>/fix</code>
                       <span>Fix bugs</span>
                     </button>
-                    {p.user?.connected_providers?.gemini !== false ? (
+                    {!(p.user?.connected_providers?.anthropic && !p.user?.connected_providers?.gemini) ? (
                       <>
                         <button onClick={() => p.setChat('Generate a custom transparent hero sprite with Nano Banana 3 and wire it into the game')}>
                           <code>/sprite</code>
@@ -4730,7 +4766,7 @@ export default function StudioPage(p: StudioProps) {
                 </button>
               )}
               <button onClick={() => {
-                navigator.clipboard?.writeText(contextMenu.item!.path)
+                navigator.clipboard?.writeText(contextMenu.item!.path)?.catch(() => {})
                 p.notify(`Copied "${contextMenu.item!.path}"`)
                 setContextMenu(null)
               }}>
@@ -4752,10 +4788,16 @@ export default function StudioPage(p: StudioProps) {
                 <button className="danger" onClick={() => {
                   const path = contextMenu.item!.path
                   setContextMenu(null)
-                  if (window.confirm(`Delete ${path}?`)) {
-                    setProcessingPath(path)
-                    Promise.resolve(p.deleteProjectFile(path)).finally(() => setProcessingPath(null))
-                  }
+                  setConfirmDialog({
+                    title: `Delete ${path.split('/').pop() || path}?`,
+                    message: `Permanently delete "${path}" from this project?`,
+                    confirmLabel: 'Delete File',
+                    danger: true,
+                    onConfirm: async () => {
+                      setProcessingPath(path)
+                      try { await p.deleteProjectFile(path) } finally { setProcessingPath(null) }
+                    },
+                  })
                 }}>
                   <Trash2 size={13} />
                   <span>Delete File</span>
@@ -4780,7 +4822,7 @@ export default function StudioPage(p: StudioProps) {
                 <span>Rename Folder…</span>
               </button>
               <button onClick={() => {
-                navigator.clipboard?.writeText(contextMenu.item!.path)
+                navigator.clipboard?.writeText(contextMenu.item!.path)?.catch(() => {})
                 p.notify(`Copied "${contextMenu.item!.path}"`)
                 setContextMenu(null)
               }}>
@@ -5186,6 +5228,66 @@ export default function StudioPage(p: StudioProps) {
           { id: 'cmd-settings', label: 'Open Account & Security Settings', hint: 'Settings', icon: 'settings', run: () => p.setPage('settings') },
         ]}
       />
+
+      {/* Accessible In-App Confirmation Dialog (replaces blocking native window.confirm) */}
+      {confirmDialog && (
+        <div
+          className="vsc-modal-overlay"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label={confirmDialog.title}
+          onMouseDown={(e) => e.target === e.currentTarget && !confirmBusy && setConfirmDialog(null)}
+        >
+          <div className="vsc-modal-box" style={{ maxWidth: 420 }}>
+            <div className="vsc-modal-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <AlertTriangle size={15} className={confirmDialog.danger ? 'icon-err' : 'text-lilac'} />
+                <h3>{confirmDialog.title}</h3>
+              </div>
+              <button
+                type="button"
+                className="vsc-modal-close"
+                disabled={confirmBusy}
+                onClick={() => setConfirmDialog(null)}
+                aria-label="Cancel"
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <div style={{ padding: '14px 16px', fontSize: 13, lineHeight: 1.5, color: '#cbd5e1' }}>
+              {confirmDialog.message}
+            </div>
+            <div className="vsc-modal-footer">
+              <button
+                type="button"
+                className="vsc-btn vsc-btn-secondary"
+                disabled={confirmBusy}
+                onClick={() => setConfirmDialog(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className={confirmDialog.danger ? 'vsc-btn vsc-btn-danger' : 'vsc-btn vsc-btn-primary'}
+                disabled={confirmBusy}
+                style={confirmDialog.danger ? { background: '#ef4444', color: '#fff', borderColor: '#ef4444' } : undefined}
+                onClick={async () => {
+                  const action = confirmDialog.onConfirm
+                  setConfirmBusy(true)
+                  try {
+                    await action()
+                    setConfirmDialog(null)
+                  } finally {
+                    setConfirmBusy(false)
+                  }
+                }}
+              >
+                {confirmBusy ? 'Working…' : confirmDialog.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Full-Screen Chat Image Lightbox */}
       {chatLightboxUrl && (

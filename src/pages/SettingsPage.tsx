@@ -223,6 +223,7 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
                 value={curPw}
                 onChange={(e) => setCurPw(e.target.value)}
                 placeholder="Current password"
+                aria-label="Current password"
                 required
                 className="st-input"
               />
@@ -234,6 +235,7 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
                 value={newPw}
                 onChange={(e) => setNewPw(e.target.value)}
                 placeholder="New password (min 10 characters)"
+                aria-label="New password"
                 minLength={10}
                 required
                 className="st-input"
@@ -304,6 +306,7 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
               value={deleteConfirm}
               onChange={(e) => setDeleteConfirm(e.target.value)}
               placeholder={isGoogle ? `Type "${user.username || user.email}" to confirm` : 'Enter current password to confirm'}
+              aria-label={isGoogle ? 'Confirm username or email to delete account' : 'Current password to confirm account deletion'}
               required
               className="st-input st-input-danger"
             />

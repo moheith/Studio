@@ -27,7 +27,6 @@ type ProfilePageProps = {
   onDeleteProject?: (projectId: string) => Promise<void>
   onUpdateProjectDetails?: (projectId: string, details: { title: string; description: string; genre: string; allow_remix?: boolean }) => Promise<void>
   onDownloadZip?: (project: Game) => Promise<void> | void
-  onTrackPlay?: (username: string, slug: string) => void
   notify: (msg: string) => void
 }
 
@@ -112,6 +111,12 @@ export default function ProfilePage({
   const [projectToDelete, setProjectToDelete] = useState<Game | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [togglingId, setTogglingId] = useState<string | null>(null)
+  const [avatarBroken, setAvatarBroken] = useState(false)
+  const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(() => new Set())
+
+  useEffect(() => {
+    setAvatarBroken(false)
+  }, [user?.avatar])
 
   useEffect(() => {
     if (!openMenuId) return
@@ -354,8 +359,8 @@ export default function ProfilePage({
           <div className="pf-identity-bar">
             <div className="pf-avatar-wrap">
               <div className="pf-avatar">
-                {user?.avatar ? (
-                  <img src={user.avatar} alt={displayName} referrerPolicy="no-referrer" />
+                {user?.avatar && !avatarBroken ? (
+                  <img src={user.avatar} alt={displayName} referrerPolicy="no-referrer" onError={() => setAvatarBroken(true)} />
                 ) : (
                   <span>{(displayName[0] || 'C').toUpperCase()}</span>
                 )}
@@ -560,7 +565,14 @@ export default function ProfilePage({
                     <strong>{totalFormatted.compact}</strong>
                     <span>tokens · {turnsCount.toLocaleString()} turns</span>
                   </div>
-                  <div className="pf-token-track" role="progressbar" aria-label="Input vs output token ratio">
+                  <div
+                    className="pf-token-track"
+                    role="progressbar"
+                    aria-label="Input vs output token ratio"
+                    aria-valuenow={inputPct}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                  >
                     <div className="pf-token-in" style={{ width: `${inputPct}%` }} />
                     <div className="pf-token-out" style={{ width: `${outputPct}%` }} />
                   </div>
@@ -592,8 +604,15 @@ export default function ProfilePage({
             {topPublicGame && projectFilter !== 'private' && !searchQuery && (
               <div className="pf-spotlight-strip">
                 <div className="pf-spotlight-thumb" onClick={() => onOpen(topPublicGame)}>
-                  {topPublicGame.thumbnail ? (
-                    <img src={topPublicGame.thumbnail} alt={topPublicGame.title} />
+                  {topPublicGame.thumbnail && !brokenThumbs.has(topPublicGame.projectId || topPublicGame.id) ? (
+                    <img
+                      src={topPublicGame.thumbnail}
+                      alt={topPublicGame.title}
+                      onError={() => {
+                        const key = topPublicGame.projectId || topPublicGame.id
+                        setBrokenThumbs((prev) => new Set(prev).add(key))
+                      }}
+                    />
                   ) : (
                     <div className={`ar-art-fallback ${genreArtClass(topPublicGame.genre)}`}>
                       <div className="ar-art-grid-pattern" aria-hidden="true" />
@@ -720,8 +739,14 @@ export default function ProfilePage({
                   return (
                     <article className={`pf-card ${viewMode === 'list' ? 'is-list' : ''} ${isMenuOpen ? 'menu-active' : ''}`} key={projectId}>
                       <div className="pf-card-media" onClick={() => onOpen(project)}>
-                        {project.thumbnail ? (
-                          <img src={project.thumbnail} alt={project.title} className="pf-card-img" loading="lazy" />
+                        {project.thumbnail && !brokenThumbs.has(projectId) ? (
+                          <img
+                            src={project.thumbnail}
+                            alt={project.title}
+                            className="pf-card-img"
+                            loading="lazy"
+                            onError={() => setBrokenThumbs((prev) => new Set(prev).add(projectId))}
+                          />
                         ) : (
                           <div className={`ar-art-fallback ${genreArtClass(project.genre)}`}>
                             <div className="ar-art-grid-pattern" aria-hidden="true" />

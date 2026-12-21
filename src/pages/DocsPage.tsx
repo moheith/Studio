@@ -820,7 +820,7 @@ function renderTopicContent(
             </p>
             <ul>
               <li><strong>Length:</strong> 3 to 24 characters.</li>
-              <li><strong>Allowed Characters:</strong> Lowercase English letters, digits (0-9), and underscores (<code>_</code>), starting with a letter or digit (3–20 characters).</li>
+              <li><strong>Allowed Characters:</strong> Lowercase English letters, digits (0-9), and underscores (<code>_</code>), 3–24 characters.</li>
               <li><strong>Reserved Words:</strong> System routes like <code>admin</code>, <code>api</code>, <code>arcade</code>, <code>docs</code>, and <code>studio</code> are protected.</li>
             </ul>
             <p>

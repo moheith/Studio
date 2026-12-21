@@ -195,6 +195,7 @@ export default function LoginPage({ onBack, onRegister, onLogin, notify }: Login
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="Account email address"
+                  aria-label="Account email address for password reset"
                 />
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button type="submit" className="lp-btn lp-btn-amber lp-btn-sm" disabled={resetBusy}>
@@ -206,8 +207,8 @@ export default function LoginPage({ onBack, onRegister, onLogin, notify }: Login
             ) : (
               <form onSubmit={handleConfirmReset} className="auth-form" style={{ gap: 10 }}>
                 <strong style={{ fontSize: 13.5 }}>Enter 6-digit reset code</strong>
-                <input id="reset-code" name="reset-code" required maxLength={6} value={resetCode} onChange={(e) => setResetCode(e.target.value)} placeholder="6-digit code from email" />
-                <input id="reset-new-password" name="reset-new-password" required type="password" minLength={10} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="New password (min 10 chars)" />
+                <input id="reset-code" name="reset-code" required maxLength={6} value={resetCode} onChange={(e) => setResetCode(e.target.value)} placeholder="6-digit code from email" aria-label="6-digit password reset code" />
+                <input id="reset-new-password" name="reset-new-password" required type="password" minLength={10} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="New password (min 10 chars)" aria-label="New password" />
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button type="submit" className="lp-btn lp-btn-amber lp-btn-sm" disabled={resetBusy}>
                     {resetBusy ? 'Resetting…' : 'Set New Password'}
