@@ -89,9 +89,10 @@ export default {
     if (raw === 'robots.txt') {
       return new Response('User-agent: *\nDisallow: /\n', { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
     }
-    if (raw.startsWith('__preview/')) {
+    if (raw.startsWith('__preview/') || raw.startsWith('api/worker/private/')) {
       if (!env.PREVIEW_TOKEN_SECRET) return new Response('Private preview is not configured', {status:503, headers:securityHeaders(appOrigin)});
-      const [, uid, pid, token, ...parts] = raw.split('/');
+      const stripped = raw.startsWith('api/worker/private/') ? raw.slice('api/worker/private/'.length) : raw.slice('__preview/'.length);
+      const [uid, pid, token, ...parts] = stripped.split('/');
       const claims = await verifyPreviewToken(token || '', env.PREVIEW_TOKEN_SECRET || '');
       const path = safePath(parts.filter(Boolean).join('/') || 'index.html');
       if (!claims || !claims.uid || !claims.pid || claims.uid !== uid || claims.pid !== pid || !path) {

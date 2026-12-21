@@ -1693,3 +1693,8 @@ async def test_t3_zero_defect_redos_oom_security_and_ai_pipeline_hardening(clien
     assert "https://cdn.jsdelivr.net" in studio_csp
     assert "https://esm.sh" in studio_csp
     assert "data: blob:" in studio_csp
+
+    # 12. S3 HMAC-SHA256 session token hashing uses SESSION_SECRET (not bare unsalted SHA-256)
+    sample_tok = "sample-session-token-12345"
+    assert service._token_hash(sample_tok) != service._legacy_token_hash(sample_tok)
+    assert len(service._token_hash_candidates(sample_tok)) == 2

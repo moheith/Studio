@@ -793,8 +793,20 @@ def _fingerprint(value: str) -> str:
     return hmac.new(KEY_HMAC_SECRET.encode(), value.encode(), hashlib.sha256).hexdigest()
 
 
-def _token_hash(token: str) -> str:
+def _legacy_token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _token_hash(token: str) -> str:
+    if SESSION_SECRET:
+        return hmac.new(SESSION_SECRET.encode(), token.encode(), hashlib.sha256).hexdigest()
+    return _legacy_token_hash(token)
+
+
+def _token_hash_candidates(token: str) -> list[str]:
+    primary = _token_hash(token)
+    legacy = _legacy_token_hash(token)
+    return [primary] if primary == legacy else [primary, legacy]
 
 
 def _now() -> int:
@@ -889,7 +901,7 @@ async def current_user(request: Request) -> dict[str, Any]:
     if not token:
         raise HTTPException(401, "Sign in required")
     session = await store.collection("sessions").find_one(
-        {"token_hash": _token_hash(token), "expires_at": {"$gt": datetime.now(timezone.utc)}}
+        {"token_hash": {"$in": _token_hash_candidates(token)}, "expires_at": {"$gt": datetime.now(timezone.utc)}}
     )
     if not session:
         raise HTTPException(401, "Session expired")
@@ -1670,7 +1682,7 @@ async def me(request: Request, user: dict[str, Any] = Depends(current_user)):
 async def logout(response: Response, request: Request, user: dict[str, Any] = Depends(mutating_user)):
     token = _get_session_cookie(request)
     if token:
-        await store.collection("sessions").delete_one({"token_hash": _token_hash(token)})
+        await store.collection("sessions").delete_one({"token_hash": {"$in": _token_hash_candidates(token)}})
     _clear_session_cookies(response)
     return {"ok": True}
 
