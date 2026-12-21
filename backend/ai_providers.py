@@ -634,7 +634,10 @@ def canonical_history_to_gemini(
                     if btype == "text" and blk.get("text"):
                         parts.append({"text": str(blk["text"])})
                     elif btype == "tool_call":
-                        fc_part: dict[str, Any] = {"functionCall": {"name": blk["name"], "args": blk.get("args") or {}}}
+                        fc_obj: dict[str, Any] = {"name": blk["name"], "args": blk.get("args") or {}}
+                        if blk.get("gemini_call_id"):
+                            fc_obj["id"] = str(blk["gemini_call_id"])
+                        fc_part: dict[str, Any] = {"functionCall": fc_obj}
                         # Official Google sentinel for cross-provider/cross-model functionCall turns on Gemini 3+/4+
                         if not attached_skip_sig:
                             fc_part["thoughtSignature"] = "skip_thought_signature_validator"

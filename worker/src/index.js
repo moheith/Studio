@@ -89,6 +89,17 @@ export default {
     if (raw === 'robots.txt') {
       return new Response('User-agent: *\nDisallow: /\n', { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
     }
+    // Proxy mode (recommended with MongoDB-backed FastAPI so runtime bridge + esbuild-wasm boot loader are always injected):
+    if (env.PLAY_BACKEND_ORIGIN && env.USE_R2_STORAGE !== 'true') {
+      const upstream = new URL(url.pathname + url.search, env.PLAY_BACKEND_ORIGIN);
+      const fwdHeaders = new Headers(request.headers);
+      fwdHeaders.delete('cookie');
+      fwdHeaders.delete('authorization');
+      const resp = await fetch(upstream.toString(), { method: request.method, headers: fwdHeaders, redirect: 'manual' });
+      const outHeaders = new Headers(resp.headers);
+      outHeaders.delete('set-cookie');
+      return new Response(resp.body, { status: resp.status, headers: outHeaders });
+    }
     if (raw.startsWith('__preview/') || raw.startsWith('api/worker/private/')) {
       if (!env.PREVIEW_TOKEN_SECRET) return new Response('Private preview is not configured', {status:503, headers:securityHeaders(appOrigin)});
       const stripped = raw.startsWith('api/worker/private/') ? raw.slice('api/worker/private/'.length) : raw.slice('__preview/'.length);
@@ -100,7 +111,8 @@ export default {
       }
       return serve(env.PRIVATE_GAMES, `${claims.uid}/${claims.pid}/${path}`, path, appOrigin, false);
     }
-    const [username, slug, ...parts] = raw.split('/');
+    const pubRaw = raw.startsWith('api/games/') ? raw.slice('api/games/'.length) : raw;
+    const [username, slug, ...parts] = pubRaw.split('/');
     if (!username || !slug || reserved.has(username.toLowerCase()) || !/^[a-z0-9_]{3,24}$/.test(username) || !/^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$/.test(slug)) return new Response('Game not found', {status:404, headers:securityHeaders(appOrigin)});
     const path = safePath(parts.filter(Boolean).join('/') || 'index.html');
     if (!path) return new Response('File type not allowed', {status:404, headers:securityHeaders(appOrigin)});

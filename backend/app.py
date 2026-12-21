@@ -372,6 +372,7 @@ class MemoryCollection:
         update: dict[str, Any],
         upsert: bool = False,
         return_document: Any = None,
+        projection: dict[str, int] | None = None,
     ) -> dict[str, Any] | None:
         self._prune_expired()
         doc = next((v for v in self.data.values() if _matches(v, query)), None)
@@ -383,7 +384,8 @@ class MemoryCollection:
             self.data[doc["_id"]] = doc
         before = copy.deepcopy(doc)
         _apply_update(doc, update, self.data, self.name)
-        return copy.deepcopy(doc) if return_document == ReturnDocument.AFTER else before
+        result = copy.deepcopy(doc) if return_document == ReturnDocument.AFTER else before
+        return _apply_projection(result, projection) if (result is not None and projection) else result
 
     async def delete_one(self, query: dict[str, Any]) -> DeleteResultStub:
         self._prune_expired()
@@ -463,7 +465,7 @@ def _unset_nested(doc: dict[str, Any], key: str) -> None:
 def _apply_update(doc: dict[str, Any], update: dict[str, Any], all_docs: dict[str, dict[str, Any]], collection_name: str = "") -> None:
     updates = update.get("$set", {})
     if collection_name == "users":
-        for field in ("email_norm", "username", "api_key_fingerprint", "provider_keys.anthropic.fingerprint"):
+        for field in ("email_norm", "username", "google_id", "api_key_fingerprint", "provider_keys.anthropic.fingerprint"):
             value = updates.get(field)
             if value is None and "." in field:
                 # Also detect nested dict assignment like {"$set": {"provider_keys.anthropic": {"fingerprint": ...}}}
@@ -1220,6 +1222,7 @@ class MaxBodySizeMiddleware:
 
         seen_bytes = 0
         too_large = False
+        response_started = False
 
         async def guarded_receive() -> dict[str, Any]:
             nonlocal seen_bytes, too_large
@@ -1232,12 +1235,22 @@ class MaxBodySizeMiddleware:
                     raise _PayloadTooLargeError()
             return message
 
-        try:
-            await self.app_asgi(scope, guarded_receive, send)
-        except _PayloadTooLargeError:
+        async def guarded_send(message: dict[str, Any]) -> None:
+            nonlocal response_started
+            # If FastAPI caught _PayloadTooLargeError internally and tried to reply 400, suppress it so we send clean 413
             if too_large:
-                resp = JSONResponse(status_code=413, content={"error": {"message": "Request payload is too large"}})
-                await resp(scope, receive, send)
+                return
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app_asgi(scope, guarded_receive, guarded_send)
+        except _PayloadTooLargeError:
+            pass
+        if too_large and not response_started:
+            resp = JSONResponse(status_code=413, content={"error": {"message": "Request payload is too large"}})
+            await resp(scope, receive, send)
 
 
 class _PayloadTooLargeError(Exception):
@@ -2884,7 +2897,10 @@ def _check_optional_user_csrf(request: Request, user: dict[str, Any] | None) -> 
 async def report_public_game(username: str, slug: str, body: ReportBody, request: Request, user: dict[str, Any] | None = Depends(optional_user)):
     _check_optional_user_csrf(request, user)
     await rate_limit("report-ip", client_ip(request), 5, window=600)
-    project = await store.collection("projects").find_one({"username": username.lstrip("@").lower(), "slug": slug.lower(), "visibility": "public"})
+    project = await store.collection("projects").find_one(
+        {"username": username.lstrip("@").lower(), "slug": slug.lower(), "visibility": "public"},
+        {"id": 1, "username": 1, "slug": 1},
+    )
     if not project:
         raise HTTPException(404, "Game not found")
     report = {
@@ -3991,12 +4007,15 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                                 call_output_tokens = int(u.get("output_tokens") or call_output_tokens)
                                                 call_total_tokens = call_input_tokens + call_output_tokens
                                     # Flush any partially open text blocks if stream closed early (e.g. MAX_TOKENS)
+                                    has_unclosed_tool = False
                                     for _, blk in sorted(active_blocks.items()):
-                                        if blk.get("type") == "text" and blk.get("text"):
+                                        if blk.get("type") == "tool_use":
+                                            has_unclosed_tool = True
+                                        elif blk.get("type") == "text" and blk.get("text"):
                                             raw_assistant_parts.append({"type": "text", "text": blk["text"]})
                                             canonical_assistant_blocks.append({"type": "text", "text": blk["text"]})
-                                    if not saw_message_stop and not failed_reason and not turn_interrupted_by_tokens and not tool_calls and not call_text_generated:
-                                        failed_reason = "Anthropic stream closed unexpectedly before producing a response"
+                                    if not saw_message_stop and not failed_reason and not turn_interrupted_by_tokens and (has_unclosed_tool or (not tool_calls and not call_text_generated)):
+                                        failed_reason = "Anthropic stream closed unexpectedly mid-tool call" if has_unclosed_tool else "Anthropic stream closed unexpectedly before producing a response"
                         except httpx.TimeoutException:
                             failed_reason = "Anthropic upstream request timed out"
                         except Exception as exc:
@@ -4078,7 +4097,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                             fin = str(candidate.get("finishReason") or "").upper()
                                             if fin == "MAX_TOKENS":
                                                 turn_interrupted_by_tokens = True
-                                            elif fin in {"SAFETY", "RECITATION", "MALFORMED_FUNCTION_CALL", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"} and not tool_calls and not call_text_generated:
+                                            elif fin == "MALFORMED_FUNCTION_CALL" or (fin in {"SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"} and not tool_calls):
                                                 failed_reason = f"Model stopped with finishReason={fin}"
                                             if candidate.get("groundingMetadata"):
                                                 gm = candidate["groundingMetadata"]
@@ -4136,7 +4155,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                                     fc_idx += 1
                                                     fc_name = str(fc.get("name") or "")
                                                     fc_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
-                                                    canonical_assistant_blocks.append({"type": "tool_call", "id": fc_id, "name": fc_name, "args": fc_args})
+                                                    canonical_assistant_blocks.append({"type": "tool_call", "id": fc_id, "gemini_call_id": orig_fc_id, "name": fc_name, "args": fc_args})
                                                     tool_calls.append({"id": fc_id, "gemini_call_id": orig_fc_id, "name": fc_name, "args": fc_args})
                         except httpx.TimeoutException:
                             failed_reason = "Upstream model request timed out"
@@ -4281,6 +4300,10 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                             "update_project_metadata",
                             "capture_cover_snapshot",
                             "evaluate_in_preview",
+                            "send_game_input",
+                            "set_game_device",
+                            "stop_game_playtest",
+                            "request_reload",
                         }
                         if tc.get("_parse_error"):
                             tool_result_blocks.append({

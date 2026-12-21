@@ -33,4 +33,4 @@ COPY --from=frontend-build --chown=yulya:yulya /workspace/dist ./dist
 
 USER yulya
 EXPOSE 10000
-CMD ["sh", "-c", "uvicorn backend.app:app --host 0.0.0.0 --port ${PORT:-10000} --proxy-headers --forwarded-allow-ips='*'"]
+CMD ["sh", "-c", "uvicorn backend.app:app --host 0.0.0.0 --port ${PORT:-10000}"]

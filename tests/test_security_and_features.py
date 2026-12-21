@@ -1698,3 +1698,68 @@ async def test_t3_zero_defect_redos_oom_security_and_ai_pipeline_hardening(clien
     sample_tok = "sample-session-token-12345"
     assert service._token_hash(sample_tok) != service._legacy_token_hash(sample_tok)
     assert len(service._token_hash_candidates(sample_tok)) == 2
+
+    # 13. S0 #1: TRUST_CLOUDFLARE=true MUST reject spoofed leftmost CF IP in XFF + spoofed CF-Connecting-IP
+    import os
+    from starlette.requests import Request as StarletteRequest
+    from backend.security import client_ip
+    prev_trust_cf = os.environ.get("TRUST_CLOUDFLARE")
+    try:
+        os.environ["TRUST_CLOUDFLARE"] = "true"
+        spoof_req = StarletteRequest({
+            "type": "http", "method": "GET", "path": "/",
+            "headers": [
+                (b"x-forwarded-for", b"104.16.0.1, 198.51.100.5"),
+                (b"cf-connecting-ip", b"198.51.100.77"),
+            ],
+            "client": ("104.16.0.1", 12345),
+        })
+        # Even if client.host was polluted to a CF IP, rightmost XFF hop 198.51.100.5 is NOT Cloudflare -> ignore CF-Connecting-IP!
+        assert client_ip(spoof_req) == "198.51.100.5"
+        real_cf_req = StarletteRequest({
+            "type": "http", "method": "GET", "path": "/",
+            "headers": [
+                (b"x-forwarded-for", b"203.0.113.9, 104.16.0.1"),
+                (b"cf-connecting-ip", b"203.0.113.9"),
+            ],
+            "client": ("10.0.0.2", 12345),
+        })
+        assert client_ip(real_cf_req) == "203.0.113.9"
+    finally:
+        if prev_trust_cf is None:
+            os.environ.pop("TRUST_CLOUDFLARE", None)
+        else:
+            os.environ["TRUST_CLOUDFLARE"] = prev_trust_cf
+
+    # 14. S1 #6: Cross-model Gemini failover pairs functionCall.id with functionResponse.id
+    cross_gem_hist = [
+        {"role": "user", "blocks": [{"type": "text", "text": "Read file"}]},
+        {
+            "role": "assistant",
+            "provider": "gemini",
+            "model": "gemini-2.5-flash",
+            "blocks": [{"type": "tool_call", "id": "gc_99", "gemini_call_id": "gc_99", "name": "read_file", "args": {"path": "app.js"}}],
+        },
+        {
+            "role": "user",
+            "blocks": [{"type": "tool_result", "id": "gc_99", "gemini_call_id": "gc_99", "name": "read_file", "result": {"ok": True}}],
+        },
+    ]
+    gem_migrated = canonical_history_to_gemini(cross_gem_hist, active_model="gemini-3.8-flash")
+    assert gem_migrated[1]["parts"][0]["functionCall"].get("id") == "gc_99"
+    assert gem_migrated[2]["parts"][0]["functionResponse"].get("id") == "gc_99"
+
+    # 15. S2 #10: Chunked (no Content-Length) >1 MiB body returns clean HTTP 413 (NOT swallowed 400!)
+    async def _chunked_big():
+        yield b'{"email":"a@b.com","password":"'
+        for _ in range(12):
+            yield b"x" * 100_000
+        yield b'"}'
+
+    chunked_res = await app_client.post(
+        "/api/auth/login",
+        content=_chunked_big(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert chunked_res.status_code == 413
+    assert "error" in chunked_res.json()

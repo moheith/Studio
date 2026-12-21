@@ -162,9 +162,9 @@ def client_ip(request: Request) -> str:
     xff_edge = _valid_ip(parts[-hops] if len(parts) >= hops else (parts[0] if parts else "")) if parts else None
 
     if os.getenv("TRUST_CLOUDFLARE", "").strip().lower() in {"1", "true", "yes"}:
-        # Only trust CF-Connecting-IP when the immediate proxy peer (Render's rightmost XFF hop or socket peer) is a verified Cloudflare CIDR
+        # Only trust CF-Connecting-IP when the actual connecting proxy hop (rightmost XFF hop from Render LB, or socket peer if no XFF) is a verified Cloudflare CIDR
         connecting_proxy = _valid_ip(parts[-1]) if parts else direct_peer
-        if _is_cloudflare_ip(connecting_proxy) or _is_cloudflare_ip(direct_peer):
+        if _is_cloudflare_ip(connecting_proxy):
             cf_ip = _valid_ip(request.headers.get("cf-connecting-ip") or "")
             if cf_ip:
                 return cf_ip
@@ -932,10 +932,13 @@ def build_sandbox_bridge_html(
             "          }\n"
             "          return { path: mapped, external: true };\n"
             "        });\n"
-            "        build.onLoad({ filter: /.*/, namespace: 'yv' }, async (args) => ({\n"
-            "          contents: await fetchSrc(args.path),\n"
-            "          loader: loaderFor(args.path),\n"
-            "        }));\n"
+            "        build.onLoad({ filter: /.*/, namespace: 'yv' }, async (args) => {\n"
+            "          if (/\\.(png|jpe?g|webp|gif|ico|mp3|wav|ogg|m4a|mp4|webm|woff2?|ttf|otf|glb|gltf)$/i.test(args.path)) {\n"
+            "            const absUrl = new URL(args.path, document.baseURI).href;\n"
+            "            return { contents: 'export default ' + JSON.stringify(absUrl) + ';', loader: 'js' };\n"
+            "          }\n"
+            "          return { contents: await fetchSrc(args.path), loader: loaderFor(args.path) };\n"
+            "        });\n"
             "      },\n"
             "    };\n"
             "    const res = await esbuild.build({ entryPoints: [ENTRY], bundle: true, format: 'esm', jsx: 'automatic', target: ['es2020'], write: false, plugins: [vfsPlugin] });\n"
