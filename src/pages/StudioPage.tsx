@@ -527,7 +527,7 @@ export default function StudioPage(p: StudioProps) {
   const pendingAiEvalIdsRef = useRef<Set<string>>(new Set())
   const esbuildCompilingRef = useRef(false)
   const isCompileErrorDocRef = useRef(false)
-  const esbuildWasErrorRef = useRef(false)
+  const esbuildLastErrorRef = useRef('')
   const dragCleanupRef = useRef<(() => void) | null>(null)
   const propsRef = useRef(p)
   propsRef.current = p
@@ -724,7 +724,7 @@ export default function StudioPage(p: StudioProps) {
     setEsbuildStatus('')
     esbuildCompilingRef.current = false
     isCompileErrorDocRef.current = false
-    esbuildWasErrorRef.current = false
+    esbuildLastErrorRef.current = ''
   }, [p.currentProjectId])
 
   // Reset preview loading state on project/url/key/srcDoc changes WITHOUT clearing compile errors or remoteRetryRef
@@ -873,7 +873,7 @@ export default function StudioPage(p: StudioProps) {
     if (!projectNeedsTranspile(p.code)) {
       esbuildCompilingRef.current = false
       isCompileErrorDocRef.current = false
-      esbuildWasErrorRef.current = false
+      esbuildLastErrorRef.current = ''
       setCompiledSrcDoc(null)
       setEsbuildStatus('')
       return
@@ -889,22 +889,25 @@ export default function StudioPage(p: StudioProps) {
           previewBridgeReadyRef.current = false
           if (res.ok) {
             isCompileErrorDocRef.current = false
-            esbuildWasErrorRef.current = false
+            esbuildLastErrorRef.current = ''
             setCompiledSrcDoc(res.html)
             setPreviewCrashError(null)
             setEsbuildStatus(`esbuild ${res.buildMs}ms`)
           } else {
-            const firstErr = !esbuildWasErrorRef.current
-            esbuildWasErrorRef.current = true
+            const wasClean = esbuildLastErrorRef.current === ''
+            const isNewErr = res.error !== esbuildLastErrorRef.current
+            esbuildLastErrorRef.current = res.error
             isCompileErrorDocRef.current = true
             setEsbuildStatus('Build error')
             setPreviewCrashError(res.error)
             setCompiledSrcDoc(buildCompileErrorHtml(res.error, window.location.origin))
-            if (firstErr) {
+            if (isNewErr) {
               setTermHistory((prev) => [
                 ...prev,
                 { id: nextTermId('esbuild'), type: 'error', text: `[esbuild-wasm] ${res.error}`, time: new Date().toLocaleTimeString() },
               ])
+            }
+            if (wasClean) {
               p.setTerminalOpen(true)
             }
           }

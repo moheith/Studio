@@ -2655,10 +2655,13 @@ async def test_fifth_pass_t3_concurrency_sdk_delete_race_and_cache_busting(clien
             "created_at": 1,
         })
     sr = await app_client2.post(f"/api/games/pass5dev/{slug}/scores", json={"score": 999, "player_name": "Champion"})
-    assert sr.status_code == 200 and sr.json()["entry"]["score"] == 999
+    assert sr.status_code == 200 and sr.json()["saved"] is True and sr.json()["entry"]["score"] == 999
+    assert await scores_col.count_documents({"project_id": pid}) == 100
+    sr_low = await app_client2.post(f"/api/games/pass5dev/{slug}/scores", json={"score": -10, "player_name": "LowGuest"})
+    assert sr_low.status_code == 200 and sr_low.json()["saved"] is False and sr_low.json()["reason"] == "below_top_100"
     assert await scores_col.count_documents({"project_id": pid}) == 100
 
-    # 7. _ACTIVE_USER_STREAMS synchronous reservation blocks concurrent 3rd stream
+    # 7. _ACTIVE_USER_STREAMS synchronous reservation blocks concurrent 3rd stream & releases slot on setup error
     uid = auth["user"]["id"]
     service._ACTIVE_USER_STREAMS[uid] = 2
     try:
@@ -2670,6 +2673,13 @@ async def test_fifth_pass_t3_concurrency_sdk_delete_race_and_cache_busting(clien
         assert cap_res.status_code == 429
     finally:
         service._ACTIVE_USER_STREAMS.pop(uid, None)
+    bad_stream = await app_client.post(
+        f"/api/projects/{pid}/ai/stream",
+        headers=auth["headers"],
+        json={"prompt": "hi", "model": ""},
+    )
+    assert bad_stream.status_code == 400
+    assert uid not in service._ACTIVE_USER_STREAMS
 
     # 8. Delete project -> persist_project_file MUST reject orphaned write with 404
     stale_proj = await service.store.collection("projects").find_one({"id": pid})

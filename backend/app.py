@@ -38,6 +38,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from pydantic import BaseModel, Field, field_validator
 from pymongo import AsyncMongoClient, ReturnDocument
 from pymongo.errors import DuplicateKeyError
+from starlette.background import BackgroundTask
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from backend.ai_tools import (
@@ -3170,11 +3171,16 @@ async def submit_game_score(username: str, slug: str, body: ScoreBody, request: 
     await store.collection("game_scores").insert_one(entry)
     # Keep top 100 leaderboard entries per project so repeated anonymous submissions cannot flood DB storage
     all_rows = await store.collection("game_scores").find({"project_id": project["id"]}, {"id": 1, "score": 1}).sort("score", -1).limit(200).to_list(200)
+    pruned_self = False
     if len(all_rows) > 100:
         stale_ids = [r["id"] for r in all_rows[100:] if r.get("id")]
         if stale_ids:
+            pruned_self = entry["id"] in stale_ids
             await store.collection("game_scores").delete_many({"project_id": project["id"], "id": {"$in": stale_ids}})
-    return {"saved": True, "entry": {k: v for k, v in entry.items() if k not in {"_id", "user_id"}}, "personal_best": True}
+    entry_out = {k: v for k, v in entry.items() if k not in {"_id", "user_id"}}
+    if pruned_self:
+        return {"saved": False, "reason": "below_top_100", "entry": entry_out, "personal_best": False}
+    return {"saved": True, "entry": entry_out, "personal_best": True}
 
 
 # --------------------------------------------------------------------------- Preview Tokens & Conversations
@@ -5884,7 +5890,12 @@ async def _ai_stream_impl(project: dict[str, Any], body: ChatBody, user: dict[st
                 except BaseException:
                     pass
 
-    return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+        background=BackgroundTask(_release_stream_slot),
+    )
 
 
 # --------------------------------------------------------------------------- Sandboxed Game & Preview Serving (PLAY_ORIGIN)

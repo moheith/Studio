@@ -686,9 +686,12 @@ export default function App() {
     try {
       let answer = ''
       let anyFileMutated = false
+      const aiMutatedPaths = new Set<string>()
       const toolsUsed: Array<{ name: string; path: string }> = []
       const syncChangedFiles = async (paths: string[], deleted: string[]) => {
         if (!activePid || currentProjectIdRef.current !== activePid) return
+        for (const pth of paths) aiMutatedPaths.add(pth)
+        for (const dp of deleted) aiMutatedPaths.add(dp)
         if (deleted.length > 0) {
           const delSet = new Set(deleted)
           for (const dp of delSet) {
@@ -731,6 +734,7 @@ export default function App() {
             for (const pth of paths) {
               if (next.delete(pth)) changed = true
             }
+            if (changed && next.size === 0) setSaveState('Saved')
             return changed ? next : prev
           })
           const fetchedUpdates: Record<string, string> = {}
@@ -921,7 +925,17 @@ export default function App() {
         setChatMessages(prev => prev.map(m => (m.id === aiMsgId && m.text === 'Thinking…') ? { ...m, text: fallbackReply, tools: [...toolsUsed] } : m))
       }
       if (anyFileMutated && currentProjectIdRef.current === activePid) {
-        clearAllSaveTimers()
+        // Only cancel autosave timers and overwrite files the AI actually mutated, preserving concurrent manual edits to other files
+        for (const pth of aiMutatedPaths) {
+          const tid = saveTimersRef.current.get(pth)
+          if (tid) {
+            window.clearTimeout(tid)
+            saveTimersRef.current.delete(pth)
+          }
+        }
+        const preservedDirty = new Set(
+          Array.from(dirtyFilesRef.current).filter((pth) => !aiMutatedPaths.has(pth))
+        )
         try {
           const bundle = await api<{
             files: Array<{ path: string; etag?: string; content?: string | null }>
@@ -930,15 +944,20 @@ export default function App() {
           const nextCode: Record<string, string> = {}
           for (const f of bundle.files) {
             if (f.etag) seedFileEtag(activePid, f.path, f.etag)
-            if (typeof f.content === 'string') {
+            if (preservedDirty.has(f.path) && codeRef.current[f.path] !== undefined) {
+              nextCode[f.path] = codeRef.current[f.path]
+            } else if (typeof f.content === 'string') {
               nextCode[f.path] = f.content
             } else if (TEXT_FILE_EXT_RE.test(f.path) && codeRef.current[f.path] !== undefined) {
               nextCode[f.path] = codeRef.current[f.path]
             }
           }
+          for (const pth of preservedDirty) {
+            if (!(pth in nextCode) && codeRef.current[pth] !== undefined) nextCode[pth] = codeRef.current[pth]
+          }
           setCode(nextCode)
-          setDirtyFiles(new Set())
-          setSaveState('Saved')
+          setDirtyFiles(preservedDirty)
+          setSaveState(preservedDirty.size === 0 ? 'Saved' : 'Unsaved')
           setTree(bundle.files.map(file => ({
             name: file.path,
             kind: 'file',
@@ -958,11 +977,13 @@ export default function App() {
             if (codeRef.current[f.path] !== undefined) nextCode[f.path] = codeRef.current[f.path]
           }
           for (const item of fetched) {
-            if (item) nextCode[item.path] = item.content
+            if (item && !(preservedDirty.has(item.path) && codeRef.current[item.path] !== undefined)) {
+              nextCode[item.path] = item.content
+            }
           }
           setCode(nextCode)
-          setDirtyFiles(new Set())
-          setSaveState('Saved')
+          setDirtyFiles(preservedDirty)
+          setSaveState(preservedDirty.size === 0 ? 'Saved' : 'Unsaved')
           setTree(current.files.map(file => ({
             name: file.path,
             kind: 'file',

@@ -106,10 +106,10 @@ export default function PlayGamePage({
     return () => { alive = false }
   }, [username, slug])
 
-  // Listen strictly to verified PLAY_ORIGIN iframe for YulyaSDK.submitScore (throttled & deduped)
-  const lastScoreSubmitRef = useRef<{ at: number; score: number }>({ at: 0, score: -Infinity })
+  // Listen strictly to verified PLAY_ORIGIN iframe for YulyaSDK.submitScore (throttled per player, rollback on network failure)
+  const lastScoreSubmitRef = useRef<Map<string, { at: number; score: number }>>(new Map())
   useEffect(() => {
-    lastScoreSubmitRef.current = { at: 0, score: -Infinity }
+    lastScoreSubmitRef.current.clear()
   }, [username, slug])
 
   useEffect(() => {
@@ -120,11 +120,6 @@ export default function PlayGamePage({
       const data = event.data
       if (!data || typeof data !== 'object') return
       if (data.type === 'yulya:submit-score' && typeof data.score === 'number' && Number.isFinite(data.score)) {
-        const now = Date.now()
-        const prev = lastScoreSubmitRef.current
-        if (now - prev.at < 2000 && data.score <= prev.score) return
-        if (data.score <= prev.score && prev.at > 0) return
-        lastScoreSubmitRef.current = { at: now, score: data.score }
         const rawMeta = data.meta
         const metaPlayer =
           typeof rawMeta === 'string'
@@ -133,20 +128,34 @@ export default function PlayGamePage({
               ? String((rawMeta as Record<string, unknown>).player_name || (rawMeta as Record<string, unknown>).playerName || '').trim().slice(0, 24)
               : ''
         const playerLabel = user?.username || metaPlayer || undefined
+        const playerKey = (playerLabel || '__guest__').toLowerCase()
+        const now = Date.now()
+        const prev = lastScoreSubmitRef.current.get(playerKey)
+        if (prev) {
+          if (now - prev.at < 2000 && data.score <= prev.score) return
+          if (user && data.score <= prev.score) return
+        }
+        const attempt = { at: now, score: data.score }
+        lastScoreSubmitRef.current.set(playerKey, attempt)
         submitGameScore(username, slug, data.score, playerLabel)
           .then((res) => {
             if (res.entry) {
-              setScores((curr) => {
-                const entry = res.entry!
-                const next = [...curr.filter((r) => r.id !== entry.id), entry]
-                return next.sort((a, b) => b.score - a.score).slice(0, 20)
-              })
               if (res.saved !== false) {
+                setScores((curr) => {
+                  const entry = res.entry!
+                  const next = [...curr.filter((r) => r.id !== entry.id), entry]
+                  return next.sort((a, b) => b.score - a.score).slice(0, 20)
+                })
                 notify(`Score ${res.entry.score} posted to leaderboard!`)
               }
             }
           })
-          .catch(() => {})
+          .catch(() => {
+            if (lastScoreSubmitRef.current.get(playerKey) === attempt) {
+              if (prev) lastScoreSubmitRef.current.set(playerKey, prev)
+              else lastScoreSubmitRef.current.delete(playerKey)
+            }
+          })
       }
     }
     window.addEventListener('message', onMessage)
