@@ -11707,16 +11707,28 @@ html, body {
   .docs-topbar-left {
     gap: 8px !important;
     min-width: 0;
-    flex-shrink: 0;
+    overflow: hidden;
+  }
+  .docs-brand {
+    min-width: 0;
+    overflow: hidden;
+    gap: 6px;
   }
   .docs-nav-back-btn {
     padding: 5px 7px !important;
+    flex-shrink: 0;
   }
   .docs-nav-back-btn span {
     display: none;
   }
   .docs-brand-text {
     font-size: 14px !important;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .docs-badge {
+    display: none;
   }
   .docs-search-bar {
     flex: 1 1 0 !important;
@@ -13910,6 +13922,9 @@ html, body {
 }
 
 @media (max-width: 640px) {
+  .hide-mobile {
+    display: none !important;
+  }
   .legal-topbar {
     padding: 0 12px !important;
     gap: 8px !important;
@@ -13917,10 +13932,37 @@ html, body {
   .legal-topbar-left {
     gap: 8px !important;
     min-width: 0;
+    overflow: hidden;
+  }
+  .legal-brand {
+    min-width: 0;
+    overflow: hidden;
+    gap: 6px;
+  }
+  .legal-brand .brand-text {
+    font-size: 14.5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .legal-pill {
+    display: none;
+  }
+  .legal-nav-back-btn {
+    padding: 6px 8px !important;
+    flex-shrink: 0;
   }
   .legal-topbar-right {
     gap: 6px !important;
     flex-shrink: 0;
+  }
+  .legal-action-btn {
+    padding: 7px 9px !important;
+  }
+  .legal-topbar .button-small {
+    padding: 7px 10px !important;
+    font-size: 12px !important;
+    white-space: nowrap;
   }
   .legal-topbar .button span,
   .legal-back-btn span,
@@ -18639,7 +18681,8 @@ html, body {
 }
 
 .docs-badge,
-.legal-badge {
+.legal-badge,
+.legal-pill {
   background: rgba(245, 158, 66, 0.14) !important;
   border-color: rgba(245, 158, 66, 0.32) !important;
   color: #ffd188 !important;
