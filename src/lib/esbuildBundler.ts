@@ -196,7 +196,8 @@ function buildSrcdocBridgeScript(parentOrigin: string, assetBaseUrl?: string): s
     submitScore: function(score, meta) {
       var n = Number(score);
       if (!isFinite(n)) return;
-      postToHost({ type: 'yulya:submit-score', score: n, meta: meta || {} });
+      var normMeta = typeof meta === 'string' ? { player_name: meta.slice(0, 24) } : (meta && typeof meta === 'object' ? meta : {});
+      postToHost({ type: 'yulya:submit-score', score: n, meta: normMeta });
     }
   };
   try {
@@ -669,7 +670,7 @@ export async function bundleProjectToHtml(files: Record<string, string>, parentO
       if (!hrefM) return full
       const cleanHref = normAsset(hrefM[1])
       if (cleanHref in files) {
-        const inlineCss = files[cleanHref].replace(/<\/style>/gi, '<\\/style>')
+        const inlineCss = rewriteRelativeAssetsInCss(files[cleanHref].replace(/<\/style>/gi, '<\\/style>'), assetBaseUrl)
         return `<style>\n${inlineCss}\n</style>`
       }
       return full
@@ -682,6 +683,8 @@ export async function bundleProjectToHtml(files: Record<string, string>, parentO
       outHtml = outHtml.replace(/<head(?:\s[^<>]*)?>/i, (m) => `${m}\n${headPayload}`)
     } else if (/<\/head>/i.test(outHtml)) {
       outHtml = outHtml.replace(/<\/head>/i, (m) => `${headPayload}${m}`)
+    } else if (/^\s*<!doctype\b[^<>]*>/i.test(outHtml)) {
+      outHtml = outHtml.replace(/^\s*<!doctype\b[^<>]*>/i, (m) => `${m}\n${headPayload}`)
     } else {
       outHtml = `${headPayload}${outHtml}`
     }
@@ -717,7 +720,7 @@ export function buildLocalPreviewFallbackHtml(files: Record<string, string>, par
     if (!hrefM) return full
     const key = norm(hrefM[1])
     if (key in files) {
-      const safeStyle = files[key].replace(/<\/style>/gi, '<\\/style>')
+      const safeStyle = rewriteRelativeAssetsInCss(files[key].replace(/<\/style>/gi, '<\\/style>'), assetBaseUrl)
       return `<style>\n${safeStyle}\n</style>`
     }
     return full
@@ -736,6 +739,8 @@ export function buildLocalPreviewFallbackHtml(files: Record<string, string>, par
   const bridgeTag = buildSrcdocBridgeScript(parentOrigin || (typeof window !== 'undefined' ? window.location.origin : '*'), assetBaseUrl)
   if (/<head(?:\s[^<>]*)?>/i.test(html)) {
     html = html.replace(/<head(?:\s[^<>]*)?>/i, (m) => `${m}\n${bridgeTag}`)
+  } else if (/^\s*<!doctype\b[^<>]*>/i.test(html)) {
+    html = html.replace(/^\s*<!doctype\b[^<>]*>/i, (m) => `${m}\n${bridgeTag}`)
   } else {
     html = `${bridgeTag}\n${html}`
   }

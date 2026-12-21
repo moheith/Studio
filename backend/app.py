@@ -394,9 +394,14 @@ class MemoryCollection:
         upsert: bool = False,
         return_document: Any = None,
         projection: dict[str, int] | None = None,
+        sort: list[tuple[str, int]] | None = None,
     ) -> dict[str, Any] | None:
         self._prune_expired()
-        doc = next((v for v in self.data.values() if _matches(v, query)), None)
+        matches = [v for v in self.data.values() if _matches(v, query)]
+        if sort and len(matches) > 1:
+            for k, d in reversed(sort):
+                matches.sort(key=lambda x: MemoryCursor._sort_key(x, k), reverse=d < 0)
+        doc = matches[0] if matches else None
         if doc is None and not upsert:
             return None
         if doc is None and upsert:
@@ -719,6 +724,8 @@ async def persist_project_file(
     if len(content) > MAX_SINGLE_FILE_BYTES:
         raise HTTPException(413, "Maximum file size is 5 MiB")
     async with _project_file_lock(project_id):
+        if not await store.collection("projects").find_one({"id": project_id}, {"id": 1}):
+            raise HTTPException(404, "Project not found or was deleted")
         existing = await store.collection("files").find_one({"project_id": project_id, "path": path})
         if require_new and existing:
             raise HTTPException(409, f"File '{path}' already exists; use edit_file or write_file to update it.")
@@ -758,6 +765,8 @@ async def remove_project_file(
 ) -> None:
     project_id = project["id"]
     async with _project_file_lock(project_id):
+        if not await store.collection("projects").find_one({"id": project_id}, {"id": 1}):
+            raise HTTPException(404, "Project not found or was deleted")
         existing = await store.collection("files").find_one({"project_id": project_id, "path": path})
         if enforce_etag and (existing or {}).get("etag") != expected_etag:
             raise HTTPException(409, "This file changed while the edit was in progress. Reload before saving.")
@@ -881,13 +890,14 @@ def _serialize_project(p: dict[str, Any], include_owner: bool = False) -> dict[s
     out = {k: v for k, v in p.items() if k not in {"_id", "thumbnail"} and (include_owner or k != "owner_id")}
     has_thumb = bool(p.get("has_thumbnail")) if "has_thumbnail" in p else bool(p.get("thumbnail"))
     out["has_thumbnail"] = has_thumb
-    out["thumbnail_url"] = f"/api/projects/{p['id']}/thumbnail?v={p.get('updated_at', 0)}" if has_thumb else None
+    thumb_v = p.get("thumb_v") or p.get("updated_at", 0)
+    out["thumbnail_url"] = f"/api/projects/{p['id']}/thumbnail?v={thumb_v}" if has_thumb else None
     # Keep thumbnail key pointing to cached URL for frontend compatibility without 500 KB inline base64
     out["thumbnail"] = out["thumbnail_url"]
     out["allow_remix"] = bool(p.get("allow_remix", False))
     out["likes_count"] = int(p.get("likes_count", 0))
     if p.get("visibility") == "public" and p.get("username") and p.get("slug"):
-        out["play_url"] = f"{PLAY_ORIGIN}/{p['username']}/{p['slug']}/"
+        out["play_url"] = f"{PLAY_ORIGIN}/api/games/{p['username']}/{p['slug']}/index.html"
         out["share_url"] = f"{APP_ORIGIN}/{p['username']}/{p['slug']}"
     return out
 
@@ -1405,16 +1415,20 @@ async def register(body: RegisterBody, request: Request):
         raise HTTPException(409, "An account already exists for this email")
     code = f"{secrets.randbelow(1_000_000):06d}"
     salt = secrets.token_hex(12)
-    await store.collection("email_codes").delete_many({"email_norm": email})
-    await store.collection("email_codes").insert_one(
+    await store.collection("email_codes").update_one(
+        {"email_norm": email},
         {
-            "email_norm": email,
-            "password_hash": await _hash_password(body.password),
-            "code_hash": hashlib.sha256((salt + code).encode()).hexdigest(),
-            "salt": salt,
-            "expires_at": _expires(600),
-            "attempts": 0,
-        }
+            "$set": {
+                "email_norm": email,
+                "password_hash": await _hash_password(body.password),
+                "code_hash": hashlib.sha256((salt + code).encode()).hexdigest(),
+                "salt": salt,
+                "expires_at": _expires(600),
+                "attempts": 0,
+                "issued_at": time.time(),
+            }
+        },
+        upsert=True,
     )
     sent = await send_email_via_resend(
         email,
@@ -1443,6 +1457,7 @@ async def verify_email(body: VerifyBody, response: Response, request: Request):
         {"email_norm": email, "expires_at": {"$gt": datetime.now(timezone.utc)}, "attempts": {"$lt": 5}},
         {"$inc": {"attempts": 1}},
         return_document=ReturnDocument.AFTER,
+        sort=[("issued_at", -1)],
     )
     if not pending or not hmac.compare_digest(pending["code_hash"], hashlib.sha256((pending["salt"] + body.code).encode()).hexdigest()):
         raise HTTPException(400, "Verification code is invalid or expired")
@@ -1558,16 +1573,20 @@ async def forgot_password(body: ForgotPasswordBody, request: Request):
     if user and user.get("password_hash"):
         code = f"{secrets.randbelow(1_000_000):06d}"
         salt = secrets.token_hex(12)
-        await store.collection("password_resets").delete_many({"email_norm": email})
-        await store.collection("password_resets").insert_one(
+        await store.collection("password_resets").update_one(
+            {"email_norm": email},
             {
-                "email_norm": email,
-                "user_id": user["id"],
-                "code_hash": hashlib.sha256((salt + code).encode()).hexdigest(),
-                "salt": salt,
-                "expires_at": _expires(900),
-                "attempts": 0,
-            }
+                "$set": {
+                    "email_norm": email,
+                    "user_id": user["id"],
+                    "code_hash": hashlib.sha256((salt + code).encode()).hexdigest(),
+                    "salt": salt,
+                    "expires_at": _expires(900),
+                    "attempts": 0,
+                    "issued_at": time.time(),
+                }
+            },
+            upsert=True,
         )
         sent = await send_email_via_resend(
             email,
@@ -1592,6 +1611,7 @@ async def reset_password(body: ResetPasswordBody, request: Request):
         {"email_norm": email, "expires_at": {"$gt": datetime.now(timezone.utc)}, "attempts": {"$lt": 5}},
         {"$inc": {"attempts": 1}},
         return_document=ReturnDocument.AFTER,
+        sort=[("issued_at", -1)],
     )
     if not pending or not hmac.compare_digest(pending["code_hash"], hashlib.sha256((pending["salt"] + body.code).encode()).hexdigest()):
         raise HTTPException(400, "Reset code is invalid or expired")
@@ -1616,6 +1636,10 @@ async def change_password(body: ChangePasswordBody, request: Request, user: dict
         {"id": user["id"]},
         {"$set": {"password_hash": await _hash_password(body.new_password), "updated_at": _now()}},
     )
+    # Invalidate any previously issued password reset codes so a leaked code cannot revert the new password
+    if user.get("email_norm"):
+        await store.collection("password_resets").delete_many({"email_norm": user["email_norm"]})
+    await store.collection("password_resets").delete_many({"user_id": user["id"]})
     if body.revoke_other_sessions:
         await store.collection("sessions").delete_many({"user_id": user["id"], "token_hash": {"$ne": request.state.token_hash}})
     return {"ok": True, "message": "Password updated."}
@@ -1660,33 +1684,46 @@ async def delete_account(body: DeleteAccountBody, response: Response, user: dict
             raise HTTPException(400, "Type your exact username to confirm permanent deletion")
 
     uid = user["id"]
-    user_projects = await store.collection("projects").find({"owner_id": uid}, _NO_THUMB_PROJ).to_list(200)
-    for proj in user_projects:
-        pid = proj["id"]
-        try:
-            pfiles = await file_index(pid)
-            await asyncio.to_thread(files_store.delete_project, proj, pfiles)
-        except Exception:
-            pass
-        await store.collection("files").delete_many({"project_id": pid})
-        await store.collection("conversations").delete_many({"project_id": pid})
-        await store.collection("conversation_turns").delete_many({"project_id": pid})
-        await store.collection("game_likes").delete_many({"project_id": pid})
-        await store.collection("game_comments").delete_many({"project_id": pid})
-        await store.collection("game_scores").delete_many({"project_id": pid})
+    while True:
+        user_projects = await store.collection("projects").find({"owner_id": uid}, _NO_THUMB_PROJ).limit(200).to_list(200)
+        if not user_projects:
+            break
+        for proj in user_projects:
+            pid = proj["id"]
+            async with _project_file_lock(pid):
+                await store.collection("projects").delete_one({"id": pid})
+                try:
+                    pfiles = await file_index(pid)
+                    await asyncio.to_thread(files_store.delete_project, proj, pfiles)
+                except Exception:
+                    pass
+                await store.collection("files").delete_many({"project_id": pid})
+                await store.collection("conversations").delete_many({"project_id": pid})
+                await store.collection("conversation_turns").delete_many({"project_id": pid})
+                await store.collection("game_likes").delete_many({"project_id": pid})
+                await store.collection("game_comments").delete_many({"project_id": pid})
+                await store.collection("game_scores").delete_many({"project_id": pid})
 
     await store.collection("projects").delete_many({"owner_id": uid})
-    liked_rows = await store.collection("game_likes").find({"user_id": uid}).to_list(1000)
-    for lr in liked_rows:
-        liked_pid = lr.get("project_id")
-        if liked_pid:
-            updated_liked = await store.collection("projects").find_one_and_update(
-                {"id": liked_pid},
-                {"$inc": {"likes_count": -1}},
-                return_document=ReturnDocument.AFTER,
-            )
-            if updated_liked and (updated_liked.get("likes_count") or 0) < 0:
-                await store.collection("projects").update_one({"id": liked_pid}, {"$set": {"likes_count": 0}})
+    while True:
+        liked_rows = await store.collection("game_likes").find({"user_id": uid}).limit(500).to_list(500)
+        if not liked_rows:
+            break
+        for lr in liked_rows:
+            liked_pid = lr.get("project_id")
+            if liked_pid:
+                updated_liked = await store.collection("projects").find_one_and_update(
+                    {"id": liked_pid},
+                    {"$inc": {"likes_count": -1}},
+                    return_document=ReturnDocument.AFTER,
+                )
+                if updated_liked and (updated_liked.get("likes_count") or 0) < 0:
+                    await store.collection("projects").update_one({"id": liked_pid}, {"$set": {"likes_count": 0}})
+        batch_ids = [lr["_id"] for lr in liked_rows if "_id" in lr]
+        if batch_ids:
+            await store.collection("game_likes").delete_many({"_id": {"$in": batch_ids}})
+        else:
+            break
     await store.collection("game_likes").delete_many({"user_id": uid})
     await store.collection("game_comments").delete_many({"user_id": uid})
     await store.collection("game_scores").delete_many({"user_id": uid})
@@ -2696,11 +2733,12 @@ async def update_project_thumbnail(project_id: str, body: ProjectThumbnailBody, 
     if not parsed:
         raise HTTPException(400, "Invalid thumbnail format or size exceeds 350 KiB (WebP, JPEG, or PNG data URL required).")
     now = _now()
+    thumb_v = int(time.time() * 1000)
     await store.collection("projects").update_one(
         {"id": project["id"]},
-        {"$set": {"thumbnail": thumb, "has_thumbnail": True, "updated_at": now}},
+        {"$set": {"thumbnail": thumb, "has_thumbnail": True, "thumb_v": thumb_v, "updated_at": now}},
     )
-    return {"success": True, "thumbnail": f"/api/projects/{project['id']}/thumbnail?v={now}"}
+    return {"success": True, "thumbnail": f"/api/projects/{project['id']}/thumbnail?v={thumb_v}"}
 
 
 @app.api_route("/api/projects/{project_id}/thumbnail", methods=["GET", "HEAD"])
@@ -2736,7 +2774,7 @@ async def delete_project_thumbnail(project_id: str, user: dict[str, Any] = Depen
     project = await owned_project(user, project_id)
     await store.collection("projects").update_one(
         {"id": project["id"]},
-        {"$unset": {"thumbnail": ""}, "$set": {"has_thumbnail": False, "updated_at": _now()}},
+        {"$unset": {"thumbnail": "", "thumb_v": ""}, "$set": {"has_thumbnail": False, "updated_at": _now()}},
     )
     return {"success": True}
 
@@ -2791,18 +2829,19 @@ async def export_project_zip(project_id: str, user: dict[str, Any] = Depends(cur
 async def delete_project(project_id: str, user: dict[str, Any] = Depends(mutating_user)):
     project = await owned_project(user, project_id)
     pid = project["id"]
-    try:
-        files = await file_index(pid)
-        await asyncio.to_thread(files_store.delete_project, project, files)
-    except Exception as exc:
-        logger.warning("Storage file deletion warning for %s: %s", pid, exc)
-    del_files = await store.collection("files").delete_many({"project_id": pid})
-    del_chats = await store.collection("conversations").delete_many({"project_id": pid})
-    await store.collection("conversation_turns").delete_many({"project_id": pid})
-    await store.collection("game_likes").delete_many({"project_id": pid})
-    await store.collection("game_comments").delete_many({"project_id": pid})
-    await store.collection("game_scores").delete_many({"project_id": pid})
-    await store.collection("projects").delete_one({"id": pid})
+    async with _project_file_lock(pid):
+        await store.collection("projects").delete_one({"id": pid})
+        try:
+            files = await file_index(pid)
+            await asyncio.to_thread(files_store.delete_project, project, files)
+        except Exception as exc:
+            logger.warning("Storage file deletion warning for %s: %s", pid, exc)
+        del_files = await store.collection("files").delete_many({"project_id": pid})
+        del_chats = await store.collection("conversations").delete_many({"project_id": pid})
+        await store.collection("conversation_turns").delete_many({"project_id": pid})
+        await store.collection("game_likes").delete_many({"project_id": pid})
+        await store.collection("game_comments").delete_many({"project_id": pid})
+        await store.collection("game_scores").delete_many({"project_id": pid})
     return {
         "deleted": True,
         "project_id": pid,
@@ -3092,7 +3131,7 @@ async def list_game_scores(username: str, slug: str, request: Request, limit: in
     if not project:
         raise HTTPException(404, "Game not found")
     rows = await store.collection("game_scores").find({"project_id": project["id"]}).sort("score", -1).limit(limit).to_list(limit)
-    return {"scores": [{k: v for k, v in r.items() if k != "_id"} for r in rows]}
+    return {"scores": [{k: v for k, v in r.items() if k not in {"_id", "user_id"}} for r in rows]}
 
 
 @app.post("/api/games/{username}/{slug}/scores")
@@ -3105,16 +3144,37 @@ async def submit_game_score(username: str, slug: str, body: ScoreBody, request: 
     if not project:
         raise HTTPException(404, "Game not found")
     player = (user.get("username") if user else None) or (body.player_name or "Guest").strip()[:24] or "Guest"
+    score_val = round(float(body.score), 2)
+    now_ts = _now()
+    if user:
+        existing = await store.collection("game_scores").find_one({"project_id": project["id"], "user_id": user["id"]})
+        if existing:
+            if score_val > float(existing.get("score", -1e10)):
+                await store.collection("game_scores").update_one(
+                    {"project_id": project["id"], "user_id": user["id"]},
+                    {"$set": {"score": score_val, "player": player, "updated_at": now_ts, "created_at": now_ts}},
+                )
+                updated_entry = {**existing, "score": score_val, "player": player, "updated_at": now_ts, "created_at": now_ts}
+                updated_out = {k: v for k, v in updated_entry.items() if k not in {"_id", "user_id"}}
+                return {"saved": True, "entry": updated_out, "personal_best": True}
+            existing_out = {k: v for k, v in existing.items() if k not in {"_id", "user_id"}}
+            return {"saved": False, "reason": "personal_best_higher", "entry": existing_out, "personal_best": False}
     entry = {
         "id": uuid.uuid4().hex[:16],
         "project_id": project["id"],
         "user_id": user["id"] if user else None,
         "player": player,
-        "score": round(float(body.score), 2),
-        "created_at": _now(),
+        "score": score_val,
+        "created_at": now_ts,
     }
     await store.collection("game_scores").insert_one(entry)
-    return {"saved": True, "entry": {k: v for k, v in entry.items() if k != "_id"}}
+    # Keep top 100 leaderboard entries per project so repeated anonymous submissions cannot flood DB storage
+    all_rows = await store.collection("game_scores").find({"project_id": project["id"]}, {"id": 1, "score": 1}).sort("score", -1).limit(200).to_list(200)
+    if len(all_rows) > 100:
+        stale_ids = [r["id"] for r in all_rows[100:] if r.get("id")]
+        if stale_ids:
+            await store.collection("game_scores").delete_many({"project_id": project["id"], "id": {"$in": stale_ids}})
+    return {"saved": True, "entry": {k: v for k, v in entry.items() if k not in {"_id", "user_id"}}, "personal_best": True}
 
 
 # --------------------------------------------------------------------------- Preview Tokens & Conversations
@@ -3309,11 +3369,12 @@ async def ai_generate_image(project_id: str, body: GenerateImageBody, user: dict
         if len(raw) <= 350_000:
             data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
             now = _now()
+            thumb_v = int(time.time() * 1000)
             await store.collection("projects").update_one(
                 {"id": project["id"]},
-                {"$set": {"thumbnail": data_url, "has_thumbnail": True, "updated_at": now}},
+                {"$set": {"thumbnail": data_url, "has_thumbnail": True, "thumb_v": thumb_v, "updated_at": now}},
             )
-            thumb_url = f"/api/projects/{project['id']}/thumbnail?v={now}"
+            thumb_url = f"/api/projects/{project['id']}/thumbnail?v={thumb_v}"
         else:
             thumb_skipped_reason = f"Generated image ({len(raw) // 1024} KiB) exceeds the 350 KiB thumbnail limit; saved as project file only."
     return {
@@ -3442,10 +3503,34 @@ async def perform_search_grounding(api_key: str, model: str, query: str) -> dict
 @app.post("/api/projects/{project_id}/ai/stream")
 async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depends(mutating_user)):
     project = await owned_project(user, project_id)
-    pid = project["id"]
-    await rate_limit("ai-request", user["id"], 20)
-    if _ACTIVE_USER_STREAMS.get(user["id"], 0) >= 2:
+    uid = user["id"]
+    await rate_limit("ai-request", uid, 20)
+    # Check and reserve the per-user stream slot synchronously (zero await gap!)
+    if _ACTIVE_USER_STREAMS.get(uid, 0) >= 2:
         raise HTTPException(429, "You already have 2 active AI generations running. Wait or stop one first.")
+    _ACTIVE_USER_STREAMS[uid] = _ACTIVE_USER_STREAMS.get(uid, 0) + 1
+    slot_released = False
+
+    def _release_stream_slot() -> None:
+        nonlocal slot_released
+        if slot_released:
+            return
+        slot_released = True
+        rem = _ACTIVE_USER_STREAMS.get(uid, 1) - 1
+        if rem <= 0:
+            _ACTIVE_USER_STREAMS.pop(uid, None)
+        else:
+            _ACTIVE_USER_STREAMS[uid] = rem
+
+    try:
+        return await _ai_stream_impl(project, body, user, _release_stream_slot)
+    except BaseException:
+        _release_stream_slot()
+        raise
+
+
+async def _ai_stream_impl(project: dict[str, Any], body: ChatBody, user: dict[str, Any], _release_stream_slot: Any):
+    pid = project["id"]
 
     connected_map = get_connected_providers_map(user)
     provider_api_keys: dict[str, str | None] = {
@@ -3936,8 +4021,6 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
         {"provider": p_id, "model": m_id, "alias": f"M{i+1}" if use_waterfall else "Primary"}
         for i, (p_id, m_id) in enumerate(chain_pairs)
     ]
-
-    _ACTIVE_USER_STREAMS[user["id"]] = _ACTIVE_USER_STREAMS.get(user["id"], 0) + 1
 
     async def stream():
         nonlocal canonical_history, live_models_cache
@@ -5293,10 +5376,10 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                     finally:
                                         if not img_task.done():
                                             img_task.cancel()
-                                    generated_media_this_turn += 1
                                     etag = await persist_project_file(project, rel, raw_img, None, enforce_etag=False)
+                                    generated_media_this_turn += 1
                                     baseline_etags[rel] = etag
-                                    media_url = f"/api/projects/{pid}/files/{quote(rel, safe='/')}?v={_now()}"
+                                    media_url = f"/api/projects/{pid}/files/{quote(rel, safe='/')}?v={int(time.time() * 1000)}"
                                     media_item = {
                                         "kind": "image",
                                         "path": rel,
@@ -5373,10 +5456,10 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                     finally:
                                         if not tts_task.done():
                                             tts_task.cancel()
-                                    generated_media_this_turn += 1
                                     etag = await persist_project_file(project, rel, raw_wav, None, enforce_etag=False)
+                                    generated_media_this_turn += 1
                                     baseline_etags[rel] = etag
-                                    media_url = f"/api/projects/{pid}/files/{quote(rel, safe='/')}?v={_now()}"
+                                    media_url = f"/api/projects/{pid}/files/{quote(rel, safe='/')}?v={int(time.time() * 1000)}"
                                     media_item = {
                                         "kind": "audio",
                                         "path": rel,
@@ -5414,11 +5497,12 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 cov_url = (captured_cov or {}).get("dataUrl", "")
                                 if parse_data_url_image(cov_url, max_bytes=500_000):
                                     now_ts = _now()
+                                    thumb_v = int(time.time() * 1000)
                                     await store.collection("projects").update_one(
                                         {"id": pid},
-                                        {"$set": {"thumbnail": cov_url, "has_thumbnail": True, "updated_at": now_ts}},
+                                        {"$set": {"thumbnail": cov_url, "has_thumbnail": True, "thumb_v": thumb_v, "updated_at": now_ts}},
                                     )
-                                    thumb_ep = f"/api/projects/{pid}/thumbnail?v={now_ts}"
+                                    thumb_ep = f"/api/projects/{pid}/thumbnail?v={thumb_v}"
                                     media_item = {"kind": "image", "path": "Arcade Cover", "url": thumb_ep, "caption": "Saved as official Arcade Cover", "mime_type": "image/jpeg"}
                                     turn_media.append(media_item)
                                     turn_tools.append({"name": "capture_cover_snapshot", "path": "Arcade Cover"})
@@ -5429,12 +5513,16 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                     result = {"saved": False, "error": "Could not capture a valid preview screenshot."}
                             elif name == "update_project_metadata":
                                 upd: dict[str, Any] = {}
-                                if args.get("title"):
-                                    upd["title"] = str(args["title"]).strip()[:100]
+                                if args.get("title") is not None:
+                                    clean_title = str(args.get("title") or "").strip()[:100]
+                                    if clean_title:
+                                        upd["title"] = clean_title
                                 if args.get("description") is not None:
                                     upd["description"] = str(args["description"]).strip()[:500]
-                                if args.get("genre"):
-                                    upd["genre"] = str(args["genre"]).strip().upper()[:40]
+                                if args.get("genre") is not None:
+                                    clean_genre = str(args.get("genre") or "").strip().upper()[:40]
+                                    if clean_genre:
+                                        upd["genre"] = clean_genre
                                 if not upd:
                                     raise HTTPException(400, "Provide at least one of title, description, or genre")
                                 upd["updated_at"] = _now()
@@ -5761,11 +5849,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
             finalized = True
             yield "event: error\ndata: " + json.dumps({"message": safe_msg, "error_id": error_id}) + "\n\n"
         finally:
-            rem_streams = _ACTIVE_USER_STREAMS.get(user["id"], 1) - 1
-            if rem_streams <= 0:
-                _ACTIVE_USER_STREAMS.pop(user["id"], None)
-            else:
-                _ACTIVE_USER_STREAMS[user["id"]] = rem_streams
+            _release_stream_slot()
             # Persist aborted/cancelled turns + token accounting cleanly even on asyncio.CancelledError (BaseException!)
             if not finalized:
                 telemetry_models = [s for s in model_stats.values() if s["start_time"] is not None]

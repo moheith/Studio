@@ -191,6 +191,9 @@ export default function App() {
       setIsAiGenerating(false)
       setAiStatusText('')
     }
+    if (next !== 'studio' && dirtyFilesRef.current.size > 0 && currentProjectIdRef.current) {
+      void flushDirtyFiles(currentProjectIdRef.current)
+    }
     const route: Record<Page, string> = {
       home: '/',
       arcade: '/arcade',
@@ -453,6 +456,17 @@ export default function App() {
   }, [page, hasKey])
 
   useEffect(() => {
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (dirtyFilesRef.current.size > 0) {
+        event.preventDefault()
+        event.returnValue = ''
+      }
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [])
+
+  useEffect(() => {
     if (sessionReady && page === 'setup-profile' && !user) {
       setPage('login')
     }
@@ -703,6 +717,22 @@ export default function App() {
           setActiveFile(curr => delSet.has(curr) ? 'index.html' : curr)
         }
         if (paths.length > 0) {
+          for (const pth of paths) {
+            const tid = saveTimersRef.current.get(pth)
+            if (tid) {
+              window.clearTimeout(tid)
+              saveTimersRef.current.delete(pth)
+            }
+          }
+          setDirtyFiles(prev => {
+            if (prev.size === 0) return prev
+            let changed = false
+            const next = new Set(prev)
+            for (const pth of paths) {
+              if (next.delete(pth)) changed = true
+            }
+            return changed ? next : prev
+          })
           const fetchedUpdates: Record<string, string> = {}
           for (const pth of paths) {
             if (TEXT_FILE_EXT_RE.test(pth)) {
@@ -725,7 +755,7 @@ export default function App() {
         }
       }
       for await (const event of streamSse(
-        `/api/projects/${activePid}/ai/stream`,
+        `/api/projects/${encodeURIComponent(activePid)}/ai/stream`,
         { prompt, model: selectedModel, antigravity: isAntigravityMode, waterfall: useWaterfall, mode: aiMode, images: cleanImgs },
         controller.signal,
         resetActivityTimer,
@@ -891,10 +921,11 @@ export default function App() {
         setChatMessages(prev => prev.map(m => (m.id === aiMsgId && m.text === 'Thinking…') ? { ...m, text: fallbackReply, tools: [...toolsUsed] } : m))
       }
       if (anyFileMutated && currentProjectIdRef.current === activePid) {
+        clearAllSaveTimers()
         try {
           const bundle = await api<{
             files: Array<{ path: string; etag?: string; content?: string | null }>
-          }>(`/api/projects/${activePid}/bundle`)
+          }>(`/api/projects/${encodeURIComponent(activePid)}/bundle`)
           if (currentProjectIdRef.current !== activePid) return true
           const nextCode: Record<string, string> = {}
           for (const f of bundle.files) {
@@ -915,7 +946,7 @@ export default function App() {
           })))
           setPreviewKey(v => v + 1)
         } catch {
-          const current = await api<{ files: Array<{ path: string }> }>(`/api/projects/${activePid}/files`)
+          const current = await api<{ files: Array<{ path: string }> }>(`/api/projects/${encodeURIComponent(activePid)}/files`)
           if (currentProjectIdRef.current !== activePid) return true
           const textFiles = current.files.filter(f => TEXT_FILE_EXT_RE.test(f.path))
           const fetched = await Promise.all(
@@ -975,7 +1006,7 @@ export default function App() {
     let liveUrl = previewUrl
     if (!liveUrl && currentProjectId) {
       try {
-        const token = await api<{ url: string; play_origin?: string }>(`/api/projects/${currentProjectId}/preview-token`, { method: 'POST', body: '{}' })
+        const token = await api<{ url: string; play_origin?: string }>(`/api/projects/${encodeURIComponent(currentProjectId)}/preview-token`, { method: 'POST', body: '{}' })
         if (token.play_origin) setPlayOrigin(token.play_origin)
         liveUrl = token.url
         setPreviewUrl(token.url)
@@ -1005,7 +1036,7 @@ export default function App() {
       return
     }
     try {
-      const token = await api<{ url: string; play_origin?: string }>(`/api/projects/${currentProjectId}/preview-token`, { method: 'POST', body: '{}' })
+      const token = await api<{ url: string; play_origin?: string }>(`/api/projects/${encodeURIComponent(currentProjectId)}/preview-token`, { method: 'POST', body: '{}' })
       if (token.play_origin) setPlayOrigin(token.play_origin)
       if (token.url) setPreviewUrl(token.url)
       setPreviewKey((v) => v + 1)
@@ -1015,7 +1046,7 @@ export default function App() {
     if (!currentProjectId || !currentGame) return
     const next = currentGame.visibility === 'public' ? 'private' : 'public'
     try {
-      const visRes = await api<{ visibility: string; url?: string | null; play_url?: string | null }>(`/api/projects/${currentProjectId}/visibility`, { method: 'PATCH', body: JSON.stringify({ visibility: next }) })
+      const visRes = await api<{ visibility: string; url?: string | null; play_url?: string | null }>(`/api/projects/${encodeURIComponent(currentProjectId)}/visibility`, { method: 'PATCH', body: JSON.stringify({ visibility: next }) })
       const updated = { ...currentGame, visibility: next as 'public' | 'private', play_url: visRes.play_url || undefined }
       setCurrentGame(updated)
       setProjects(items => items.map(item => item.projectId === currentProjectId ? updated : item))
@@ -1023,8 +1054,17 @@ export default function App() {
         const filtered = items.filter(item => item.projectId !== currentProjectId)
         return next === 'public' ? [updated, ...filtered] : filtered
       })
-      if (next === 'public') setPreviewUrl(visRes.play_url || `${resolveSafePlayOrigin()}/api/games/${encodeURIComponent(user?.username ?? currentGame.creator)}/${encodeURIComponent(updated.id)}/index.html`)
-      else { const token = await api<{url:string; play_origin?: string}>(`/api/projects/${currentProjectId}/preview-token`, { method: 'POST', body: '{}' }); if (token.play_origin) setPlayOrigin(token.play_origin); setPreviewUrl(token.url) }
+      if (next === 'public') {
+        setPreviewUrl(visRes.play_url || `${resolveSafePlayOrigin()}/api/games/${encodeURIComponent(user?.username ?? currentGame.creator)}/${encodeURIComponent(updated.id)}/index.html`)
+      } else {
+        try {
+          const token = await api<{url:string; play_origin?: string}>(`/api/projects/${encodeURIComponent(currentProjectId)}/preview-token`, { method: 'POST', body: '{}' })
+          if (token.play_origin) setPlayOrigin(token.play_origin)
+          setPreviewUrl(token.url)
+        } catch {
+          setPreviewUrl('')
+        }
+      }
       setPreviewKey(v => v + 1); notify(next === 'public' ? 'Project is now public in the Arcade' : 'Project is now private')
     }
     catch (error) { notify(error instanceof Error ? error.message : 'Could not change visibility') }
@@ -1222,6 +1262,9 @@ export default function App() {
     }
   }
   const logout = async () => {
+    if (dirtyFilesRef.current.size > 0 && currentProjectIdRef.current) {
+      try { await flushDirtyFiles(currentProjectIdRef.current) } catch {}
+    }
     try { await api('/api/auth/logout', { method: 'POST', body: '{}' }) } catch { /* clear the local view even if the API is offline */ }
     resetSessionState()
     setPage('home')
@@ -1496,7 +1539,7 @@ export default function App() {
         const origin = resolveSafePlayOrigin()
         setPreviewUrl(`${origin}/api/games/${encodeURIComponent(meta.creator)}/${encodeURIComponent(meta.id)}/index.html`)
       } else {
-        api<{ url: string; play_origin?: string }>(`/api/projects/${id}/preview-token`, { method: 'POST', body: '{}' })
+        api<{ url: string; play_origin?: string }>(`/api/projects/${encodeURIComponent(id)}/preview-token`, { method: 'POST', body: '{}' })
           .then(res => {
             if (loadProjectSeqRef.current !== loadSeq) return
             if (res.play_origin) setPlayOrigin(res.play_origin)
@@ -1548,7 +1591,7 @@ export default function App() {
   const clearChatHistory = async () => {
     if (!currentProjectId) return
     try {
-      await api(`/api/projects/${currentProjectId}/ai/history`, { method: 'DELETE', body: '{}' })
+      await api(`/api/projects/${encodeURIComponent(currentProjectId)}/ai/history`, { method: 'DELETE', body: '{}' })
       setChatMessages([])
       notify('This project’s AI chat history was cleared')
     } catch (error) { notify(error instanceof Error ? error.message : 'Could not clear chat history') }

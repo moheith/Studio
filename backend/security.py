@@ -459,7 +459,8 @@ def build_sandbox_bridge_html(
         "    submitScore: function(score, meta) {\n"
         "      var n = Number(score);\n"
         "      if (!isFinite(n)) return;\n"
-        "      postToHost({ type: 'yulya:submit-score', score: n, meta: meta || {} });\n"
+        "      var normMeta = typeof meta === 'string' ? { player_name: meta.slice(0, 24) } : (meta && typeof meta === 'object' ? meta : {});\n"
+        "      postToHost({ type: 'yulya:submit-score', score: n, meta: normMeta });\n"
         "    }\n"
         "  };\n"
         "  try {\n"
@@ -990,7 +991,7 @@ def build_sandbox_bridge_html(
             "    const jsFile = res.outputFiles.find((f) => f.path.endsWith('.js') || !f.path.endsWith('.css'));\n"
             "    if (jsFile && jsFile.text) {\n"
             "      const blobUrl = URL.createObjectURL(new Blob([jsFile.text], { type: 'text/javascript' }));\n"
-            "      await import(blobUrl);\n"
+            "      try { await import(blobUrl); } finally { URL.revokeObjectURL(blobUrl); }\n"
             "    }\n"
             "  } catch (err) {\n"
             "    showBuildErr(err && err.message ? err.message : String(err));\n"
@@ -1036,4 +1037,9 @@ def build_sandbox_bridge_html(
     if existing_base:
         return raw_html[:existing_base.start()] + base_tag + raw_html[existing_base.end():]
     head = re.search(r"<head(?:\s[^<>]*)?>", raw_html, flags=re.IGNORECASE)
-    return raw_html[:head.end()] + "\n" + base_tag + raw_html[head.end():] if head else base_tag + raw_html
+    if head:
+        return raw_html[:head.end()] + "\n" + base_tag + raw_html[head.end():]
+    doctype = re.match(r"^\s*<!doctype\b[^<>]*>", raw_html, flags=re.IGNORECASE)
+    if doctype:
+        return raw_html[:doctype.end()] + "\n" + base_tag + raw_html[doctype.end():]
+    return base_tag + raw_html

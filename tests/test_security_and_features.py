@@ -2552,3 +2552,144 @@ async def test_fourth_pass_t3_worker_proxy_ssrf_head_templates_and_media_guards(
         client=_OversizeAndMultipartMock("multipart_check"),  # type: ignore[arg-type]
     )
     assert seen_multipart_filenames == ["ref_0.jpg", "ref_1.webp"]
+
+
+@pytest.mark.asyncio
+async def test_fifth_pass_t3_concurrency_sdk_delete_race_and_cache_busting(clients):
+    """Fifth-pass T3 zero-defect regression checks:
+    - YulyaSDK.submitScore accepts string playerName or object meta + Phaser submits on wave clear only
+    - Leaderboard keeps personal best per authenticated user and caps anonymous rows at top 100
+    - persist_project_file rejects writes to deleted projects (404, zero orphaned file docs)
+    - change_password invalidates pending password_resets & MemoryCollection find_one_and_update supports sort
+    - Thumbnail cache-busting uses millisecond thumb_v & _serialize_project uses standardized play_url
+    - build_sandbox_bridge_html preserves <!doctype html> before <base> & revokes blob URLs
+    - update_project_metadata ignores whitespace-only title/genre
+    - _ACTIVE_USER_STREAMS reserves slot synchronously before awaiting setup (no 2-stream race bypass)
+    """
+    app_client, app_client2, _ = clients
+    from backend import app as service
+    from backend.security import build_sandbox_bridge_html
+    from backend.templates_data import build_template_files
+
+    # 1. SDK bridge + blob URL cleanup + doctype preservation when <head> is missing
+    bridge_html = build_sandbox_bridge_html(
+        {"id": "p1", "title": "No Head", "description": "d", "username": "u"},
+        "<!doctype html><body><canvas id='c'></canvas></body>",
+        "/api/games/u/no-head/",
+        "http://testserver",
+        [{"path": "index.html"}, {"path": "main.tsx"}],
+    )
+    assert bridge_html.lstrip().lower().startswith("<!doctype html>")
+    assert "typeof meta === 'string'" in bridge_html
+    assert "URL.revokeObjectURL(blobUrl)" in bridge_html
+
+    # 2. Phaser template submits score ONLY on wave clear (inside countActive === 0)
+    phaser_js = build_template_files("phaser-platformer", "Wave Check")["app.js"]
+    assert phaser_js.count("YulyaSDK.submitScore") == 1
+    assert phaser_js.index("countActive(true) === 0") < phaser_js.index("YulyaSDK.submitScore")
+
+    # 3. Create account, request password reset, then change_password -> old reset code MUST fail!
+    auth = await _signup_user(app_client, "pass5@test.dev", username="pass5dev", connect_key=True)
+    fp = await app_client.post("/api/auth/forgot-password", json={"email": "pass5@test.dev"})
+    assert fp.status_code == 200
+    old_code = fp.json()["development_code"]
+    # Second forgot-password overwrites code in-place (single doc via upsert)
+    fp2 = await app_client.post("/api/auth/forgot-password", json={"email": "pass5@test.dev"})
+    assert fp2.status_code == 200
+    latest_code = fp2.json()["development_code"]
+    assert await service.store.collection("password_resets").count_documents({"email_norm": "pass5@test.dev"}) == 1
+
+    chg = await app_client.post(
+        "/api/auth/change-password",
+        headers=auth["headers"],
+        json={"current_password": "StrongPassword#2026", "new_password": "ChangedPass#2027"},
+    )
+    assert chg.status_code == 200
+    assert await service.store.collection("password_resets").count_documents({"email_norm": "pass5@test.dev"}) == 0
+    for stale_code in {old_code, latest_code}:
+        rr = await app_client.post(
+            "/api/auth/reset-password",
+            json={"email": "pass5@test.dev", "code": stale_code, "new_password": "HijackPassword#9999"},
+        )
+        assert rr.status_code == 400
+
+    # 4. Create public project, verify standardized play_url & ms thumbnail cache-busting uniqueness
+    proj = (
+        await app_client.post(
+            "/api/projects",
+            headers=auth["headers"],
+            json={"title": "Pass 5 Game", "visibility": "public"},
+        )
+    ).json()["project"]
+    pid, slug = proj["id"], proj["slug"]
+    assert proj["play_url"].endswith(f"/api/games/pass5dev/{slug}/index.html")
+
+    tiny_png = "data:image/png;base64," + base64.b64encode(
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+        b"\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+    ).decode("ascii")
+    t1 = (await app_client.post(f"/api/projects/{pid}/thumbnail", headers=auth["headers"], json={"thumbnail": tiny_png})).json()["thumbnail"]
+    await asyncio.sleep(0.015)
+    t2 = (await app_client.post(f"/api/projects/{pid}/thumbnail", headers=auth["headers"], json={"thumbnail": tiny_png})).json()["thumbnail"]
+    assert t1 != t2 and "?v=" in t1 and len(t1.split("?v=")[1]) >= 12
+
+    # 5. Leaderboard personal-best upsert (no duplicate flood for authenticated user)
+    s1 = await app_client.post(f"/api/games/pass5dev/{slug}/scores", headers=auth["headers"], json={"score": 100})
+    assert s1.status_code == 200 and s1.json()["saved"] is True
+    s2 = await app_client.post(f"/api/games/pass5dev/{slug}/scores", headers=auth["headers"], json={"score": 50})
+    assert s2.status_code == 200 and s2.json()["saved"] is False and s2.json()["entry"]["score"] == 100
+    s3 = await app_client.post(f"/api/games/pass5dev/{slug}/scores", headers=auth["headers"], json={"score": 250})
+    assert s3.status_code == 200 and s3.json()["saved"] is True and s3.json()["entry"]["score"] == 250
+    lb = (await app_client.get(f"/api/games/pass5dev/{slug}/scores")).json()["scores"]
+    assert len(lb) == 1 and lb[0]["score"] == 250 and "user_id" not in lb[0] and "user_id" not in s3.json()["entry"]
+
+    # 6. Leaderboard anonymous top-100 cap (insert 102 dummy rows then submit 1 high score)
+    scores_col = service.store.collection("game_scores")
+    for idx in range(102):
+        await scores_col.insert_one({
+            "id": f"anon-{idx:03d}",
+            "project_id": pid,
+            "user_id": None,
+            "player": f"G{idx}",
+            "score": float(idx),
+            "created_at": 1,
+        })
+    sr = await app_client2.post(f"/api/games/pass5dev/{slug}/scores", json={"score": 999, "player_name": "Champion"})
+    assert sr.status_code == 200 and sr.json()["entry"]["score"] == 999
+    assert await scores_col.count_documents({"project_id": pid}) == 100
+
+    # 7. _ACTIVE_USER_STREAMS synchronous reservation blocks concurrent 3rd stream
+    uid = auth["user"]["id"]
+    service._ACTIVE_USER_STREAMS[uid] = 2
+    try:
+        cap_res = await app_client.post(
+            f"/api/projects/{pid}/ai/stream",
+            headers=auth["headers"],
+            json={"prompt": "hi", "model": "gemini-3.8-flash"},
+        )
+        assert cap_res.status_code == 429
+    finally:
+        service._ACTIVE_USER_STREAMS.pop(uid, None)
+
+    # 8. Delete project -> persist_project_file MUST reject orphaned write with 404
+    stale_proj = await service.store.collection("projects").find_one({"id": pid})
+    del_res = await app_client.delete(f"/api/projects/{pid}", headers=auth["headers"])
+    assert del_res.status_code == 200
+    with pytest.raises(service.HTTPException) as exc_orphan:
+        await service.persist_project_file(stale_proj, "orphan.js", b"console.log('ghost');", enforce_etag=False)
+    assert exc_orphan.value.status_code == 404
+    assert await service.store.collection("files").count_documents({"project_id": pid}) == 0
+
+    # 9. Verify MemoryCollection find_one_and_update honors sort=[('issued_at', -1)]
+    ec = service.store.collection("email_codes")
+    await ec.insert_one({"email_norm": "sort@test.dev", "salt": "old", "issued_at": 1.0, "attempts": 0, "expires_at": service._expires(600)})
+    await ec.insert_one({"email_norm": "sort@test.dev", "salt": "new", "issued_at": 2.0, "attempts": 0, "expires_at": service._expires(600)})
+    picked = await ec.find_one_and_update(
+        {"email_norm": "sort@test.dev"},
+        {"$inc": {"attempts": 1}},
+        return_document=service.ReturnDocument.AFTER,
+        sort=[("issued_at", -1)],
+    )
+    assert picked is not None and picked["salt"] == "new" and picked["attempts"] == 1
+    await ec.delete_many({"email_norm": "sort@test.dev"})
+

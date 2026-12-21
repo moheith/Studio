@@ -528,8 +528,10 @@ new Phaser.Game({
         c.disableBody(true, true);
         score += 10;
         scoreText.setText('Coins: ' + score);
-        if (window.YulyaSDK) window.YulyaSDK.submitScore(score);
-        if (coins.countActive(true) === 0) coins.children.iterate((k) => k.enableBody(true, k.x, 20, true, true));
+        if (coins.countActive(true) === 0) {
+          if (window.YulyaSDK) window.YulyaSDK.submitScore(score);
+          coins.children.iterate((k) => k.enableBody(true, k.x, 20, true, true));
+        }
       });
       scoreText = this.add.text(16, 16, 'Coins: 0  (Arrows / WASD / Touch sides & top)', { fontSize: '17px', fill: '#e2e8f0' });
 

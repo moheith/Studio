@@ -52,7 +52,10 @@ export default function ArcadePage({
   // Keyboard "/" focuses search cleanly; Escape closes mobile drawer
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === '/' && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'TEXTAREA') {
+      const active = document.activeElement as HTMLElement | null
+      const tag = active?.tagName
+      const isEditable = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(active?.isContentEditable)
+      if (e.key === '/' && !isEditable) {
         e.preventDefault()
         searchRef.current?.focus()
       }
@@ -138,7 +141,7 @@ export default function ArcadePage({
             </button>
 
             <nav className="ar-nav" aria-label="Arcade navigation">
-              <button type="button" className="ar-nav-link active">
+              <button type="button" className="ar-nav-link active" aria-current="page">
                 <Compass size={14} /><span>Discover</span>
               </button>
               <button type="button" className="ar-nav-link" onClick={() => setPage('home')}>
@@ -381,16 +384,21 @@ export default function ArcadePage({
                     >
                       <ChevronLeft size={16} />
                     </button>
-                    <div className="ar-carousel-dots" aria-hidden="true">
-                      {spotlightList.map((item, idx) => (
-                        <button
-                          key={item.projectId ?? item.id}
-                          type="button"
-                          className={`ar-carousel-dot ${idx === featuredIndex % spotlightList.length ? 'active' : ''}`}
-                          onClick={() => setFeaturedIndex(idx)}
-                          tabIndex={-1}
-                        />
-                      ))}
+                    <div className="ar-carousel-dots" role="tablist" aria-label="Featured games">
+                      {spotlightList.map((item, idx) => {
+                        const isActiveDot = idx === featuredIndex % spotlightList.length
+                        return (
+                          <button
+                            key={item.projectId ?? item.id}
+                            type="button"
+                            role="tab"
+                            aria-selected={isActiveDot}
+                            aria-label={`Show featured game ${idx + 1}: ${item.title}`}
+                            className={`ar-carousel-dot ${isActiveDot ? 'active' : ''}`}
+                            onClick={() => setFeaturedIndex(idx)}
+                          />
+                        )
+                      })}
                     </div>
                     <button
                       type="button"

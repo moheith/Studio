@@ -314,7 +314,7 @@ export async function fetchGameScores(username: string, slug: string) {
 }
 
 export async function submitGameScore(username: string, slug: string, score: number, playerName?: string) {
-  return api<{ saved: boolean; entry: GameScore }>(`/api/games/${encodeURIComponent(username)}/${encodeURIComponent(slug)}/scores`, {
+  return api<{ saved: boolean; entry: GameScore; personal_best?: boolean }>(`/api/games/${encodeURIComponent(username)}/${encodeURIComponent(slug)}/scores`, {
     method: 'POST',
     body: JSON.stringify({ score, player_name: playerName }),
   })

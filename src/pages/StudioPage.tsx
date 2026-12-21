@@ -527,6 +527,7 @@ export default function StudioPage(p: StudioProps) {
   const pendingAiEvalIdsRef = useRef<Set<string>>(new Set())
   const esbuildCompilingRef = useRef(false)
   const isCompileErrorDocRef = useRef(false)
+  const esbuildWasErrorRef = useRef(false)
   const dragCleanupRef = useRef<(() => void) | null>(null)
   const propsRef = useRef(p)
   propsRef.current = p
@@ -723,6 +724,7 @@ export default function StudioPage(p: StudioProps) {
     setEsbuildStatus('')
     esbuildCompilingRef.current = false
     isCompileErrorDocRef.current = false
+    esbuildWasErrorRef.current = false
   }, [p.currentProjectId])
 
   // Reset preview loading state on project/url/key/srcDoc changes WITHOUT clearing compile errors or remoteRetryRef
@@ -871,6 +873,7 @@ export default function StudioPage(p: StudioProps) {
     if (!projectNeedsTranspile(p.code)) {
       esbuildCompilingRef.current = false
       isCompileErrorDocRef.current = false
+      esbuildWasErrorRef.current = false
       setCompiledSrcDoc(null)
       setEsbuildStatus('')
       return
@@ -886,19 +889,24 @@ export default function StudioPage(p: StudioProps) {
           previewBridgeReadyRef.current = false
           if (res.ok) {
             isCompileErrorDocRef.current = false
+            esbuildWasErrorRef.current = false
             setCompiledSrcDoc(res.html)
             setPreviewCrashError(null)
             setEsbuildStatus(`esbuild ${res.buildMs}ms`)
           } else {
+            const firstErr = !esbuildWasErrorRef.current
+            esbuildWasErrorRef.current = true
             isCompileErrorDocRef.current = true
             setEsbuildStatus('Build error')
             setPreviewCrashError(res.error)
             setCompiledSrcDoc(buildCompileErrorHtml(res.error, window.location.origin))
-            setTermHistory((prev) => [
-              ...prev,
-              { id: nextTermId('esbuild'), type: 'error', text: `[esbuild-wasm] ${res.error}`, time: new Date().toLocaleTimeString() },
-            ])
-            p.setTerminalOpen(true)
+            if (firstErr) {
+              setTermHistory((prev) => [
+                ...prev,
+                { id: nextTermId('esbuild'), type: 'error', text: `[esbuild-wasm] ${res.error}`, time: new Date().toLocaleTimeString() },
+              ])
+              p.setTerminalOpen(true)
+            }
           }
         })
         .catch((err) => {
@@ -1112,7 +1120,7 @@ export default function StudioPage(p: StudioProps) {
         const targetId = curProps.currentProjectId || curProps.currentGame?.projectId || curProps.currentGame?.id
         const reqId = String(event.data.reqId || '')
         const matched = reqId && pendingStateCallsRef.current.has(reqId)
-        const cid = matched ? reqId : (pendingStateCallsRef.current.size > 0 ? String(pendingStateCallsRef.current.values().next().value) : '')
+        const cid = matched ? reqId : (!reqId && pendingStateCallsRef.current.size > 0 ? String(pendingStateCallsRef.current.values().next().value) : '')
         if (cid && targetId) {
           pendingStateCallsRef.current.delete(cid)
           void submitAiToolResult(targetId, cid, {
@@ -1126,6 +1134,18 @@ export default function StudioPage(p: StudioProps) {
             textSnippet: String(event.data.textSnippet || ''),
           }).catch(() => {})
         }
+        return
+      }
+      if (event.data.type === 'yulya:submit-score' && typeof event.data.score === 'number' && Number.isFinite(event.data.score)) {
+        setTermHistory(prev => [
+          ...prev,
+          {
+            id: nextTermId('sdk'),
+            type: 'system',
+            text: `[YulyaSDK] submitScore(${event.data.score}) received in preview (saved to live leaderboard on published Arcade page).`,
+            time: new Date().toLocaleTimeString()
+          }
+        ])
         return
       }
       if (event.data.type === 'yulya:game-error') {
@@ -1190,7 +1210,7 @@ export default function StudioPage(p: StudioProps) {
         // 1. Background headless screenshare tick (strict reqId routing — never collides with AI vision!)
         if (reqId && pendingHeadlessIdsRef.current.has(reqId)) {
           pendingHeadlessIdsRef.current.delete(reqId)
-          if (rawUrl.length > 500) {
+          if (screenShareActiveRef.current && rawUrl.length > 500) {
             setSharedGameFrame({ dataUrl: rawUrl, width: capW, height: capH, time: new Date().toLocaleTimeString() })
           }
           return
@@ -1253,15 +1273,17 @@ export default function StudioPage(p: StudioProps) {
           })()
         }
 
-        setInspectionPill({
-          visible: true,
-          open: true,
-          dataUrl: rawUrl,
-          width: capW,
-          height: capH,
-          errorCount: gameErrorCountRef.current,
-          time: new Date().toLocaleTimeString()
-        })
+        if (visionMeta || reqId.startsWith('playtest-')) {
+          setInspectionPill({
+            visible: true,
+            open: true,
+            dataUrl: rawUrl,
+            width: capW,
+            height: capH,
+            errorCount: gameErrorCountRef.current,
+            time: new Date().toLocaleTimeString()
+          })
+        }
       } else if (event.data.type === 'yulya:input-held-released') {
         if (event.data.key) {
           const k = String(event.data.key).toUpperCase()
@@ -1290,7 +1312,7 @@ export default function StudioPage(p: StudioProps) {
     setDevice('desktop')
     if (previewWidth < 50) setPreviewWidth(52)
     p.notify('AI Playtest started — 16:9 HD Desktop view active')
-    postToPreview({ type: 'yulya:capture-screen', reqId: Date.now().toString() })
+    postToPreview({ type: 'yulya:capture-screen', reqId: `playtest-${Date.now()}` })
   }
 
   const stopAiPlaytest = () => {
@@ -1687,6 +1709,7 @@ export default function StudioPage(p: StudioProps) {
   }
 
   const startCreate = (type: 'file' | 'folder', parentPath: string = '') => {
+    inlineEditCancelRef.current = false
     setCreatingItem({ type, parentPath })
     if (parentPath) {
       setCollapsedFolders(prev => {
@@ -1707,6 +1730,15 @@ export default function StudioPage(p: StudioProps) {
 
     if (type === 'folder') {
       const keepPath = `${fullPath}/.keep.json`
+      if (p.currentProjectId) {
+        try {
+          await saveFile(p.currentProjectId, keepPath, '{"folder": true}')
+          p.setTree(prev => prev.some(f => f.name === keepPath) ? prev : [...prev, { name: keepPath, kind: 'file', language: 'json' }])
+        } catch (err) {
+          p.notify(err instanceof Error ? err.message : `Could not create folder "${clean}"`)
+          return
+        }
+      }
       setEmptyFolders(prev => new Set([...prev, fullPath]))
       setCollapsedFolders(prev => {
         const next = new Set(prev)
@@ -1714,12 +1746,6 @@ export default function StudioPage(p: StudioProps) {
         if (parentPath) next.delete(parentPath)
         return next
       })
-      if (p.currentProjectId) {
-        try {
-          await saveFile(p.currentProjectId, keepPath, '{"folder": true}')
-          p.setTree(prev => prev.some(f => f.name === keepPath) ? prev : [...prev, { name: keepPath, kind: 'file', language: 'json' }])
-        } catch {}
-      }
       p.notify(`Folder "${clean}" created`)
       return
     }
@@ -2388,21 +2414,28 @@ export default function StudioPage(p: StudioProps) {
     setTermHistory(newLogs)
   }
 
-  // Search in files results
-  const searchResults = useMemo(() => {
-    if (!searchQuery.trim()) return []
+  // Search in files results (capped at 200 to prevent browser freezes on broad single-char queries)
+  const searchResultsData = useMemo(() => {
+    if (!searchQuery.trim()) return { items: [] as Array<{ file: string; line: number; text: string }>, truncated: false }
     const q = searchQuery.toLowerCase()
-    const results: Array<{ file: string; line: number; text: string }> = []
+    const items: Array<{ file: string; line: number; text: string }> = []
+    let truncated = false
     for (const [file, content] of Object.entries(p.code)) {
       const lines = content.split('\n')
-      lines.forEach((lineText, idx) => {
-        if (lineText.toLowerCase().includes(q)) {
-          results.push({ file, line: idx + 1, text: lineText.trim() })
+      for (let idx = 0; idx < lines.length; idx++) {
+        if (lines[idx].toLowerCase().includes(q)) {
+          if (items.length >= 200) {
+            truncated = true
+            break
+          }
+          items.push({ file, line: idx + 1, text: lines[idx].trim() })
         }
-      })
+      }
+      if (truncated) break
     }
-    return results
+    return { items, truncated }
   }, [searchQuery, p.code])
+  const searchResults = searchResultsData.items
 
   // Media assets filter (matches all backend BINARY_ASSET_EXTENSIONS)
   const assetFiles = useMemo(() => {
@@ -2999,6 +3032,9 @@ export default function StudioPage(p: StudioProps) {
                       <div className="result-snippet">{res.text}</div>
                     </div>
                   ))}
+                  {searchResultsData.truncated && (
+                    <div className="search-prompt">Showing first 200 matches — refine your search query.</div>
+                  )}
                   {searchQuery && !searchResults.length && (
                     <div className="no-results">No matching text found.</div>
                   )}
@@ -3027,7 +3063,10 @@ export default function StudioPage(p: StudioProps) {
                     hidden
                     onChange={e => {
                       const file = e.target.files?.[0]
-                      if (file) p.uploadProjectAsset(file)
+                      if (file) {
+                        setIsUploading(true)
+                        Promise.resolve(p.uploadProjectAsset(file)).finally(() => setIsUploading(false))
+                      }
                       e.currentTarget.value = ''
                     }}
                   />
@@ -4493,7 +4532,7 @@ export default function StudioPage(p: StudioProps) {
                         ? "Connect a Gemini, Claude, or OpenAI API key to chat and build games with AI…"
                         : p.isAntigravityMode
                         ? (!hasMediaToolProvider(p.user?.connected_providers)
-                          ? "Ask Antigravity (Claude)… paste/drop screenshots, build SVG/Canvas games & Web Audio SFX"
+                          ? `Ask Antigravity (${getConnectedProviderIds(p.user?.connected_providers).map(getProviderShortLabel).join(' + ') || 'AI'})… paste/drop screenshots, build SVG/Canvas games & Web Audio SFX`
                           : "Ask Antigravity… paste/drop images, request AI sprites, voice audio, or web search")
                         : "Chat with Copilot… paste images, ask for sprites/audio or code changes"
                     }
@@ -5423,13 +5462,15 @@ function IdeProfileMenu({
   const displayName = user?.display_name || user?.username || 'Creator'
   const username = user?.username ? `@${user.username}` : '@creator'
   const hasKey = Boolean(user?.has_api_key)
+  const [menuAvatarBroken, setMenuAvatarBroken] = useState(false)
+  useEffect(() => { setMenuAvatarBroken(false) }, [user?.avatar])
 
   return (
     <div className={`vsc-profile-popover ${align === 'top' ? 'vsc-popover-top' : 'vsc-popover-bottom'}`}>
       <div className="vsc-popover-header">
         <div className="vsc-popover-avatar">
-          {user?.avatar ? (
-            <img src={user.avatar} alt={displayName} className="vsc-popover-avatar-img" referrerPolicy="no-referrer" />
+          {user?.avatar && !menuAvatarBroken ? (
+            <img src={user.avatar} alt={displayName} className="vsc-popover-avatar-img" referrerPolicy="no-referrer" onError={() => setMenuAvatarBroken(true)} />
           ) : (
             <span>{initial}</span>
           )}
