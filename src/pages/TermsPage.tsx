@@ -77,7 +77,7 @@ export default function TermsPage({
             <li><strong>“Creator”</strong> means any registered user who author, builds, tests, or publishes games or interactive scripts on Yulya Studio.</li>
             <li><strong>“User”</strong> or <strong>“Player”</strong> means any individual who browses the platform, tests games, or plays games in the Arcade.</li>
             <li><strong>“User-Generated Content” (UGC)</strong> means all HTML5, CSS, TypeScript/JavaScript, WebGL shaders, 2D sprites, 3D meshes, audio samples, project titles, descriptions, and cover snapshots created, uploaded, or compiled by a Creator.</li>
-            <li><strong>“Connected AI Providers”</strong> refers to the generative AI models and endpoints provided by Google LLC (Google Gemini / AI Studio) and Anthropic, PBC (Claude) accessible via user-supplied API keys.</li>
+            <li><strong>“Connected AI Providers”</strong> refers to the generative AI models and endpoints provided by Google LLC (Google Gemini / AI Studio), Anthropic, PBC (Claude), and OpenAI, L.L.C. (GPT, Responses API, GPT Image, and Audio) accessible via user-supplied API keys.</li>
           </ul>
         </>
       )
@@ -100,7 +100,7 @@ export default function TermsPage({
               <strong>Account Integrity:</strong> You agree to provide true, accurate, and current information during registration. You may not register automated bot accounts or create accounts to evade previous bans or restrictions.
             </li>
             <li>
-              <strong>Credential Security:</strong> You are solely responsible for maintaining the confidentiality of your session tokens, password credentials, and connected AI provider API keys (Google Gemini and/or Anthropic Claude). Any activity performed under your account is deemed performed by you.
+              <strong>Credential Security:</strong> You are solely responsible for maintaining the confidentiality of your session tokens, password credentials, and connected AI provider API keys (Google Gemini, Anthropic Claude, and/or OpenAI). Any activity performed under your account is deemed performed by you.
             </li>
             <li>
               <strong>Username Ownership (@username):</strong> We grant you a revocable, non-exclusive license to use a unique creator handle. You may not register usernames for speculative resale (“username squatting”), misrepresent your identity, impersonate another creator or trademark holder, or select offensive handles. Yulya Studio reserves the absolute right to reclaim, rename, or reassign handles that infringe trademarks or violate these Terms.
@@ -137,22 +137,22 @@ export default function TermsPage({
     },
     {
       id: 'gemini-ai',
-      title: '4. AI Coding Assistant & Multi-AI BYOK (Google Gemini & Anthropic Claude)',
+      title: '4. AI Coding Assistant & Multi-AI BYOK (Gemini, Claude & OpenAI)',
       plainEnglish:
-        'Our AI assistant runs using your connected Google Gemini and/or Anthropic Claude API keys. Every key is encrypted with AES-256-GCM. AI code is provided "as is" and you are responsible for testing and validating any AI-generated code before publishing.',
+        'Our AI assistant runs using your connected Google Gemini, Anthropic Claude, and/or OpenAI API keys. Every key is encrypted with AES-256-GCM. AI code is provided "as is" and you are responsible for testing and validating any AI-generated code before publishing.',
       content: (
         <>
           <p>
-            Yulya Studio incorporates an inline multimodal AI coding assistant powered by your connected Google AI Studio (Gemini) API key, your Anthropic (Claude) API key, or both together (enabling cross-AI delegation, shared Nano Banana art and Gemini TTS audio synthesis when Gemini is connected, and headless game-only screen sharing &amp; playtesting).
+            Yulya Studio incorporates an inline multimodal AI coding assistant powered by your connected Google AI Studio (Gemini), Anthropic (Claude), and/or OpenAI (GPT / Responses API) keys—individually or in any combination (enabling cross-AI delegation, shared Nano Banana / GPT Image art and Gemini TTS / OpenAI Audio voice synthesis, live web search grounding, and headless game-only screen sharing &amp; playtesting).
           </p>
           <h4>Bring-Your-Own-Key (BYOK) Responsibility</h4>
           <p>
-            Creators connect their personal API keys obtained from Google AI Studio and/or the Anthropic Console. By connecting a key:
+            Creators connect their personal API keys obtained from Google AI Studio, Anthropic Console, and/or OpenAI Platform. By connecting a key:
           </p>
           <ul>
             <li>Each key is encrypted in transit and at rest using authenticated <strong>AES-256-GCM</strong> encryption bound to your user ID and provider. We never sell, share, or log raw plaintext keys.</li>
-            <li>You are solely responsible for all API requests dispatched through your keys, including adherence to Google’s Generative AI Prohibited Use Policy, Anthropic’s Usage Policy, and any billing incurred under your Google Cloud / AI Studio or Anthropic accounts.</li>
-            <li>You may rotate, update, or permanently delete either stored API key independently at any time from the Studio key settings modal.</li>
+            <li>You are solely responsible for all API requests dispatched through your keys, including adherence to Google’s Generative AI Prohibited Use Policy, Anthropic’s Usage Policy, OpenAI’s Usage Policies, and any billing incurred under your Google Cloud / AI Studio, Anthropic, or OpenAI accounts.</li>
+            <li>You may rotate, update, or permanently delete any stored provider API key independently at any time from the Studio key settings modal.</li>
           </ul>
           <h4>Nature of AI-Generated Content & Code Disclaimer</h4>
           <p>

@@ -4,6 +4,7 @@ import {
   Lock, LogOut, Mail, Menu, ShieldAlert, ShieldCheck, Trash2, X,
 } from 'lucide-react'
 import { changePassword, deleteAccount, fetchActiveSessions, logoutAllOtherSessions } from '../api'
+import { formatConnectedProvidersList, getConnectedProviderIds } from '../lib/aiProviders'
 import type { ActiveSession, Page, User } from '../types'
 
 type SettingsPageProps = {
@@ -55,7 +56,7 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
         <div className="pf-state-center">
           <div className="ar-empty-icon"><Lock size={26} /></div>
           <h1>Sign in required</h1>
-          <p>Sign in to manage your Gemini &amp; Claude BYOK encryption, active devices, and account security.</p>
+          <p>Sign in to manage your Gemini, Claude &amp; OpenAI BYOK encryption, active devices, and account security.</p>
           <button type="button" className="lp-btn lp-btn-amber lp-btn-lg" onClick={() => setPage('login')}>
             Sign In
           </button>
@@ -175,7 +176,7 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
           </div>
           <h1 className="ar-h1">Keep your studio secure.</h1>
           <p className="ar-sub">
-            Manage your encrypted AI provider keys (Google Gemini &amp; Anthropic Claude), password credentials, active browser sessions, and GDPR data controls.
+            Manage your encrypted AI provider keys (Google Gemini, Anthropic Claude &amp; OpenAI), password credentials, active browser sessions, and GDPR data controls.
           </p>
         </div>
 
@@ -185,16 +186,21 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
             <div>
               <h2 className="st-card-title">
                 <span className="st-icon st-icon-amber"><KeyRound size={16} /></span>
-                <span>AI Provider Keys — Gemini &amp; Claude (AES-256-GCM Encrypted)</span>
+                <span>AI Provider Keys — Gemini, Claude &amp; OpenAI (AES-256-GCM Encrypted)</span>
               </h2>
               <p className="st-card-desc">
-                {user?.connected_providers?.gemini && user?.connected_providers?.anthropic
-                  ? 'Google Gemini + Anthropic Claude connected! Cross-AI teamwork, shared Nano Banana/TTS tools, and cross-provider Waterfall are active.'
-                  : user?.connected_providers?.anthropic
-                  ? 'Anthropic Claude connected and encrypted with AES-256-GCM. Optionally add a Gemini key for Nano Banana sprites, TTS voices, and cross-AI delegation.'
-                  : hasKey
-                  ? 'Google Gemini connected and encrypted with AES-256-GCM. Optionally add an Anthropic Claude key for Claude models and cross-AI teamwork.'
-                  : 'No AI provider key connected yet. Bring a Google AI Studio (Gemini) key, an Anthropic (Claude) key, or both!'}
+                {(() => {
+                  const ids = getConnectedProviderIds(user?.connected_providers)
+                  if (ids.length >= 2) {
+                    return `${formatConnectedProvidersList(user?.connected_providers)} connected (${ids.length} providers)! Cross-AI delegation, shared image/audio/web-search tools, and multi-provider Waterfall failover are active.`
+                  }
+                  if (ids.length === 1) {
+                    return `${formatConnectedProvidersList(user?.connected_providers)} connected and encrypted with AES-256-GCM. Optionally connect additional providers (Gemini, Claude, or OpenAI) anytime for cross-AI teamwork and failover.`
+                  }
+                  return hasKey
+                    ? 'AI provider key connected and encrypted with AES-256-GCM.'
+                    : 'No AI provider key connected yet. Bring Google Gemini, Anthropic Claude, OpenAI, or any combination!'
+                })()}
               </p>
             </div>
             <button type="button" className="lp-btn lp-btn-amber lp-btn-sm" onClick={onOpenKeyModal}>
@@ -295,7 +301,7 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
             <span>Danger Zone — Delete Account (GDPR Art. 17)</span>
           </h2>
           <p className="st-danger-desc">
-            Permanently deletes your account, encrypted AI provider keys (Gemini &amp; Claude), all projects, files, AI conversations, comments, and sessions. This cannot be undone.
+            Permanently deletes your account, encrypted AI provider keys (Gemini, Claude &amp; OpenAI), all projects, files, AI conversations, comments, and sessions. This cannot be undone.
           </p>
           <form onSubmit={handleDeleteAccount} className="st-delete-form">
             <input
@@ -326,7 +332,7 @@ export default function SettingsPage({ user, hasKey, setPage, onOpenKeyModal, on
                 <span>yulya<span className="lp-brand-light">studio</span></span>
               </a>
               <p className="lp-footer-tagline">
-                Browser-native game IDE, multi-AI Gemini &amp; Claude copilot, and isolated online arcade.
+                Browser-native game IDE, multi-AI Gemini, Claude &amp; OpenAI copilot, and isolated online arcade.
               </p>
               <div className="lp-footer-pills">
                 <a href="mailto:support@yulya.me" className="lp-footer-pill">

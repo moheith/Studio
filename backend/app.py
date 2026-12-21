@@ -57,24 +57,40 @@ from backend.ai_tools import (
 )
 from backend.ai_prompts import build_studio_system_prompt
 from backend.ai_providers import (
+    ACTIVE_PROVIDER_IDS,
     DEFAULT_ANTHROPIC_API_BASE,
     DEFAULT_ANTHROPIC_API_VERSION,
+    DEFAULT_OPENAI_API_BASE,
+    NON_LEGACY_FINGERPRINT_PROVIDERS,
+    SUPPORTED_PROVIDERS,
     anthropic_headers,
     anthropic_history_supports_thinking,
     build_available_agents_catalog,
     build_claude_thinking_config,
+    build_openai_reasoning_config,
     canonical_history_to_anthropic,
     canonical_history_to_gemini,
+    canonical_history_to_openai,
     claude_safe_max_tokens,
+    default_model_for_provider,
+    default_waterfall_for_connected_providers,
     execute_delegated_agent_task,
     fetch_all_anthropic_models,
     fetch_all_connected_models,
+    fetch_all_openai_models,
     format_tools_for_provider,
     gemini_declarations_to_canonical,
+    generate_audio_openai,
+    generate_image_openai,
     get_connected_providers_map,
+    is_openai_reasoning_model,
     list_providers_summary,
+    openai_headers,
+    openai_safe_max_output_tokens,
     parse_provider_model,
+    perform_openai_web_search,
     pick_best_multi_provider_model,
+    provider_display_name,
     resolve_user_provider_key,
 )
 from backend.security import (
@@ -129,6 +145,7 @@ DATABASE_NAME = os.getenv("MONGODB_DATABASE", "") or os.getenv("DB_NAME", "") or
 GEMINI_API_BASE = os.getenv("GEMINI_API_BASE", "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
 ANTHROPIC_API_BASE = os.getenv("ANTHROPIC_API_BASE", DEFAULT_ANTHROPIC_API_BASE).rstrip("/")
 ANTHROPIC_API_VERSION = os.getenv("ANTHROPIC_API_VERSION", DEFAULT_ANTHROPIC_API_VERSION)
+OPENAI_API_BASE = os.getenv("OPENAI_API_BASE", DEFAULT_OPENAI_API_BASE).rstrip("/")
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "317604926106-n8ktfn1aplm9tkfuoe9fgdlgre18frab.apps.googleusercontent.com")
 MAX_PROJECTS_PER_USER = max(1, int(os.getenv("MAX_PROJECTS_PER_USER", "25")))
 MAX_PROJECT_STORAGE_BYTES = 50 * 1024 * 1024
@@ -224,9 +241,11 @@ class Store:
         await users_col.update_many({"username": {"$type": "null"}}, {"$unset": {"username": ""}})
         await users_col.update_many({"api_key_fingerprint": {"$type": "null"}}, {"$unset": {"api_key_fingerprint": ""}})
         await users_col.update_many({"google_id": {"$type": "null"}}, {"$unset": {"google_id": ""}})
-        await users_col.update_many({"provider_keys.anthropic.fingerprint": {"$type": "null"}}, {"$unset": {"provider_keys.anthropic.fingerprint": ""}})
+        provider_fp_fields = tuple(f"provider_keys.{pid}.fingerprint" for pid in NON_LEGACY_FINGERPRINT_PROVIDERS)
+        for pfield in provider_fp_fields:
+            await users_col.update_many({pfield: {"$type": "null"}}, {"$unset": {pfield: ""}})
         existing = await users_col.index_information()
-        for field in ("email_norm", "username", "google_id", "api_key_fingerprint", "provider_keys.anthropic.fingerprint"):
+        for field in ("email_norm", "username", "google_id", "api_key_fingerprint", *provider_fp_fields):
             idx_name = f"{field}_1"
             desired_pfe = {field: {"$type": "string"}}
             info = existing.get(idx_name)
@@ -332,7 +351,8 @@ class MemoryCollection:
         stored["_id"] = key
         # Partial unique emulation matching PyMongo indexes
         if self.name == "users":
-            for field in ("id", "email_norm", "username", "google_id", "api_key_fingerprint", "provider_keys.anthropic.fingerprint"):
+            provider_fp_fields = tuple(f"provider_keys.{pid}.fingerprint" for pid in NON_LEGACY_FINGERPRINT_PROVIDERS)
+            for field in ("id", "email_norm", "username", "google_id", "api_key_fingerprint", *provider_fp_fields):
                 val = _get_nested(stored, field)
                 if isinstance(val, str) and any(_get_nested(other, field) == val for other in self.data.values()):
                     raise DuplicateKeyError(f"duplicate value for {field}")
@@ -465,7 +485,8 @@ def _unset_nested(doc: dict[str, Any], key: str) -> None:
 def _apply_update(doc: dict[str, Any], update: dict[str, Any], all_docs: dict[str, dict[str, Any]], collection_name: str = "") -> None:
     updates = update.get("$set", {})
     if collection_name == "users":
-        for field in ("email_norm", "username", "google_id", "api_key_fingerprint", "provider_keys.anthropic.fingerprint"):
+        provider_fp_fields = tuple(f"provider_keys.{pid}.fingerprint" for pid in NON_LEGACY_FINGERPRINT_PROVIDERS)
+        for field in ("email_norm", "username", "google_id", "api_key_fingerprint", *provider_fp_fields):
             value = updates.get(field)
             if value is None and "." in field:
                 # Also detect nested dict assignment like {"$set": {"provider_keys.anthropic": {"fingerprint": ...}}}
@@ -823,10 +844,7 @@ def _default_waterfall_for_user(doc: dict[str, Any]) -> list[str]:
     saved = doc.get("waterfall")
     if saved:
         return normalize_waterfall(saved)
-    connected = get_connected_providers_map(doc)
-    if connected.get("anthropic") and not connected.get("gemini"):
-        return ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
-    return normalize_waterfall(None)
+    return default_waterfall_for_connected_providers(get_connected_providers_map(doc))
 
 
 def _public_user(doc: dict[str, Any]) -> dict[str, Any]:
@@ -1778,7 +1796,7 @@ async def update_user_waterfall(body: WaterfallBody, user: dict[str, Any] = Depe
         raise HTTPException(400, "Waterfall cannot exceed 15 models")
     for m in deduped:
         wf_prov, wf_id = parse_provider_model(m)
-        if wf_prov not in {"gemini", "anthropic", "openai"} or not wf_id or ".." in wf_id or not re.fullmatch(r"[a-zA-Z0-9._-]{3,100}", wf_id):
+        if wf_prov not in SUPPORTED_PROVIDERS or not wf_id or ".." in wf_id or not re.fullmatch(r"[a-zA-Z0-9._:-]{3,100}", wf_id):
             raise HTTPException(400, f"Invalid model identifier in waterfall: {m}")
     await store.collection("users").update_one({"id": user["id"]}, {"$set": {"waterfall": deduped, "updated_at": _now()}})
     return {"waterfall": deduped}
@@ -1962,6 +1980,111 @@ async def delete_anthropic_key(user: dict[str, Any] = Depends(mutating_user)):
     return {"connected": False, "provider": "anthropic", "connected_providers": get_connected_providers_map(updated)}
 
 
+@app.post("/api/keys/openai")
+async def set_openai_key(body: KeyBody, user: dict[str, Any] = Depends(mutating_user)):
+    await rate_limit("key-check", user["id"], 5)
+    key = body.api_key.strip()
+    if len(key) < 20 or not key.isascii() or any(ord(c) < 33 or ord(c) > 126 for c in key):
+        raise HTTPException(400, "Enter a valid OpenAI API key containing only printable ASCII characters")
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            try:
+                available = await fetch_all_openai_models(key, OPENAI_API_BASE, client=client)
+            except HTTPException as exc:
+                if exc.status_code == 429:
+                    raise HTTPException(429, "OpenAI rate limit reached while checking this key")
+                raise HTTPException(400, exc.detail)
+            if not available:
+                raise HTTPException(400, "This OpenAI key has no available GPT chat models")
+            # Pick the cheapest/fastest model first for a minimal Responses API verification ping
+            fast_model = next((m for m in available if any(t in m["id"].lower() for t in ("luna", "mini", "nano", "terra"))), None)
+            sol_model = next((m for m in available if "sol" in m["id"].lower() or "4.1" in m["id"].lower() or "4o" in m["id"].lower()), None)
+            verify_candidates = list(dict.fromkeys([c["id"] for c in (fast_model, sol_model, available[0]) if c]))
+            test_model_id = verify_candidates[0]
+            test: httpx.Response | None = None
+            for cand_id in verify_candidates[:3]:
+                test_model_id = cand_id
+                ping_body: dict[str, Any] = {
+                    "model": cand_id,
+                    "store": False,
+                    "max_output_tokens": 32,
+                    "input": "Reply with OK",
+                }
+                if is_openai_reasoning_model(cand_id):
+                    ping_body["reasoning"] = {"effort": "low"}
+                test = await client.post(
+                    f"{OPENAI_API_BASE}/responses",
+                    headers=openai_headers(key),
+                    json=ping_body,
+                )
+                if test.status_code == 400 and "reasoning" in ping_body:
+                    ping_body.pop("reasoning", None)
+                    test = await client.post(
+                        f"{OPENAI_API_BASE}/responses",
+                        headers=openai_headers(key),
+                        json=ping_body,
+                    )
+                if test.status_code == 200:
+                    break
+                if test.status_code in {401, 403, 429}:
+                    break
+    except HTTPException:
+        raise
+    except httpx.TimeoutException:
+        raise HTTPException(504, "Timed out while verifying this key with OpenAI. Please retry.")
+    except httpx.HTTPError:
+        raise HTTPException(502, "Could not reach OpenAI to verify this key. Please retry.")
+    assert test is not None
+    if test.status_code != 200:
+        err_msg = ""
+        try:
+            err_msg = test.json().get("error", {}).get("message", "")
+        except Exception:
+            pass
+        if test.status_code == 429:
+            raise HTTPException(429, f"OpenAI accepted the key, but quota or rate limit exceeded (429): {err_msg}" if err_msg else "OpenAI quota or rate limit reached.")
+        raise HTTPException(400, f"OpenAI verification failed (HTTP {test.status_code}): {err_msg}" if err_msg else f"OpenAI verification failed (HTTP {test.status_code}).")
+
+    fingerprint = _fingerprint(key)
+    existing = await store.collection("users").find_one({"provider_keys.openai.fingerprint": fingerprint})
+    if existing and existing["id"] != user["id"]:
+        raise HTTPException(409, "This OpenAI API key is already connected to another account")
+    ciphertext = key_cipher.encrypt(key, user["id"])
+    try:
+        await store.collection("users").update_one(
+            {"id": user["id"]},
+            {
+                "$set": {
+                    "provider_keys.openai": {
+                        "ciphertext": ciphertext,
+                        "fingerprint": fingerprint,
+                        "connected_at": _now(),
+                    }
+                }
+            },
+        )
+    except DuplicateKeyError:
+        raise HTTPException(409, "This OpenAI API key is already connected to another account")
+    updated = await store.collection("users").find_one({"id": user["id"]}) or user
+    return {
+        "connected": True,
+        "provider": "openai",
+        "verified_model": test_model_id,
+        "total_models": len(available),
+        "connected_providers": get_connected_providers_map(updated),
+    }
+
+
+@app.delete("/api/keys/openai")
+async def delete_openai_key(user: dict[str, Any] = Depends(mutating_user)):
+    await store.collection("users").update_one(
+        {"id": user["id"]},
+        {"$unset": {"provider_keys.openai": ""}},
+    )
+    updated = await store.collection("users").find_one({"id": user["id"]}) or user
+    return {"connected": False, "provider": "openai", "connected_providers": get_connected_providers_map(updated)}
+
+
 async def gemini_key(user: dict[str, Any]) -> str:
     key = resolve_user_provider_key(user, "gemini", key_cipher.decrypt)
     if not key:
@@ -1983,9 +2106,14 @@ _UNSAFE_REGEX_RE = re.compile(
 
 def _live_models_cache_key(user: dict[str, Any]) -> str:
     pk = user.get("provider_keys") if isinstance(user.get("provider_keys"), dict) else {}
-    g_fp = str(user.get("api_key_fingerprint") or (pk.get("gemini") or {}).get("fingerprint") or "")[:16]
-    a_fp = str((pk.get("anthropic") or {}).get("fingerprint") or "")[:16]
-    return f"{user.get('id', '')}:{g_fp}:{a_fp}"
+    fp_parts = [str(user.get("id", ""))]
+    for pid in SUPPORTED_PROVIDERS:
+        if pid == "gemini":
+            fp = str(user.get("api_key_fingerprint") or (pk.get("gemini") or {}).get("fingerprint") or "")[:16]
+        else:
+            fp = str((pk.get(pid) or {}).get("fingerprint") or "")[:16]
+        fp_parts.append(fp)
+    return ":".join(fp_parts)
 
 
 def _get_cached_live_models(user: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2079,6 +2207,7 @@ async def models(response: Response, user: dict[str, Any] = Depends(current_user
             GEMINI_API_BASE,
             ANTHROPIC_API_BASE,
             ANTHROPIC_API_VERSION,
+            OPENAI_API_BASE,
             client=client,
         )
     if rows:
@@ -2086,7 +2215,8 @@ async def models(response: Response, user: dict[str, Any] = Depends(current_user
     best_live = pick_best_multi_provider_model(rows)
     best_row = next((r for r in rows if r["id"] == best_live), None)
     best_label = (best_row or {}).get("display_name") or best_live or "Best Available"
-    best_provider = (best_row or {}).get("provider") or ("anthropic" if connected_map.get("anthropic") and not connected_map.get("gemini") else "gemini")
+    first_connected_provider = next((pid for pid in ACTIVE_PROVIDER_IDS if connected_map.get(pid)), "gemini")
+    best_provider = (best_row or {}).get("provider") or first_connected_provider
     auto_option = {
         "id": "antigravity-auto",
         "provider": best_provider,
@@ -2109,7 +2239,7 @@ async def models(response: Response, user: dict[str, Any] = Depends(current_user
 
 @app.get("/api/ai/providers")
 async def ai_providers(user: dict[str, Any] = Depends(current_user)):
-    """List supported AI providers (Google Gemini & Anthropic Claude active; OpenAI GPT extensible BYOK slot)."""
+    """List supported AI providers (Google Gemini, Anthropic Claude, OpenAI GPT, and extensible BYOK slots)."""
     return {"providers": list_providers_summary(user)}
 
 
@@ -2126,6 +2256,7 @@ async def ai_agents(user: dict[str, Any] = Depends(current_user)):
                     GEMINI_API_BASE,
                     ANTHROPIC_API_BASE,
                     ANTHROPIC_API_VERSION,
+                    OPENAI_API_BASE,
                     client=client,
                 )
         except Exception as exc:
@@ -3217,14 +3348,15 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
         raise HTTPException(429, "You already have 2 active AI generations running. Wait or stop one first.")
 
     connected_map = get_connected_providers_map(user)
-    gemini_api_key = resolve_user_provider_key(user, "gemini", key_cipher.decrypt)
-    anthropic_api_key = resolve_user_provider_key(user, "anthropic", key_cipher.decrypt)
     provider_api_keys: dict[str, str | None] = {
-        "gemini": gemini_api_key,
-        "anthropic": anthropic_api_key,
+        pid: resolve_user_provider_key(user, pid, key_cipher.decrypt)
+        for pid in ACTIVE_PROVIDER_IDS
     }
-    if not gemini_api_key and not anthropic_api_key:
-        raise HTTPException(428, "Connect a Gemini or Anthropic Claude API key first")
+    gemini_api_key = provider_api_keys.get("gemini")
+    anthropic_api_key = provider_api_keys.get("anthropic")
+    openai_api_key = provider_api_keys.get("openai")
+    if not any(provider_api_keys.values()):
+        raise HTTPException(428, "Connect a Google Gemini, Anthropic Claude, or OpenAI API key first")
     if not body.model:
         raise HTTPException(400, "Choose an available model first")
 
@@ -3238,7 +3370,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
     user_waterfall = normalize_waterfall(user_doc.get("waterfall"))
 
     if raw_model.lower() in {"antigravity-auto", "antigravity", "antigravity-preview-09-2026", "antigravity-preview-latest"} or raw_model.lower().startswith("antigravity-preview"):
-        # Dynamically pick the strongest live chat model across ALL connected BYOK keys (Gemini &/or Claude)
+        # Dynamically pick the strongest live chat model across ALL connected BYOK keys (any 1, 2, 3, or N providers!)
         resolved_auto: str | None = None
         try:
             async with httpx.AsyncClient(timeout=12.0) as list_client:
@@ -3248,6 +3380,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                     GEMINI_API_BASE,
                     ANTHROPIC_API_BASE,
                     ANTHROPIC_API_VERSION,
+                    OPENAI_API_BASE,
                     client=list_client,
                 )
             if live_models_cache:
@@ -3258,7 +3391,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
         if resolved_auto:
             primary_provider, model = parse_provider_model(resolved_auto)
         else:
-            # Pick first waterfall entry whose provider key is connected, or default for active provider
+            # Pick first waterfall entry whose provider key is connected, or default for the first connected provider
             fallback_picked: tuple[str, str] | None = None
             for wf_cand in user_waterfall:
                 wf_p, wf_m = parse_provider_model(wf_cand)
@@ -3267,24 +3400,23 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                     break
             if fallback_picked:
                 primary_provider, model = fallback_picked
-            elif anthropic_api_key and not gemini_api_key:
-                primary_provider, model = "anthropic", "claude-sonnet-5-5"
             else:
-                primary_provider, model = "gemini", "gemini-3.8-flash"
+                first_connected = next((pid for pid in ACTIVE_PROVIDER_IDS if provider_api_keys.get(pid)), "gemini")
+                primary_provider, model = first_connected, default_model_for_provider(first_connected)
         saved_model_name = f"Antigravity ({model})"
     else:
-        # Preserve the exact model the user selected (supports Gemini + Anthropic Claude models verbatim!)
+        # Preserve the exact model the user selected across ALL active providers verbatim!
         req_provider, parsed_model = parse_provider_model(raw_model)
-        if req_provider not in {"gemini", "anthropic"}:
-            raise HTTPException(400, f"Provider '{req_provider}' is not active yet. Connect a Gemini or Anthropic Claude model.")
+        if req_provider not in ACTIVE_PROVIDER_IDS:
+            raise HTTPException(400, f"Provider '{req_provider}' is not active yet. Connect a supported AI provider model.")
         if not provider_api_keys.get(req_provider):
-            label = "Anthropic Claude" if req_provider == "anthropic" else "Google Gemini"
+            label = provider_display_name(req_provider)
             raise HTTPException(428, f"Connect your {label} API key first to use '{parsed_model or raw_model}'.")
         if not parsed_model:
-            parsed_model = "claude-sonnet-5-5" if req_provider == "anthropic" else "gemini-3.8-flash"
+            parsed_model = default_model_for_provider(req_provider)
         primary_provider, model = req_provider, parsed_model
         saved_model_name = f"Antigravity ({model})" if is_antigravity else model
-    if not re.fullmatch(r"[a-zA-Z0-9._-]{3,100}", model):
+    if not re.fullmatch(r"[a-zA-Z0-9._:-]{3,100}", model) or ".." in model:
         raise HTTPException(400, "Invalid model identifier")
 
     is_plan_mode = body.mode == "plan"
@@ -3458,14 +3590,14 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
         },
         {
             "name": "generate_image_asset",
-            "description": "Nano Banana 3 / 2.1 image tool: generate or edit custom PNG/WebP game sprites (set transparent=true for native alpha-transparent PNG sprites!), tilesets, icons, UI illustrations, textures, or backgrounds directly into the project AND display the generated image inline in chat. Optionally pass existing project image paths in 'reference_paths' for image editing or character consistency.",
+            "description": "AI Sprite & Image Studio (Nano Banana 3 / OpenAI GPT Image 2.6): generate or edit custom PNG/WebP game sprites (set transparent=true for native alpha-transparent PNG sprites!), tilesets, icons, UI illustrations, textures, or backgrounds directly into the project AND display inline in chat. Optionally pass existing project image paths in 'reference_paths' for image editing or character consistency.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
                     "path": {"type": "STRING", "description": "Destination image path ending in .png, .jpg, or .webp (use .png when transparent=true, e.g. 'assets/hero.png')."},
                     "prompt": {"type": "STRING", "description": "Detailed visual art prompt describing style, palette, lighting, and framing."},
                     "aspect_ratio": {"type": "STRING", "description": "Optional aspect ratio: '1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3', or '21:9'."},
-                    "transparent": {"type": "BOOLEAN", "description": "Set true for game sprites/icons/items needing a native transparent alpha PNG background (Nano Banana 3)."},
+                    "transparent": {"type": "BOOLEAN", "description": "Set true for game sprites/icons/items needing a native transparent alpha PNG background."},
                     "reference_paths": {
                         "type": "ARRAY",
                         "items": {"type": "STRING"},
@@ -3477,13 +3609,13 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
         },
         {
             "name": "generate_audio_asset",
-            "description": "Gemini 3.8 Flash TTS tool: synthesize expressive WAV voiceovers, arcade announcer cues ('READY, GO!', 'GAME OVER!'), NPC dialogue, or narration directly into the project AND display an inline audio player in chat.",
+            "description": "AI Voice & Narration Studio (Gemini 3.8 TTS / OpenAI GPT-Audio-1.5): synthesize expressive WAV voiceovers, arcade announcer cues ('READY, GO!', 'GAME OVER!'), NPC dialogue, or narration directly into the project AND display an inline audio player in chat.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
                     "path": {"type": "STRING", "description": "Destination audio path ending in .wav (e.g. 'assets/audio/ready.wav')."},
                     "text": {"type": "STRING", "description": "Spoken line to synthesize verbatim."},
-                    "voice": {"type": "STRING", "description": "Optional voice: 'Kore', 'Puck', 'Charon', 'Fenrir', 'Aoede', 'Leda', 'Orus', or 'Zephyr'."},
+                    "voice": {"type": "STRING", "description": "Optional voice: Gemini ('Kore', 'Puck', 'Charon', 'Fenrir', 'Aoede', 'Leda', 'Orus', 'Zephyr') or OpenAI ('coral', 'marin', 'cedar', 'alloy', 'ash', 'ballad', 'echo', 'sage', 'shimmer', 'verse')."},
                     "style": {"type": "STRING", "description": "Optional vocal direction (e.g. 'energetic arcade announcer', 'calm sci-fi narrator')."},
                 },
                 "required": ["path", "text"],
@@ -3547,16 +3679,17 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
         {"name": "stop_game_playtest", "description": "End active AI playtest and release all held keys.", "parameters": {"type": "OBJECT", "properties": {}}},
     ]
 
+    has_media_provider = bool(gemini_api_key or openai_api_key)
     func_tools = list(read_only_tools) if is_plan_mode else (read_only_tools + write_tools)
-    # Only expose Gemini-powered media tools when a Gemini API key is connected (available to BOTH Gemini and Claude!)
-    if not gemini_api_key:
+    # Expose native raster image & TTS tools whenever Google Gemini OR OpenAI is connected (shared across ALL active models!)
+    if not has_media_provider:
         func_tools = [t for t in func_tools if t["name"] not in {"generate_image_asset", "generate_audio_asset"}]
     if is_antigravity:
-        if gemini_api_key:
+        if has_media_provider:
             func_tools.append(
                 {
                     "name": "search_grounding",
-                    "description": "Perform live Google web search grounding via Gemini for modern Web APIs, React/TS docs, Canvas/WebGL formulas, or Web Audio recipes.",
+                    "description": "Perform live web search grounding (Google Search via Gemini and/or OpenAI Web Search) for modern Web APIs, React/TS docs, Canvas/WebGL formulas, or Web Audio recipes.",
                     "parameters": {"type": "OBJECT", "properties": {"query": {"type": "STRING"}}, "required": ["query"]},
                 }
             )
@@ -3569,13 +3702,13 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                 },
                 {
                     "name": "delegate_agent_task",
-                    "description": "Consult another available specialist agent or connected AI model/provider (e.g. 'architect', 'gameplay_engineer', 'shader_graphics', 'ui_ux_designer', 'qa_debugger', or target_model='anthropic', 'gemini', or any exact model ID from list_available_agents) for focused design, math, shader, or root-cause review.",
+                    "description": "Consult another available specialist agent or connected AI model/provider (e.g. 'architect', 'gameplay_engineer', 'shader_graphics', 'ui_ux_designer', 'qa_debugger', or target_model='gemini', 'anthropic', 'openai', or any exact model ID from list_available_agents) for focused design, math, shader, or root-cause review.",
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
                             "agent_id": {"type": "STRING", "description": "Specialist role: 'architect', 'gameplay_engineer', 'shader_graphics', 'ui_ux_designer', or 'qa_debugger'."},
                             "task": {"type": "STRING", "description": "Clear, focused problem or specification for the specialist sub-agent."},
-                            "target_model": {"type": "STRING", "description": "Optional provider shorthand ('anthropic' or 'gemini') or specific model ID from list_available_agents (omit to auto-pick best model for the specialist)."},
+                            "target_model": {"type": "STRING", "description": "Optional provider shorthand ('gemini', 'anthropic', 'openai') or specific model ID from list_available_agents (omit to auto-pick best model for the specialist)."},
                             "context_snippets": {"type": "STRING", "description": "Optional relevant code excerpts or console errors to inspect."},
                         },
                         "required": ["agent_id", "task"],
@@ -3656,13 +3789,13 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                 if (
                     wf_id
                     and ".." not in wf_id
-                    and re.fullmatch(r"[a-zA-Z0-9._-]{3,100}", wf_id)
+                    and re.fullmatch(r"[a-zA-Z0-9._:-]{3,100}", wf_id)
                     and provider_api_keys.get(wf_p)
                     and (wf_p, wf_id) not in chain_pairs
                 ):
                     chain_pairs.append((wf_p, wf_id))
         elif live_models_cache:
-            # Prefer same-provider fallbacks first, then cross-provider fallbacks if user connected both keys!
+            # Prefer same-provider fallbacks first, then cross-provider fallbacks across ALL other connected providers!
             same_prov = [
                 (m.get("provider") or parse_provider_model(str(m["id"]))[0], str(m["id"]))
                 for m in live_models_cache
@@ -3673,25 +3806,30 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                 for m in live_models_cache
                 if not m.get("dynamic") and m.get("id") and (m.get("provider") or parse_provider_model(str(m["id"]))[0]) != primary_provider
             ]
-            for pair in same_prov + other_prov:
+            picked_other_provs: set[str] = set()
+            balanced_other: list[tuple[str, str]] = []
+            for p_pair in other_prov:
+                if p_pair[0] not in picked_other_provs and provider_api_keys.get(p_pair[0]):
+                    picked_other_provs.add(p_pair[0])
+                    balanced_other.append(p_pair)
+            for pair in same_prov[:3] + balanced_other + other_prov:
                 if provider_api_keys.get(pair[0]) and pair not in chain_pairs:
                     chain_pairs.append(pair)
-                if len(chain_pairs) >= 4:
+                if len(chain_pairs) >= 5:
                     break
         else:
             default_pairs: list[tuple[str, str]] = []
-            if primary_provider == "anthropic":
-                default_pairs.extend([("anthropic", "claude-sonnet-5-5"), ("anthropic", "claude-haiku-5-5")])
-                if gemini_api_key:
-                    default_pairs.extend([("gemini", "gemini-3.8-flash"), ("gemini", "gemini-3.6-flash")])
-            else:
-                default_pairs.extend([("gemini", m) for m in user_waterfall])
-                if anthropic_api_key:
-                    default_pairs.append(("anthropic", "claude-sonnet-5-5"))
+            for wf_m in default_waterfall_for_connected_providers({primary_provider: True}):
+                p_id, m_id = parse_provider_model(wf_m)
+                if m_id:
+                    default_pairs.append((p_id, m_id))
+            for other_pid in ACTIVE_PROVIDER_IDS:
+                if other_pid != primary_provider and provider_api_keys.get(other_pid):
+                    default_pairs.append((other_pid, default_model_for_provider(other_pid)))
             for pair in default_pairs:
                 if provider_api_keys.get(pair[0]) and pair not in chain_pairs:
                     chain_pairs.append(pair)
-                if len(chain_pairs) >= 4:
+                if len(chain_pairs) >= 5:
                     break
 
     chain_info = [
@@ -3714,6 +3852,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
         max_calls = 50 if is_antigravity else 24
         current_chain_idx = 0
         disable_thinking_models: set[str] = set()
+        disable_summary_models: set[str] = set()
         disable_cache_models: set[str] = set()
         cap_4096_models: set[str] = set()
         prompt_cache: dict[tuple[str, str], str] = {}
@@ -3793,6 +3932,8 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                             (int(m["output_token_limit"]) for m in live_models_cache if m.get("id") == active_model and isinstance(m.get("output_token_limit"), int)),
                             None,
                         )
+                        if active_model in cap_4096_models:
+                            live_out_lim = min(live_out_lim or 4096, 4096)
                         if active_model in cap_4096_models:
                             live_out_lim = min(live_out_lim or 4096, 4096)
                         can_think = (
@@ -4021,6 +4162,271 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                         except Exception as exc:
                             logger.warning("Anthropic stream connection error: %s", exc)
                             failed_reason = "Anthropic upstream connection interrupted"
+                    elif active_provider == "openai":
+                        # ---- OPENAI GPT STREAMING ENGINE (Responses API: POST /v1/responses) ----
+                        live_out_lim = next(
+                            (int(m["output_token_limit"]) for m in live_models_cache if m.get("id") == active_model and isinstance(m.get("output_token_limit"), int)),
+                            None,
+                        )
+                        if active_model in cap_4096_models:
+                            live_out_lim = min(live_out_lim or 4096, 4096)
+                        use_oai_summary = active_model not in disable_summary_models
+                        can_reason = active_model not in disable_thinking_models
+                        if can_reason:
+                            oai_reason_cfg, oai_max_out = build_openai_reasoning_config(
+                                active_model,
+                                is_antigravity,
+                                is_plan_mode,
+                                include_summary=use_oai_summary,
+                                model_output_limit=live_out_lim,
+                            )
+                        else:
+                            oai_reason_cfg, oai_max_out = (
+                                None,
+                                openai_safe_max_output_tokens(active_model, 16384, model_output_limit=live_out_lim),
+                            )
+                        oai_input = canonical_history_to_openai(
+                            canonical_history,
+                            keep_recent_images=2,
+                            active_model=active_model,
+                        )
+                        oai_tools = format_tools_for_provider(canonical_tools, "openai")
+                        oai_body: dict[str, Any] = {
+                            "model": active_model,
+                            "instructions": system_prompt,
+                            "input": oai_input,
+                            "max_output_tokens": oai_max_out,
+                            "store": False,
+                            "stream": True,
+                        }
+                        if active_model not in disable_cache_models:
+                            oai_body["prompt_cache_key"] = hashlib.sha256(f"yulya:{user['id']}:{pid}".encode("utf-8")).hexdigest()[:40]
+                        if oai_reason_cfg:
+                            oai_body["reasoning"] = oai_reason_cfg
+                            oai_body["include"] = ["reasoning.encrypted_content"]
+                        if oai_tools:
+                            oai_body["tools"] = oai_tools
+
+                        oai_items_by_index: dict[int, dict[str, Any]] = {}
+                        oai_final_output: list[dict[str, Any]] = []
+                        saw_oai_completed = False
+                        saw_oai_streamed_text = False
+                        saw_oai_streamed_reasoning = False
+                        try:
+                            async with client.stream(
+                                "POST",
+                                f"{OPENAI_API_BASE}/responses",
+                                headers=openai_headers(active_key),
+                                json=oai_body,
+                            ) as resp:
+                                if resp.status_code in {429, 503}:
+                                    raw_body = await resp.aread()
+                                    err_text = ""
+                                    try:
+                                        err_text = json.loads(raw_body.decode()).get("error", {}).get("message", "")
+                                    except Exception:
+                                        pass
+                                    code_lbl = "OpenAI overloaded (503)" if resp.status_code == 503 else "OpenAI rate limit reached (429)"
+                                    failed_reason = f"{code_lbl}: {err_text}" if err_text else code_lbl
+                                elif resp.status_code != 200:
+                                    raw_body = await resp.aread()
+                                    err_text = ""
+                                    try:
+                                        err_text = json.loads(raw_body.decode()).get("error", {}).get("message", "")
+                                    except Exception:
+                                        err_text = raw_body.decode("utf-8", "replace")[:400]
+                                    low_err = err_text.lower()
+                                    if (
+                                        resp.status_code == 400
+                                        and oai_reason_cfg
+                                        and "summary" in oai_reason_cfg
+                                        and any(k in low_err for k in ("summary", "organization", "verified", "verification"))
+                                    ):
+                                        disable_summary_models.add(active_model)
+                                        retry_model_config = True
+                                    elif (
+                                        resp.status_code == 400
+                                        and oai_reason_cfg
+                                        and any(k in low_err for k in ("reasoning", "effort", "include"))
+                                    ):
+                                        disable_thinking_models.add(active_model)
+                                        retry_model_config = True
+                                    elif (
+                                        resp.status_code == 400
+                                        and "prompt_cache_key" in oai_body
+                                        and "prompt_cache" in low_err
+                                    ):
+                                        disable_cache_models.add(active_model)
+                                        retry_model_config = True
+                                    elif (
+                                        resp.status_code == 400
+                                        and active_model not in cap_4096_models
+                                        and oai_max_out > 4096
+                                        and "max_output_tokens" in low_err
+                                    ):
+                                        cap_4096_models.add(active_model)
+                                        retry_model_config = True
+                                    else:
+                                        failed_reason = f"OpenAI API error ({resp.status_code}): {err_text}" if err_text else f"OpenAI API error ({resp.status_code})"
+                                else:
+                                    async for line in _iter_lines_with_keepalive(resp, interval=15.0):
+                                        if line is None:
+                                            yield ": keepalive\n\n"
+                                            last_sse_emit = time.time()
+                                            continue
+                                        if time.time() - last_sse_emit > 15:
+                                            yield ": keepalive\n\n"
+                                            last_sse_emit = time.time()
+                                        if not line.startswith("data:"):
+                                            continue
+                                        raw_o = line[5:].strip()
+                                        if not raw_o or raw_o == "[DONE]":
+                                            continue
+                                        try:
+                                            payload = json.loads(raw_o)
+                                        except json.JSONDecodeError:
+                                            continue
+                                        evt_type = str(payload.get("type") or "")
+                                        if evt_type == "error":
+                                            err_obj = payload.get("error") if isinstance(payload.get("error"), dict) else payload
+                                            failed_reason = f"OpenAI stream error: {err_obj.get('message') or err_obj.get('code') or 'upstream error'}"
+                                            break
+                                        elif evt_type == "response.failed":
+                                            resp_err = ((payload.get("response") or {}).get("error") or {})
+                                            failed_reason = f"OpenAI response failed: {resp_err.get('message') or resp_err.get('code') or 'upstream failure'}"
+                                            break
+                                        elif evt_type == "response.output_item.added":
+                                            idx_o = int(payload.get("output_index", len(oai_items_by_index)))
+                                            item_obj = payload.get("item")
+                                            if isinstance(item_obj, dict):
+                                                oai_items_by_index[idx_o] = dict(item_obj)
+                                        elif evt_type == "response.reasoning_summary_text.delta":
+                                            t_delta = str(payload.get("delta") or "")
+                                            if t_delta:
+                                                saw_oai_streamed_reasoning = True
+                                                thought_text.append(t_delta)
+                                                yield "event: thought\ndata: " + json.dumps({"text": t_delta}) + "\n\n"
+                                                last_sse_emit = time.time()
+                                        elif evt_type == "response.reasoning_summary_part.done":
+                                            if saw_oai_streamed_reasoning:
+                                                thought_text.append("\n")
+                                                yield "event: thought\ndata: " + json.dumps({"text": "\n"}) + "\n\n"
+                                                last_sse_emit = time.time()
+                                        elif evt_type == "response.output_text.delta":
+                                            tx_delta = str(payload.get("delta") or "")
+                                            if tx_delta:
+                                                saw_oai_streamed_text = True
+                                                call_text_generated.append(tx_delta)
+                                                response_text.append(tx_delta)
+                                                yield "event: token\ndata: " + json.dumps({"text": tx_delta}) + "\n\n"
+                                                last_sse_emit = time.time()
+                                        elif evt_type == "response.refusal.delta":
+                                            rf_delta = str(payload.get("delta") or "")
+                                            if rf_delta:
+                                                saw_oai_streamed_text = True
+                                                call_text_generated.append(rf_delta)
+                                                response_text.append(rf_delta)
+                                                yield "event: token\ndata: " + json.dumps({"text": rf_delta}) + "\n\n"
+                                                last_sse_emit = time.time()
+                                        elif evt_type == "response.function_call_arguments.delta":
+                                            idx_o = int(payload.get("output_index", 0))
+                                            cur_it = oai_items_by_index.get(idx_o)
+                                            if cur_it and cur_it.get("type") == "function_call":
+                                                cur_it["arguments"] = str(cur_it.get("arguments") or "") + str(payload.get("delta") or "")
+                                        elif evt_type == "response.function_call_arguments.done":
+                                            idx_o = int(payload.get("output_index", 0))
+                                            cur_it = oai_items_by_index.get(idx_o)
+                                            if cur_it and cur_it.get("type") == "function_call" and payload.get("arguments") is not None:
+                                                cur_it["arguments"] = str(payload["arguments"])
+                                        elif evt_type == "response.output_item.done":
+                                            idx_o = int(payload.get("output_index", len(oai_items_by_index)))
+                                            item_obj = payload.get("item")
+                                            if isinstance(item_obj, dict):
+                                                oai_items_by_index[idx_o] = dict(item_obj)
+                                        elif evt_type in {"response.completed", "response.incomplete"}:
+                                            saw_oai_completed = True
+                                            resp_obj = payload.get("response") or {}
+                                            u = resp_obj.get("usage") or {}
+                                            if u:
+                                                call_input_tokens = int(u.get("input_tokens") or call_input_tokens)
+                                                call_output_tokens = int(u.get("output_tokens") or call_output_tokens)
+                                                call_total_tokens = int(u.get("total_tokens") or (call_input_tokens + call_output_tokens))
+                                            if isinstance(resp_obj.get("output"), list) and resp_obj["output"]:
+                                                oai_final_output = [dict(it) for it in resp_obj["output"] if isinstance(it, dict)]
+                                            if evt_type == "response.incomplete":
+                                                inc_reason = str(((resp_obj.get("incomplete_details") or {}).get("reason")) or "max_output_tokens")
+                                                if inc_reason == "max_output_tokens":
+                                                    turn_interrupted_by_tokens = True
+                                                else:
+                                                    failed_reason = f"OpenAI response incomplete ({inc_reason})"
+
+                                    final_oai_items = oai_final_output or [v for _, v in sorted(oai_items_by_index.items())]
+                                    has_unclosed_oai_tool = False
+                                    for idx_f, item_f in enumerate(final_oai_items):
+                                        itype = item_f.get("type")
+                                        if itype == "reasoning":
+                                            raw_assistant_parts.append(item_f)
+                                            sum_parts = [
+                                                str(sp.get("text") or "")
+                                                for sp in (item_f.get("summary") or [])
+                                                if isinstance(sp, dict) and sp.get("text")
+                                            ]
+                                            sum_txt = "\n".join(sum_parts).strip()
+                                            if sum_txt:
+                                                canonical_assistant_blocks.append({"type": "thought", "text": sum_txt})
+                                                if not saw_oai_streamed_reasoning:
+                                                    thought_text.append(sum_txt)
+                                                    yield "event: thought\ndata: " + json.dumps({"text": sum_txt}) + "\n\n"
+                                        elif itype == "message":
+                                            raw_assistant_parts.append(item_f)
+                                            msg_txt_chunks: list[str] = []
+                                            for cp in item_f.get("content") or []:
+                                                if isinstance(cp, dict) and cp.get("type") in {"output_text", "refusal"} and cp.get("text"):
+                                                    msg_txt_chunks.append(str(cp["text"]))
+                                                elif isinstance(cp, dict) and cp.get("type") == "refusal" and cp.get("refusal"):
+                                                    msg_txt_chunks.append(str(cp["refusal"]))
+                                            msg_txt = "".join(msg_txt_chunks)
+                                            if msg_txt:
+                                                canonical_assistant_blocks.append({"type": "text", "text": msg_txt})
+                                                if not saw_oai_streamed_text:
+                                                    call_text_generated.append(msg_txt)
+                                                    response_text.append(msg_txt)
+                                                    yield "event: token\ndata: " + json.dumps({"text": msg_txt}) + "\n\n"
+                                        elif itype == "function_call":
+                                            raw_args_str = str(item_f.get("arguments") or "").strip()
+                                            parsed_in: dict[str, Any] = {}
+                                            parse_err: str | None = None
+                                            if raw_args_str:
+                                                try:
+                                                    loaded_in = json.loads(raw_args_str)
+                                                    if isinstance(loaded_in, dict):
+                                                        parsed_in = loaded_in
+                                                    else:
+                                                        parse_err = "Tool input JSON must be an object."
+                                                except json.JSONDecodeError as je:
+                                                    if not saw_oai_completed:
+                                                        has_unclosed_oai_tool = True
+                                                    parsed_in = {}
+                                                    parse_err = f"Malformed JSON arguments ({je.msg}). Retry with valid JSON or smaller edit_file patches."
+                                            fc_call_id = str(item_f.get("call_id") or item_f.get("id") or f"call_o_{calls}_{idx_f}")
+                                            fc_name = str(item_f.get("name") or "")
+                                            raw_assistant_parts.append(item_f)
+                                            canonical_assistant_blocks.append({"type": "tool_call", "id": fc_call_id, "name": fc_name, "args": parsed_in})
+                                            tc_entry_o: dict[str, Any] = {"id": fc_call_id, "name": fc_name, "args": parsed_in}
+                                            if parse_err:
+                                                tc_entry_o["_parse_error"] = parse_err
+                                            tool_calls.append(tc_entry_o)
+
+                                    if not saw_oai_completed and not failed_reason and not turn_interrupted_by_tokens:
+                                        if has_unclosed_oai_tool:
+                                            failed_reason = "OpenAI stream closed unexpectedly mid-tool call"
+                                        elif not tool_calls and not call_text_generated:
+                                            failed_reason = "OpenAI stream closed unexpectedly before producing a response"
+                        except httpx.TimeoutException:
+                            failed_reason = "OpenAI upstream request timed out"
+                        except Exception as exc:
+                            logger.warning("OpenAI stream connection error: %s", exc)
+                            failed_reason = "OpenAI upstream connection interrupted"
                     else:
                         # ---- GOOGLE GEMINI STREAMING ENGINE (:streamGenerateContent?alt=sse) ----
                         gem_contents = canonical_history_to_gemini(canonical_history, keep_recent_images=2, active_model=active_model)
@@ -4450,6 +4856,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                             GEMINI_API_BASE,
                                             ANTHROPIC_API_BASE,
                                             ANTHROPIC_API_VERSION,
+                                            OPENAI_API_BASE,
                                             client=client,
                                         )
                                     except Exception:
@@ -4467,6 +4874,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                                 GEMINI_API_BASE,
                                                 ANTHROPIC_API_BASE,
                                                 ANTHROPIC_API_VERSION,
+                                                OPENAI_API_BASE,
                                                 client=client,
                                             )
                                         except Exception:
@@ -4491,6 +4899,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                             client=client,
                                             anthropic_api_base=ANTHROPIC_API_BASE,
                                             anthropic_version=ANTHROPIC_API_VERSION,
+                                            openai_api_base=OPENAI_API_BASE,
                                         )
                                     )
                                     try:
@@ -4663,8 +5072,8 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                     yield "event: tool\ndata: " + json.dumps({"name": "rename_file", "path": new_rel, "old_path": old_rel}) + "\n\n"
                                     yield "event: files_changed\ndata: " + json.dumps({"paths": [new_rel], "deleted": [old_rel]}) + "\n\n"
                             elif name == "generate_image_asset":
-                                if not gemini_api_key:
-                                    result = {"error": "generate_image_asset requires a connected Google Gemini API key. In Claude-only mode, craft crisp inline/file SVGs or procedural Canvas 2D/WebGL sprites instead."}
+                                if not gemini_api_key and not openai_api_key:
+                                    result = {"error": "generate_image_asset requires a connected Google Gemini or OpenAI API key. In Claude-only mode, craft crisp inline/file SVGs or procedural Canvas 2D/WebGL sprites instead."}
                                 elif generated_media_this_turn >= 6:
                                     result = {"error": "Per-turn media generation cap (6 assets) reached. Ask the user before generating more assets."}
                                 else:
@@ -4694,23 +5103,56 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                             except Exception:
                                                 continue
                                     aspect_val = str(args.get("aspect_ratio") or "").strip() or None
-                                    yield "event: status\ndata: " + json.dumps({"message": f"Generating '{rel}' with Nano Banana {'3 (Transparent PNG)' if want_transparent else '3'}…"}) + "\n\n"
-                                    img_task = asyncio.create_task(
-                                        generate_image_nano_banana(
-                                            gemini_api_key,
-                                            GEMINI_API_BASE,
-                                            prompt_val,
-                                            aspect_ratio=aspect_val,
-                                            reference_images=ref_imgs or None,
-                                            transparent=want_transparent,
-                                        )
-                                    )
+                                    img_engine_order: list[str] = []
+                                    if active_provider == "openai" and openai_api_key:
+                                        img_engine_order.append("openai")
+                                    if gemini_api_key and "gemini" not in img_engine_order:
+                                        img_engine_order.append("gemini")
+                                    if openai_api_key and "openai" not in img_engine_order:
+                                        img_engine_order.append("openai")
+                                    primary_img_label = "OpenAI GPT Image" if img_engine_order[0] == "openai" else "Nano Banana 3"
+                                    yield "event: status\ndata: " + json.dumps({"message": f"Generating '{rel}' with {primary_img_label}{' (Transparent PNG)' if want_transparent else ''}…"}) + "\n\n"
+
+                                    async def _run_image_gen_with_failover() -> tuple[bytes, str, str]:
+                                        last_exc: Exception | None = None
+                                        for eng in img_engine_order:
+                                            try:
+                                                if eng == "openai" and openai_api_key:
+                                                    b_out, m_out = await generate_image_openai(
+                                                        openai_api_key,
+                                                        prompt_val,
+                                                        openai_api_base=OPENAI_API_BASE,
+                                                        aspect_ratio=aspect_val,
+                                                        reference_images=ref_imgs or None,
+                                                        transparent=want_transparent,
+                                                        output_ext=Path(rel).suffix.lower(),
+                                                        user_id=user["id"],
+                                                    )
+                                                    return b_out, m_out, "openai"
+                                                if eng == "gemini" and gemini_api_key:
+                                                    b_out, m_out = await generate_image_nano_banana(
+                                                        gemini_api_key,
+                                                        GEMINI_API_BASE,
+                                                        prompt_val,
+                                                        aspect_ratio=aspect_val,
+                                                        reference_images=ref_imgs or None,
+                                                        transparent=want_transparent,
+                                                    )
+                                                    return b_out, m_out, "gemini"
+                                            except Exception as eng_exc:
+                                                last_exc = eng_exc
+                                                logger.warning("Image generation failover after %s error: %s", eng, eng_exc)
+                                        if last_exc:
+                                            raise last_exc
+                                        raise HTTPException(502, "No image generation provider succeeded")
+
+                                    img_task = asyncio.create_task(_run_image_gen_with_failover())
                                     try:
                                         while not img_task.done():
                                             done_set, _ = await asyncio.wait({img_task}, timeout=5.0)
                                             if not done_set:
                                                 yield ": keepalive\n\n"
-                                        raw_img, img_mime = img_task.result()
+                                        raw_img, img_mime, img_provider_used = img_task.result()
                                     finally:
                                         if not img_task.done():
                                             img_task.cancel()
@@ -4727,17 +5169,16 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                         "size": len(raw_img),
                                     }
                                     turn_media.append(media_item)
-                                    # Attach generated image back to model if within Anthropic's 5 MB base64 image ceiling (~3.5 MiB raw)
                                     if len(raw_img) <= 3_500_000:
                                         tc_images.append((img_mime, base64.b64encode(raw_img).decode("ascii")))
-                                    result = {"generated_image": rel, "url": media_url, "size": len(raw_img), "mime_type": img_mime, "transparent": want_transparent}
+                                    result = {"generated_image": rel, "url": media_url, "size": len(raw_img), "mime_type": img_mime, "transparent": want_transparent, "engine": img_provider_used}
                                     turn_tools.append({"name": "generate_image_asset", "path": rel})
                                     yield "event: media\ndata: " + json.dumps(media_item) + "\n\n"
                                     yield "event: tool\ndata: " + json.dumps({"name": "generate_image_asset", "path": rel}) + "\n\n"
                                     yield "event: files_changed\ndata: " + json.dumps({"paths": [rel]}) + "\n\n"
                             elif name == "generate_audio_asset":
-                                if not gemini_api_key:
-                                    result = {"error": "generate_audio_asset requires a connected Google Gemini API key. In Claude-only mode, synthesize SFX and music directly with the Web Audio API."}
+                                if not gemini_api_key and not openai_api_key:
+                                    result = {"error": "generate_audio_asset requires a connected Google Gemini or OpenAI API key. In Claude-only mode, synthesize SFX and music directly with the Web Audio API."}
                                 elif generated_media_this_turn >= 6:
                                     result = {"error": "Per-turn media generation cap (6 assets) reached. Ask the user before generating more assets."}
                                 else:
@@ -4747,18 +5188,50 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                     rel = files_store._relative(str(args.get("path") or "assets/audio/voice.wav"))
                                     if Path(rel).suffix.lower() != ".wav":
                                         raise HTTPException(400, "Audio asset path must end in .wav")
-                                    tts_voice = str(args.get("voice") or "Kore")
+                                    tts_voice = str(args.get("voice") or ("coral" if active_provider == "openai" and not gemini_api_key else "Kore"))
                                     tts_style = str(args.get("style") or "clear and expressive")
-                                    yield "event: status\ndata: " + json.dumps({"message": f"Synthesizing '{rel}' ({tts_voice}) with Gemini 3.8 TTS…"}) + "\n\n"
-                                    tts_task = asyncio.create_task(
-                                        generate_tts_gemini(gemini_api_key, GEMINI_API_BASE, tts_text, tts_voice, tts_style)
-                                    )
+                                    tts_engine_order: list[str] = []
+                                    if active_provider == "openai" and openai_api_key:
+                                        tts_engine_order.append("openai")
+                                    if gemini_api_key and "gemini" not in tts_engine_order:
+                                        tts_engine_order.append("gemini")
+                                    if openai_api_key and "openai" not in tts_engine_order:
+                                        tts_engine_order.append("openai")
+                                    primary_tts_label = "OpenAI Audio" if tts_engine_order[0] == "openai" else "Gemini 3.8 TTS"
+                                    yield "event: status\ndata: " + json.dumps({"message": f"Synthesizing '{rel}' ({tts_voice}) with {primary_tts_label}…"}) + "\n\n"
+
+                                    async def _run_tts_with_failover() -> tuple[bytes, str, str]:
+                                        last_exc: Exception | None = None
+                                        for eng in tts_engine_order:
+                                            try:
+                                                if eng == "openai" and openai_api_key:
+                                                    w_out, m_out = await generate_audio_openai(
+                                                        openai_api_key,
+                                                        tts_text,
+                                                        tts_voice,
+                                                        tts_style,
+                                                        openai_api_base=OPENAI_API_BASE,
+                                                    )
+                                                    return w_out, m_out, "openai"
+                                                if eng == "gemini" and gemini_api_key:
+                                                    w_out, m_out = await generate_tts_gemini(
+                                                        gemini_api_key, GEMINI_API_BASE, tts_text, tts_voice, tts_style
+                                                    )
+                                                    return w_out, m_out, "gemini"
+                                            except Exception as eng_exc:
+                                                last_exc = eng_exc
+                                                logger.warning("Audio synthesis failover after %s error: %s", eng, eng_exc)
+                                        if last_exc:
+                                            raise last_exc
+                                        raise HTTPException(502, "No audio synthesis provider succeeded")
+
+                                    tts_task = asyncio.create_task(_run_tts_with_failover())
                                     try:
                                         while not tts_task.done():
                                             done_set, _ = await asyncio.wait({tts_task}, timeout=5.0)
                                             if not done_set:
                                                 yield ": keepalive\n\n"
-                                        raw_wav, wav_mime = tts_task.result()
+                                        raw_wav, wav_mime, tts_provider_used = tts_task.result()
                                     finally:
                                         if not tts_task.done():
                                             tts_task.cancel()
@@ -4775,7 +5248,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                         "size": len(raw_wav),
                                     }
                                     turn_media.append(media_item)
-                                    result = {"generated_audio": rel, "url": media_url, "voice": tts_voice, "size": len(raw_wav), "mime_type": wav_mime}
+                                    result = {"generated_audio": rel, "url": media_url, "voice": tts_voice, "size": len(raw_wav), "mime_type": wav_mime, "engine": tts_provider_used}
                                     turn_tools.append({"name": "generate_audio_asset", "path": rel})
                                     yield "event: media\ndata: " + json.dumps(media_item) + "\n\n"
                                     yield "event: tool\ndata: " + json.dumps({"name": "generate_audio_asset", "path": rel}) + "\n\n"
@@ -4915,12 +5388,31 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                             elif name == "search_grounding":
                                 if not is_antigravity:
                                     result = {"error": "search_grounding is available in Antigravity mode only"}
-                                elif not gemini_api_key:
-                                    result = {"error": "search_grounding requires a connected Google Gemini API key. Use url_fetch(url) to inspect public documentation directly."}
+                                elif not gemini_api_key and not openai_api_key:
+                                    result = {"error": "search_grounding requires a connected Google Gemini or OpenAI API key. Use url_fetch(url) to inspect public documentation directly."}
                                 else:
                                     sq = str(args.get("query", "")).strip()
-                                    yield "event: status\ndata: " + json.dumps({"message": f"Grounding with Google Search: '{sq}'…"}) + "\n\n"
-                                    sg_task = asyncio.create_task(perform_search_grounding(gemini_api_key, active_model, sq))
+                                    use_oai_search = bool(openai_api_key and (active_provider == "openai" or not gemini_api_key))
+                                    search_lbl = "OpenAI Web Search" if use_oai_search else "Google Search"
+                                    yield "event: status\ndata: " + json.dumps({"message": f"Grounding with {search_lbl}: '{sq}'…"}) + "\n\n"
+
+                                    async def _run_search() -> dict[str, Any]:
+                                        if use_oai_search and openai_api_key:
+                                            res_o = await perform_openai_web_search(
+                                                openai_api_key, sq, preferred_model=active_model, openai_api_base=OPENAI_API_BASE
+                                            )
+                                            if res_o.get("sources") or not gemini_api_key:
+                                                return res_o
+                                            return await perform_search_grounding(gemini_api_key, active_model, sq)
+                                        assert gemini_api_key is not None
+                                        res_g = await perform_search_grounding(gemini_api_key, active_model, sq)
+                                        if res_g.get("sources") or not openai_api_key:
+                                            return res_g
+                                        return await perform_openai_web_search(
+                                            openai_api_key, sq, preferred_model=active_model, openai_api_base=OPENAI_API_BASE
+                                        )
+
+                                    sg_task = asyncio.create_task(_run_search())
                                     try:
                                         while not sg_task.done():
                                             done_set, _ = await asyncio.wait({sg_task}, timeout=5.0)
@@ -5346,7 +5838,7 @@ def _static_route_seo(route_key: str) -> Response | None:
     if route_key == "":
         return _render_spa_html(
             title="Yulya Studio — Next-Gen Game Maker, Browser IDE & Online Arcade",
-            description="Make real games in your browser. Yulya Studio is a browser-native game engine & Monaco IDE powered by Google Gemini & Anthropic Claude AI. Code Canvas 2D, Three.js, Phaser, or React + TypeScript and ship live on isolated play.yulya.me.",
+            description="Make real games in your browser. Yulya Studio is a browser-native game engine & Monaco IDE powered by Google Gemini, Anthropic Claude & OpenAI GPT. Code Canvas 2D, Three.js, Phaser, or React + TypeScript and ship live on isolated play.yulya.me.",
             canonical_url=f"{base}/",
             og_image=f"{base}/og-home.png",
             og_image_alt="Yulya Studio — Browser Game Studio & Online Arcade",
@@ -5359,7 +5851,7 @@ def _static_route_seo(route_key: str) -> Response | None:
                         "name": "Yulya Studio",
                         "url": base,
                         "image": f"{base}/og-home.png",
-                        "description": "Browser-native game engine, Monaco + esbuild-wasm IDE, multi-AI Gemini & Claude copilot, isolated play.yulya.me hosting, and community online arcade.",
+                        "description": "Browser-native game engine, Monaco + esbuild-wasm IDE, multi-AI Gemini, Claude & OpenAI copilot, isolated play.yulya.me hosting, and community online arcade.",
                         "applicationCategory": "DeveloperApplication",
                         "genre": "Game Maker",
                         "operatingSystem": "All modern browsers",
@@ -5413,7 +5905,7 @@ def _static_route_seo(route_key: str) -> Response | None:
     if route_key == "docs":
         return _render_spa_html(
             title="Documentation & Creator Guides — Yulya Studio",
-            description="Complete guides for Yulya Studio: 5-minute quickstart, Monaco + esbuild-wasm IDE, Google Gemini & Anthropic Claude BYOK multi-AI teamwork, headless playtesting, YulyaSDK leaderboards, and sandbox security.",
+            description="Complete guides for Yulya Studio: 5-minute quickstart, Monaco + esbuild-wasm IDE, Google Gemini, Anthropic Claude & OpenAI GPT BYOK multi-AI teamwork, headless playtesting, YulyaSDK leaderboards, and sandbox security.",
             canonical_url=f"{base}/docs",
             og_image=f"{base}/og-docs.png",
             og_image_alt="Yulya Studio Documentation & Guides",
@@ -5435,7 +5927,7 @@ def _static_route_seo(route_key: str) -> Response | None:
     if route_key == "privacy":
         return _render_spa_html(
             title="Privacy Policy & Data Transparency — Yulya Studio",
-            description="How Yulya Studio protects your privacy, encrypts BYOK Gemini & Anthropic Claude API keys with AES-256-GCM, and supports full GDPR self-service deletion.",
+            description="How Yulya Studio protects your privacy, encrypts BYOK Gemini, Claude & OpenAI API keys with AES-256-GCM, and supports full GDPR self-service deletion.",
             canonical_url=f"{base}/privacy",
             og_image=f"{base}/og-home.png",
             og_image_alt="Yulya Studio Privacy Policy",

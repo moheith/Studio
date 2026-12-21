@@ -577,7 +577,7 @@ export default function ArcadePage({
                 <span>yulya<span className="lp-brand-light">studio</span></span>
               </a>
               <p className="lp-footer-tagline">
-                Browser-native game IDE, multi-AI Gemini &amp; Claude copilot, and isolated online arcade on <code>play.yulya.me</code>.
+                Browser-native game IDE, multi-AI Gemini, Claude &amp; OpenAI copilot, and isolated online arcade on <code>play.yulya.me</code>.
               </p>
               <div className="lp-footer-pills">
                 <a href="mailto:support@yulya.me" className="lp-footer-pill">

@@ -32,6 +32,16 @@ function normalizeWaterfallId(raw: string): string {
 }
 import AssetPreview, { isPreviewableBinaryAsset } from '../components/AssetPreview'
 import CommandPalette from '../components/CommandPalette'
+import {
+  AI_PROVIDERS,
+  AI_PROVIDER_BY_ID,
+  getConnectedProviderIds,
+  getDefaultWaterfallForProviders,
+  getProviderShortLabel,
+  hasMediaToolProvider,
+  inferModelProvider,
+  isProviderConnected,
+} from '../lib/aiProviders'
 import { bundleProjectToHtml, buildCompileErrorHtml, buildLocalPreviewFallbackHtml, projectNeedsTranspile } from '../lib/esbuildBundler'
 import type { AiModelOption, ChatMessage, FileEntry, Game, Page, User } from '../types'
 
@@ -464,10 +474,7 @@ export default function StudioPage(p: StudioProps) {
   const [openTelemetryId, setOpenTelemetryId] = useState<string | null>(null)
   const defaultWaterfallForUser = () => {
     if (p.user?.waterfall && p.user.waterfall.length > 0) return p.user.waterfall
-    if (p.user?.connected_providers?.anthropic && !p.user?.connected_providers?.gemini) {
-      return ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5']
-    }
-    return ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite']
+    return getDefaultWaterfallForProviders(p.user?.connected_providers)
   }
   const [customWaterfall, setCustomWaterfall] = useState<string[]>(defaultWaterfallForUser)
   const [selectedNewFallback, setSelectedNewFallback] = useState('')
@@ -900,12 +907,13 @@ export default function StudioPage(p: StudioProps) {
     }
   }, [p.code, previewAssetBaseUrl])
 
+  const connectedProvidersSignature = getConnectedProviderIds(p.user?.connected_providers).join(',')
   useEffect(() => {
     if (waterfallModalOpen) {
       setCustomWaterfall(defaultWaterfallForUser())
       setSelectedNewFallback('')
     }
-  }, [waterfallModalOpen, p.user?.waterfall, p.user?.connected_providers?.gemini, p.user?.connected_providers?.anthropic])
+  }, [waterfallModalOpen, p.user?.waterfall, connectedProvidersSignature])
 
   // Live stopwatch and duration timer for AI generation
   const [elapsedSeconds, setElapsedSeconds] = useState<number>(0)
@@ -2564,7 +2572,7 @@ export default function StudioPage(p: StudioProps) {
                 </button>
                 <button onClick={() => { p.setModal('api-key'); setTopMenuOpen(false) }}>
                   <Settings2 size={13} />
-                  <span>Configure AI Keys (Gemini &amp; Claude)</span>
+                  <span>Configure AI Keys (Gemini, Claude &amp; OpenAI)</span>
                 </button>
                 <button onClick={() => { void formatDocument(); setTopMenuOpen(false) }}>
                   <Braces size={13} />
@@ -2714,7 +2722,7 @@ export default function StudioPage(p: StudioProps) {
           <div className="activity-bottom">
             <button
               className="activity-icon-btn"
-              title="AI API Keys (Gemini & Claude)"
+              title="AI API Keys (Gemini, Claude & OpenAI)"
               onClick={() => p.setModal('api-key')}
             >
               <Settings2 size={18} />
@@ -3892,15 +3900,29 @@ export default function StudioPage(p: StudioProps) {
                       <code>/fix</code>
                       <span>Fix bugs</span>
                     </button>
-                    {!(p.user?.connected_providers?.anthropic && !p.user?.connected_providers?.gemini) ? (
+                    {hasMediaToolProvider(p.user?.connected_providers) || !p.user?.has_api_key ? (
                       <>
-                        <button onClick={() => p.setChat('Generate a custom transparent hero sprite with Nano Banana 3 and wire it into the game')}>
+                        <button
+                          onClick={() =>
+                            p.setChat(
+                              isProviderConnected(p.user?.connected_providers, 'openai') && !isProviderConnected(p.user?.connected_providers, 'gemini')
+                                ? 'Generate a custom transparent hero sprite with GPT Image and wire it into the game'
+                                : 'Generate a custom transparent hero sprite and wire it into the game',
+                            )
+                          }
+                        >
                           <code>/sprite</code>
-                          <span>Nano Banana art</span>
+                          <span>
+                            {isProviderConnected(p.user?.connected_providers, 'openai') && !isProviderConnected(p.user?.connected_providers, 'gemini')
+                              ? 'GPT Image art'
+                              : isProviderConnected(p.user?.connected_providers, 'gemini') && !isProviderConnected(p.user?.connected_providers, 'openai')
+                              ? 'Nano Banana art'
+                              : 'AI sprite art'}
+                          </span>
                         </button>
-                        <button onClick={() => p.setChat('Generate an energetic arcade voice line ("READY, GO!") using Gemini TTS and play it on start')}>
+                        <button onClick={() => p.setChat('Generate an energetic arcade voice line ("READY, GO!") using AI voice audio and play it on start')}>
                           <code>/voice</code>
-                          <span>Gemini TTS voice</span>
+                          <span>AI voice audio</span>
                         </button>
                       </>
                     ) : (
@@ -4440,11 +4462,11 @@ export default function StudioPage(p: StudioProps) {
                     }}
                     placeholder={
                       !p.user?.has_api_key
-                        ? "Connect a Gemini or Claude API key to chat and build games with AI…"
+                        ? "Connect a Gemini, Claude, or OpenAI API key to chat and build games with AI…"
                         : p.isAntigravityMode
-                        ? (p.user?.connected_providers?.anthropic && !p.user?.connected_providers?.gemini
+                        ? (!hasMediaToolProvider(p.user?.connected_providers)
                           ? "Ask Antigravity (Claude)… paste/drop screenshots, build SVG/Canvas games & Web Audio SFX"
-                          : "Ask Antigravity… paste/drop images, request Nano Banana art or TTS voice")
+                          : "Ask Antigravity… paste/drop images, request AI sprites, voice audio, or web search")
                         : "Chat with Copilot… paste images, ask for sprites/audio or code changes"
                     }
                     rows={2}
@@ -4467,7 +4489,7 @@ export default function StudioPage(p: StudioProps) {
                         className="vsc-chat-send-btn"
                         disabled={(!p.chat.trim() && pendingChatImages.length === 0 && !(screenShareActive && sharedGameFrame?.dataUrl)) || (Boolean(p.user?.has_api_key) && !p.selectedModel)}
                         onClick={() => void handleSendChat()}
-                        title={!p.user?.has_api_key ? 'Connect Gemini or Claude key to send' : 'Send message (Enter)'}
+                        title={!p.user?.has_api_key ? 'Connect Gemini, Claude, or OpenAI key to send' : 'Send message (Enter)'}
                       >
                         <ArrowUp size={12} strokeWidth={2.2} />
                       </button>
@@ -4540,7 +4562,7 @@ export default function StudioPage(p: StudioProps) {
                   <div className="vsc-toolbar-row vsc-toolbar-row-model">
                     {/* AI Model Selector (or accessible Connect Key button when 0 keys are connected!) */}
                     {p.user?.has_api_key && p.models.length > 0 ? (
-                      <div className="vsc-chat-model-wrapper" title="Select any live Google Gemini or Anthropic Claude model">
+                      <div className="vsc-chat-model-wrapper" title="Select any live model from your connected AI providers">
                         <Sparkles size={10} className="vsc-model-icon" />
                         <select
                           className="vsc-chat-model-select"
@@ -4550,9 +4572,19 @@ export default function StudioPage(p: StudioProps) {
                         >
                           {(() => {
                             const dynamicModels = p.models.filter((m) => m.dynamic)
-                            const geminiModels = p.models.filter((m) => !m.dynamic && (m.provider === 'gemini' || (!m.provider && !m.id.toLowerCase().startsWith('claude-'))))
-                            const claudeModels = p.models.filter((m) => !m.dynamic && (m.provider === 'anthropic' || m.id.toLowerCase().startsWith('claude-')))
-                            const hasMultipleGroups = geminiModels.length > 0 && claudeModels.length > 0
+                            const staticModels = p.models.filter((m) => !m.dynamic)
+                            const grouped = new Map<string, AiModelOption[]>()
+                            for (const m of staticModels) {
+                              const pid = inferModelProvider(m.id, m.provider)
+                              const list = grouped.get(pid) || []
+                              list.push(m)
+                              grouped.set(pid, list)
+                            }
+                            const orderedGroupIds = [
+                              ...AI_PROVIDERS.map((pr) => pr.id).filter((id) => (grouped.get(id)?.length || 0) > 0),
+                              ...Array.from(grouped.keys()).filter((id) => !AI_PROVIDER_BY_ID[id as keyof typeof AI_PROVIDER_BY_ID]),
+                            ]
+                            const hasMultipleGroups = orderedGroupIds.length > 1
                             return (
                               <>
                                 {dynamicModels.map((m) => (
@@ -4560,30 +4592,24 @@ export default function StudioPage(p: StudioProps) {
                                     {m.display_name}
                                   </option>
                                 ))}
-                                {hasMultipleGroups ? (
-                                  <>
-                                    <optgroup label="Google Gemini">
-                                      {geminiModels.map((m) => (
-                                        <option key={m.id} value={m.id}>
-                                          {m.display_name || m.id} ({m.id})
-                                        </option>
-                                      ))}
-                                    </optgroup>
-                                    <optgroup label="Anthropic Claude">
-                                      {claudeModels.map((m) => (
-                                        <option key={m.id} value={m.id}>
-                                          {m.display_name || m.id} ({m.id})
-                                        </option>
-                                      ))}
-                                    </optgroup>
-                                  </>
-                                ) : (
-                                  [...geminiModels, ...claudeModels].map((m) => (
-                                    <option key={m.id} value={m.id}>
-                                      {m.display_name || m.id} ({m.id})
-                                    </option>
-                                  ))
-                                )}
+                                {hasMultipleGroups
+                                  ? orderedGroupIds.map((pid) => (
+                                      <optgroup
+                                        key={pid}
+                                        label={AI_PROVIDER_BY_ID[pid as keyof typeof AI_PROVIDER_BY_ID]?.displayName || pid}
+                                      >
+                                        {(grouped.get(pid) || []).map((m) => (
+                                          <option key={m.id} value={m.id}>
+                                            {m.display_name || m.id} ({m.id})
+                                          </option>
+                                        ))}
+                                      </optgroup>
+                                    ))
+                                  : orderedGroupIds.flatMap((pid) => grouped.get(pid) || []).map((m) => (
+                                      <option key={m.id} value={m.id}>
+                                        {m.display_name || m.id} ({m.id})
+                                      </option>
+                                    ))}
                               </>
                             )
                           })()}
@@ -4606,11 +4632,11 @@ export default function StudioPage(p: StudioProps) {
                         type="button"
                         className="vsc-chat-pill-btn"
                         onClick={() => p.setModal('api-key')}
-                        title="Connect a Google Gemini or Anthropic Claude API key"
+                        title="Connect a Google Gemini, Anthropic Claude, or OpenAI API key"
                         style={{ flex: 1, justifyContent: 'center', gap: 5 }}
                       >
                         <Sparkles size={10} />
-                        <span>Connect AI Key (Gemini / Claude)</span>
+                        <span>Connect AI Key (Gemini / Claude / OpenAI)</span>
                       </button>
                     )}
                     {p.onRefreshModels && p.user?.has_api_key && (
@@ -4739,7 +4765,7 @@ export default function StudioPage(p: StudioProps) {
             className={`vsc-footer-item vsc-footer-ai-item ${p.isAiGenerating ? 'pulse-ai' : ''} ${aiChatOpen ? 'active' : ''}`}
             title={p.user?.has_api_key
               ? `AI Assistant (${p.isAntigravityMode ? 'Antigravity Agent' : 'Standard Copilot'}): ${p.selectedModel || 'Auto'}. Click to toggle chat.`
-              : 'No AI API key connected — click to connect Gemini or Claude'}
+              : 'No AI API key connected — click to connect Gemini, Claude, or OpenAI'}
             onClick={() => (p.user?.has_api_key ? setAiChatOpen(!aiChatOpen) : p.setModal('api-key'))}
           >
             <Sparkles size={13} />
@@ -5011,7 +5037,7 @@ export default function StudioPage(p: StudioProps) {
             <div className="eyebrow">AI ARCHITECTURE & FAILOVER</div>
             <h2>Configure Model Waterfall</h2>
             <p className="modal-subtitle">
-              When your chosen model hits rate limits (429), overload (529/503), or output token caps, execution automatically cascades down this list—including cross-provider failovers between Gemini and Claude—without losing progress.
+              When your chosen model hits rate limits (429), overload (529/503), or output token caps, execution automatically cascades down this list—including cross-provider failovers across Gemini, Claude, and OpenAI—without losing progress.
             </p>
 
             <div className="waterfall-list-container">
@@ -5021,15 +5047,15 @@ export default function StudioPage(p: StudioProps) {
               </div>
               <div className="waterfall-list">
                 {customWaterfall.map((modName, idx) => {
-                  const isClaudeMod = modName.toLowerCase().startsWith('claude-') || modName.toLowerCase().startsWith('anthropic:')
-                  const provConnected = isClaudeMod ? Boolean(p.user?.connected_providers?.anthropic) : Boolean(p.user?.connected_providers?.gemini)
+                  const modProv = inferModelProvider(modName)
+                  const provConnected = isProviderConnected(p.user?.connected_providers, modProv)
                   return (
                     <div key={`${modName}-${idx}`} className="waterfall-item-row">
                       <span className="waterfall-alias-tag">M{idx + 1}</span>
                       <span className="waterfall-model-name">
                         {modName}{' '}
                         <small style={{ opacity: 0.65, fontSize: 10 }}>
-                          ({isClaudeMod ? 'Claude' : 'Gemini'})
+                          ({getProviderShortLabel(modProv)})
                         </small>
                         {!provConnected && (
                           <small style={{ marginLeft: 6, color: '#fbbf24', fontSize: 10, fontWeight: 600 }}>
@@ -5120,7 +5146,7 @@ export default function StudioPage(p: StudioProps) {
                       return !customWaterfall.some(existing => normalizeWaterfallId(existing) === normCandidate)
                     })
                     .map(m => {
-                      const provTag = m.provider === 'anthropic' || m.id.toLowerCase().startsWith('claude-') ? 'Claude' : 'Gemini'
+                      const provTag = getProviderShortLabel(inferModelProvider(m.id, m.provider))
                       const cleanId = m.id.replace('models/', '')
                       return (
                         <option key={m.id} value={cleanId}>
@@ -5385,13 +5411,11 @@ function IdeProfileMenu({
           <div className="vsc-popover-username">{username}</div>
           <div className={`vsc-popover-badge ${hasKey ? 'badge-active' : 'badge-idle'}`}>
             <span className="vsc-popover-badge-dot" />
-            {user?.connected_providers?.gemini && user?.connected_providers?.anthropic
-              ? 'Gemini + Claude Ready'
-              : user?.connected_providers?.anthropic
-              ? 'Claude AI Ready'
-              : hasKey
-              ? 'Gemini AI Ready'
-              : 'No AI Key'}
+            {(() => {
+              const ids = getConnectedProviderIds(user?.connected_providers)
+              if (ids.length === 0) return hasKey ? 'AI Key Ready' : 'No AI Key'
+              return `${ids.map((id) => getProviderShortLabel(id)).join(' + ')} Ready`
+            })()}
           </div>
         </div>
       </div>
@@ -5425,7 +5449,7 @@ function IdeProfileMenu({
           <Settings2 size={15} />
           <div className="vsc-popover-item-text">
             <span>AI Keys &amp; Models</span>
-            <small>Connect &amp; manage Google Gemini &amp; Anthropic Claude keys</small>
+            <small>Connect &amp; manage Gemini, Claude &amp; OpenAI keys</small>
           </div>
         </button>
 

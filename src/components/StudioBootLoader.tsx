@@ -12,7 +12,7 @@ interface StudioBootLoaderProps {
 const BOOT_STAGES = [
   'Mounting virtual workspace & project files…',
   'Initializing HTML5 Canvas & WebGL sandbox…',
-  'Connecting Gemini & Claude AI Copilot…',
+  'Connecting Multi-AI Copilot (Gemini, Claude & OpenAI)…',
   'Finalizing VS Code studio environment…'
 ]
 

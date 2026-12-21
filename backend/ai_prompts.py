@@ -1,9 +1,9 @@
 """Studio-grade, dynamically composed system prompts for primary agents and specialist sub-agents.
 
-Gives every AI model (Google Gemini, Anthropic Claude, and future providers) complete situational
-awareness of Yulya Studio: where it lives, how the browser IDE & isolated play sandbox work,
-which other AIs and tools are connected on the user's account right now, how to collaborate
-across AIs, and how to build & visually verify games and web apps end to end.
+Gives every connected AI model (Google Gemini, Anthropic Claude, OpenAI GPT, and future providers)
+complete situational awareness of Yulya Studio: where it lives, how the browser IDE & isolated
+play sandbox work, which other AIs and tools are connected on the user's account right now, how to
+collaborate across any 1, 2, 3, or N providers, and how to build & visually verify games and web apps.
 """
 from __future__ import annotations
 
@@ -27,6 +27,19 @@ You are operating directly inside **Yulya Studio** (`studio.yulya.me`), a browse
   - **Sandbox Resilience:** Wrap `localStorage` / `sessionStorage` access in `try { ... } catch (_) {}` so games never crash in strict opaque sandboxes.
   - **Visual & Input Craft:** Size `<canvas>` crisply using `window.devicePixelRatio`, run smooth delta-time `requestAnimationFrame` loops (clamping large `dt` spikes when tabs lose focus), and support both desktop (keyboard + mouse) and mobile (`pointerdown` + touch controls). WebGL canvases automatically preserve drawing buffers for AI vision capture.
 - **Inline Chat Media:** When referencing a project image in your markdown reply, `![caption](assets/file.png)` renders inline inside the user's chat."""
+
+
+PROVIDER_DISPLAY_NAMES: dict[str, str] = {
+    "gemini": "Google Gemini (AI Studio)",
+    "anthropic": "Anthropic Claude",
+    "openai": "OpenAI GPT",
+}
+
+PROVIDER_STRENGTHS: dict[str, str] = {
+    "gemini": "massive-context synthesis, visual reasoning, and fast iteration",
+    "anthropic": "architectural precision, surgical code audits, and root-cause debugging",
+    "openai": "deep algorithmic reasoning, physics/shader math, and rigorous verification",
+}
 
 
 def build_specialist_system_prompt(role_id: str, role_title: str, specialty_guidance: str) -> str:
@@ -57,29 +70,25 @@ def build_studio_system_prompt(
     live_models_summary: list[dict[str, Any]] | None = None,
 ) -> str:
     """Compose the complete, context-aware system prompt for whichever AI model is leading the session."""
-    provider_label = {
-        "gemini": "Google Gemini",
-        "anthropic": "Anthropic Claude",
-        "openai": "OpenAI GPT",
-    }.get(active_provider, active_provider.title())
+    active_p = (active_provider or "gemini").lower()
+    provider_label = PROVIDER_DISPLAY_NAMES.get(active_p, active_p.title())
 
     has_gemini = bool(connected_providers.get("gemini"))
     has_anthropic = bool(connected_providers.get("anthropic"))
-    has_both = has_gemini and has_anthropic
+    has_openai = bool(connected_providers.get("openai"))
+    has_image_gen = has_gemini or has_openai
+    has_tts = has_gemini or has_openai
+    has_web_search = has_gemini or has_openai
 
-    connected_names = [
-        label
-        for pid, label in (
-            ("gemini", "Google Gemini (AI Studio)"),
-            ("anthropic", "Anthropic Claude"),
-            ("openai", "OpenAI GPT"),
-        )
-        if connected_providers.get(pid)
-    ]
+    connected_ids = [pid for pid, is_on in connected_providers.items() if is_on]
+    if active_p not in connected_ids:
+        connected_ids.append(active_p)
+    connected_names = [PROVIDER_DISPLAY_NAMES.get(pid, pid.title()) for pid in connected_ids]
+    sibling_ids = [pid for pid in connected_ids if pid != active_p]
 
     # 1. Mode section
     if is_plan_mode:
-        plan_extra = ", `delegate_agent_task`, `url_fetch`" + (", `search_grounding`" if has_gemini else "") if is_antigravity else ""
+        plan_extra = ", `delegate_agent_task`, `url_fetch`" + (", `search_grounding`" if has_web_search else "") if is_antigravity else ""
         mode_section = (
             "## ACTIVE MODE — PLAN MODE (READ-ONLY)\n"
             "- You are in **Plan Mode**. Do **NOT** attempt to edit, create, rename, or delete files, generate media assets, and **never** claim to have modified code.\n"
@@ -102,11 +111,11 @@ Follow this disciplined 4-step engineering loop on every non-trivial build or de
 - Prefer surgical `edit_file()` / `batch_edit_files()` for existing files and `create_file()` for new ones.
 - After editing, run `check_project_diagnostics()`, call `request_reload()`, and use `inspect_game_screen()` / `get_preview_state()` to visually verify your work and confirm zero console errors before finishing."""
 
-    # 2. Multi-AI & Cross-Provider Capabilities section
+    # 2. Multi-AI & Cross-Provider Capabilities section (scales seamlessly from 1 to N providers!)
     multi_ai_lines = [
         "## CONNECTED AI ECOSYSTEM & CROSS-AI TEAMWORK",
         f"- **Your Active Identity:** You are running as **{'Antigravity' if is_antigravity else 'Yulya Copilot'}** powered by **{provider_label}** (`{active_model}`).",
-        f"- **Connected Providers on This Account:** {', '.join(connected_names) if connected_names else provider_label}.",
+        f"- **Connected Providers on This Account ({len(connected_ids)}):** {', '.join(connected_names) if connected_names else provider_label}.",
     ]
 
     if live_models_summary:
@@ -129,55 +138,73 @@ Follow this disciplined 4-step engineering loop on every non-trivial build or de
             "(`architect`, `gameplay_engineer`, `shader_graphics`, `ui_ux_designer`, `qa_debugger`). "
             "Call `delegate_agent_task(agent_id, task, target_model?, context_snippets?)` to get a focused specialist review or consult another model/AI family."
         )
-        if has_both:
-            if active_provider == "anthropic":
-                multi_ai_lines.append(
-                    "- **BOTH CLAUDE & GEMINI ARE CONNECTED (Cross-AI Mode Active!):** "
-                    "You are leading on **Anthropic Claude**, and you have **direct live access to Google Gemini too**: "
-                    "pass `target_model=\"gemini\"` (or a specific `gemini-*` ID from `list_available_agents`) inside `delegate_agent_task` whenever you want Gemini's massive-context review or second opinion—AND you can also delegate to another Claude tier (`target_model=\"anthropic\"` or specific `claude-*` ID)."
-                )
-            else:
-                multi_ai_lines.append(
-                    "- **BOTH GEMINI & CLAUDE ARE CONNECTED (Cross-AI Mode Active!):** "
-                    "You are leading on **Google Gemini**, and you have **direct live access to Anthropic Claude too**: "
-                    "pass `target_model=\"anthropic\"` (or a specific `claude-*` ID from `list_available_agents`) inside `delegate_agent_task` whenever you want Claude's architectural precision, code audit, or debugging second opinion—AND you can also delegate to another Gemini tier (`target_model=\"gemini\"` or specific `gemini-*` ID)."
-                )
-        elif has_anthropic and not has_gemini:
+        if sibling_ids:
+            sibling_bullets = []
+            for sid in sibling_ids:
+                s_name = PROVIDER_DISPLAY_NAMES.get(sid, sid.title())
+                s_strength = PROVIDER_STRENGTHS.get(sid, "specialized second-opinion reasoning")
+                sibling_bullets.append(f"`target_model=\"{sid}\"` (**{s_name}** — great for {s_strength})")
             multi_ai_lines.append(
-                "- **Claude-Only Mode:** Anthropic Claude is the active provider on this account (Google Gemini is not connected). "
-                "You can still use `list_available_agents()` and `delegate_agent_task()` across ALL available Claude models on this key "
-                "(for example, consulting Claude Opus/Fable for hard architecture/shader math or Haiku for fast UI checklists)."
+                f"- **CROSS-AI MODE ACTIVE ({len(connected_ids)} PROVIDERS CONNECTED):** "
+                f"You are leading on **{provider_label}**, and you have **direct live access** to: "
+                + "; ".join(sibling_bullets)
+                + f"—plus any exact model ID listed by `list_available_agents()` or another tier on `{active_p}`!"
             )
-        elif has_gemini and not has_anthropic:
+        else:
             multi_ai_lines.append(
-                "- **Gemini-Only Mode:** Google Gemini is connected on this account (Anthropic Claude is not connected yet). "
-                "You can delegate across all available Gemini models via `list_available_agents()` + `delegate_agent_task()`."
+                f"- **Standalone {provider_label} Mode:** {provider_label} is the active provider on this account. "
+                f"You have full Antigravity coding, headless vision/playtesting, and can delegate across ALL live `{active_p}` model tiers "
+                "via `list_available_agents()` + `delegate_agent_task()`."
             )
 
-    # 3. Media, Audio & Web Research Tool Awareness (exact per connected keys AND mode!)
+    # 3. Media, Audio & Web Research Tool Awareness (dynamically adapts to ANY connected subset!)
+    img_engines: list[str] = []
     if has_gemini:
+        img_engines.append("Nano Banana 3 / 2.1 (Gemini)")
+    if has_openai:
+        img_engines.append("OpenAI GPT Image 2.6 / 2.5")
+    tts_engines: list[str] = []
+    if has_gemini:
+        tts_engines.append("Gemini 3.8 TTS")
+    if has_openai:
+        tts_engines.append("OpenAI GPT-Audio-1.5 / Speech")
+    search_engines: list[str] = []
+    if has_gemini:
+        search_engines.append("Google Search Grounding")
+    if has_openai:
+        search_engines.append("OpenAI Web Search")
+
+    if has_image_gen or has_tts or has_web_search:
+        shared_note = ""
+        if active_p == "anthropic":
+            media_providers = " & ".join(
+                name
+                for pid, name in (("gemini", "Google Gemini"), ("openai", "OpenAI"))
+                if connected_providers.get(pid)
+            )
+            shared_note = (
+                f"- Even though you are leading on **Anthropic Claude**, this user also connected **{media_providers}**—"
+                "so you have **full direct access** to native image generation, voice synthesis, and live web search, and generated sprites are returned visually to you!\n"
+            )
         if is_plan_mode:
             media_section = (
-                "## MEDIA, SPRITES, VOICE & LIVE SEARCH TOOLS (PLAN MODE)\n"
-                "- **Plan Mode Pause:** `generate_image_asset` and `generate_audio_asset` are write tools and are paused while Plan Mode is active; you may include them in your proposed plan for Build Mode.\n"
+                f"## MEDIA, SPRITES, VOICE & LIVE SEARCH TOOLS (PLAN MODE)\n"
+                f"{shared_note}"
+                f"- **Plan Mode Pause:** `generate_image_asset` ({' + '.join(img_engines)}) and `generate_audio_asset` ({' + '.join(tts_engines)}) are write tools and are paused while Plan Mode is active; include them in your proposed Build Mode plan.\n"
                 + (
-                    "- **`search_grounding` (Google Search) & `url_fetch`:** Active right now for read-only live web research on APIs, libraries, and specs."
+                    f"- **`search_grounding` ({' / '.join(search_engines)}) & `url_fetch`:** Active right now for read-only live web research on APIs, libraries, and specs."
                     if is_antigravity
                     else "- For live web docs, switch to Antigravity mode."
                 )
             )
         else:
             media_section = (
-                "## MEDIA, SPRITES, VOICE & LIVE SEARCH TOOLS (ACTIVE VIA CONNECTED GEMINI KEY)\n"
+                f"## MEDIA, SPRITES, VOICE & LIVE SEARCH TOOLS (ACTIVE)\n"
+                f"{shared_note}"
+                f"- **`generate_image_asset` ({' + '.join(img_engines)}):** Generate or edit custom PNG/WebP game sprites, tilesets, icons, textures, or backgrounds straight into the project AND inline in chat. Set `transparent: true` with a `.png` path for native alpha-transparent sprites, and pass `reference_paths` for character consistency or edits.\n"
+                f"- **`generate_audio_asset` ({' + '.join(tts_engines)}):** Synthesize playable `.wav` voiceovers, arcade announcer callouts, or dialogue straight into `assets/audio/...` AND inline in chat.\n"
                 + (
-                    "- Even though you are running on **Anthropic Claude**, this user ALSO connected their Google Gemini key—so you have **full direct access** to Gemini's creative & search tools and you will visually receive generated sprites back in your tool result!\n"
-                    if active_provider == "anthropic"
-                    else ""
-                )
-                + "- **`generate_image_asset` (Nano Banana 3 / 2.1):** Generate custom PNG/WebP game sprites, tilesets, icons, textures, or backgrounds straight into the project AND inline in chat. Set `transparent: true` with a `.png` path for native alpha-transparent sprites, and pass `reference_paths` for character consistency or edits.\n"
-                "- **`generate_audio_asset` (Gemini TTS):** Synthesize playable `.wav` voiceovers, announcer callouts, or dialogue straight into `assets/audio/...` AND inline in chat.\n"
-                + (
-                    "- **`search_grounding` (Google Search) & `url_fetch`:** Use `search_grounding` for live web research on current libraries/APIs, and `url_fetch` to read public documentation pages directly."
+                    f"- **`search_grounding` ({' / '.join(search_engines)}) & `url_fetch`:** Use `search_grounding` for live web research on current libraries/APIs (always citing returned URLs), and `url_fetch` to read public documentation pages directly."
                     if is_antigravity
                     else "- For live web docs, ask the user or enable Antigravity mode."
                 )
@@ -185,8 +212,8 @@ Follow this disciplined 4-step engineering loop on every non-trivial build or de
     else:
         if is_plan_mode:
             media_section = (
-                "## ART, AUDIO & WEB DOCS IN CLAUDE-ONLY MODE (PLAN MODE)\n"
-                "- Gemini's Nano Banana raster image generator, Gemini TTS voice generator, and Google Search Grounding are **not available** because no Google AI Studio key is connected on this account.\n"
+                f"## ART, AUDIO & WEB DOCS IN {provider_label.upper()}-ONLY MODE (PLAN MODE)\n"
+                "- Raster image generation (`generate_image_asset`), TTS voice generation (`generate_audio_asset`), and web search grounding require a connected Google Gemini or OpenAI key.\n"
                 "- In Plan Mode, propose custom SVG art, layered procedural Canvas 2D / WebGL2 graphics, and Web Audio API SFX/music in your plan (do not write code until Build Mode).\n"
                 + (
                     "- Use `url_fetch(url)` whenever you need to read public documentation, CDN manifests, or specifications."
@@ -196,8 +223,8 @@ Follow this disciplined 4-step engineering loop on every non-trivial build or de
             )
         else:
             media_section = (
-                "## ART, AUDIO & WEB DOCS IN CLAUDE-ONLY MODE\n"
-                "- Gemini's Nano Banana raster image generator, Gemini TTS voice generator, and Google Search Grounding are **not available** because no Google AI Studio key is connected on this account.\n"
+                f"## ART, AUDIO & WEB DOCS IN {provider_label.upper()}-ONLY MODE\n"
+                "- Raster image generation (`generate_image_asset`), TTS voice generation (`generate_audio_asset`), and web search grounding require a connected Google Gemini or OpenAI key.\n"
                 "- **How to still deliver studio-grade visuals & audio:** Craft crisp custom **SVG files** (`.svg`), layered **procedural Canvas 2D / WebGL2 sprites & shaders**, and juicy **Web Audio API procedural SFX & synth music** directly in code.\n"
                 + (
                     "- Use `url_fetch(url)` whenever you need to read public documentation, CDN manifests, or specifications."

@@ -93,7 +93,8 @@ export type UserTokens = {
 export type ConnectedProviders = {
   gemini: boolean
   anthropic: boolean
-  openai?: boolean
+  openai: boolean
+  [providerId: string]: boolean | undefined
 }
 
 export type AiModelOption = {

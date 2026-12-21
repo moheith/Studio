@@ -8,6 +8,7 @@ import {
 } from 'lucide-react'
 import type { Game, User } from '../types'
 import { api } from '../api'
+import { formatConnectedProvidersList, getConnectedProviderIds, getProviderShortLabel } from '../lib/aiProviders'
 
 type ProfilePageProps = {
   user: User | null
@@ -375,11 +376,12 @@ export default function ProfilePage({
                 {hasKey && (
                   <span className="pf-ai-chip">
                     <Sparkles size={11} />{' '}
-                    {user?.connected_providers?.gemini && user?.connected_providers?.anthropic
-                      ? 'Gemini + Claude'
-                      : user?.connected_providers?.anthropic
-                      ? 'Claude Ready'
-                      : 'Gemini Ready'}
+                    {(() => {
+                      const ids = getConnectedProviderIds(user?.connected_providers)
+                      if (ids.length === 0) return 'AI Ready'
+                      if (ids.length === 1) return `${getProviderShortLabel(ids[0])} Ready`
+                      return ids.map((id) => getProviderShortLabel(id)).join(' + ')
+                    })()}
                   </span>
                 )}
               </div>
@@ -525,13 +527,11 @@ export default function ProfilePage({
                   <div>
                     <strong>Multi-AI Copilot</strong>
                     <small>
-                      {user?.connected_providers?.gemini && user?.connected_providers?.anthropic
-                        ? 'Gemini + Claude active'
-                        : user?.connected_providers?.anthropic
-                        ? 'Anthropic Claude active'
-                        : hasKey
-                        ? 'Google Gemini active'
-                        : 'Click to connect BYOK key'}
+                      {(() => {
+                        const ids = getConnectedProviderIds(user?.connected_providers)
+                        if (ids.length === 0) return hasKey ? 'AI provider active' : 'Click to connect BYOK key'
+                        return `${ids.map((id) => getProviderShortLabel(id)).join(' + ')} active`
+                      })()}
                     </small>
                   </div>
                 </button>
@@ -550,13 +550,11 @@ export default function ProfilePage({
               <div className="pf-side-heading-row">
                 <span className="pf-side-heading"><ShieldCheck size={13} /> <span>AI BYOK Keys</span></span>
                 <span className={`pf-key-pill ${hasKey ? 'is-on' : ''}`}>
-                  {user?.connected_providers?.gemini && user?.connected_providers?.anthropic
-                    ? 'Gemini + Claude'
-                    : user?.connected_providers?.anthropic
-                    ? 'Claude'
-                    : hasKey
-                    ? 'Gemini'
-                    : 'Unset'}
+                  {(() => {
+                    const ids = getConnectedProviderIds(user?.connected_providers)
+                    if (ids.length === 0) return hasKey ? 'Connected' : 'Unset'
+                    return ids.map((id) => getProviderShortLabel(id)).join(' + ')
+                  })()}
                 </span>
               </div>
               {totalTokens > 0 ? (
@@ -583,13 +581,18 @@ export default function ProfilePage({
                 </div>
               ) : (
                 <p className="pf-side-muted">
-                  {user?.connected_providers?.gemini && user?.connected_providers?.anthropic
-                    ? 'Google Gemini + Anthropic Claude are encrypted and ready for cross-AI teamwork, Nano Banana art, TTS voice, and headless playtesting.'
-                    : user?.connected_providers?.anthropic
-                    ? 'Your encrypted Anthropic Claude key is ready for Antigravity coding, live thinking, and headless vision playtesting.'
-                    : hasKey
-                    ? 'Your encrypted Gemini key is ready for coding, Nano Banana art, TTS audio, and headless playtesting.'
-                    : 'Connect a Google Gemini key, an Anthropic Claude key, or both to unlock Antigravity AI in Studio.'}
+                  {(() => {
+                    const ids = getConnectedProviderIds(user?.connected_providers)
+                    if (ids.length >= 2) {
+                      return `${formatConnectedProvidersList(user?.connected_providers)} are encrypted and ready for cross-AI teamwork, shared media/search tools, Waterfall failover, and headless playtesting.`
+                    }
+                    if (ids.length === 1) {
+                      return `Your encrypted ${formatConnectedProvidersList(user?.connected_providers)} key is ready for Antigravity coding, live reasoning, and headless playtesting. Add any other provider anytime for multi-AI teamwork.`
+                    }
+                    return hasKey
+                      ? 'Your encrypted AI provider key is ready in Studio.'
+                      : 'Connect Google Gemini, Anthropic Claude, OpenAI, or any combination to unlock Antigravity AI in Studio.'
+                  })()}
                 </p>
               )}
               <button type="button" className="lp-btn lp-btn-ghost lp-btn-sm pf-side-full-btn" onClick={onKey}>
@@ -898,7 +901,7 @@ export default function ProfilePage({
                 <span>yulya<span className="lp-brand-light">studio</span></span>
               </a>
               <p className="lp-footer-tagline">
-                Browser-native game IDE, multi-AI Gemini &amp; Claude copilot, and isolated online arcade.
+                Browser-native game IDE, multi-AI Gemini, Claude &amp; OpenAI copilot, and isolated online arcade.
               </p>
               <div className="lp-footer-pills">
                 <a href="mailto:support@yulya.me" className="lp-footer-pill">

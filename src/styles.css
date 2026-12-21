@@ -13925,6 +13925,9 @@ html, body {
   .hide-mobile {
     display: none !important;
   }
+  .key-provider-tabs {
+    grid-template-columns: 1fr !important;
+  }
   .legal-topbar {
     padding: 0 12px !important;
     gap: 8px !important;
@@ -18774,6 +18777,11 @@ html, body {
   max-height: 100dvh;
   overflow-y: auto;
   padding: 16px;
+}
+
+.modal-card.modal-key {
+  width: min(520px, 94vw) !important;
+  max-width: 520px !important;
 }
 
 .modal-card,

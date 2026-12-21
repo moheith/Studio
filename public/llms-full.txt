@@ -7,11 +7,11 @@
 ## 1. Platform Overview
 
 ### What is Yulya Studio?
-Yulya Studio is a browser-native game & web app creation studio, Monaco code IDE, isolated live host, and community online arcade powered by Google Gemini and Anthropic Claude AI. Creators can build, prompt, bundle, playtest, and publish web games and apps (HTML5, Canvas 2D, WebGL, Three.js, GLSL shaders, Phaser, and React + TypeScript via in-browser `esbuild-wasm`) with zero local tooling.
+Yulya Studio is a browser-native game & web app creation studio, Monaco code IDE, isolated live host, and community online arcade powered by Google Gemini, Anthropic Claude, and OpenAI GPT. Creators can build, prompt, bundle, playtest, and publish web games and apps (HTML5, Canvas 2D, WebGL, Three.js, GLSL shaders, Phaser, and React + TypeScript via in-browser `esbuild-wasm`) with zero local tooling.
 
 ### Key Value Propositions
 - **Zero-Setup Studio**: VS Code-grade Monaco editor with Command Palette (`Ctrl+K` / `Ctrl+P`), persistent folders, visual asset previews, live FPS/DOM/Memory telemetry HUD, and automatic in-browser TypeScript/JSX bundling.
-- **Multi-AI Copilot (Google Gemini & Anthropic Claude)**: Works standalone with Gemini, standalone with Claude, or with both connected together for cross-AI delegation (`delegate_agent_task`) and cross-provider Waterfall failover. Includes surgical `edit_file` / `batch_edit_files`, static `check_project_diagnostics`, `regex_search`, `read_file_lines`, `get_preview_state`, async `evaluate_in_preview`, full autonomous `send_game_input` (click, double-click, right-click, drag, type, scroll, keyboard press/hold, touch, wait + post-action screenshot), Plan vs Build mode, **Headless Game-Only Screen Share** (zero browser popups, game preview only), image paste/drop uploads, inline **Nano Banana 3** sprites/artwork & **Gemini 3.8 TTS** voice audio players (when Gemini is connected), and Click-to-Edit DOM targeting.
+- **Multi-AI Copilot (Google Gemini, Anthropic Claude & OpenAI)**: Works standalone with any single provider, any pair, or all three connected together for cross-AI delegation (`delegate_agent_task`) and cross-provider Waterfall failover. Includes surgical `edit_file` / `batch_edit_files`, static `check_project_diagnostics`, `regex_search`, `read_file_lines`, `get_preview_state`, async `evaluate_in_preview`, full autonomous `send_game_input` (click, double-click, right-click, drag, type, scroll, keyboard press/hold, touch, wait + post-action screenshot), Plan vs Build mode, **Headless Game-Only Screen Share** (zero browser popups, game preview only), image paste/drop uploads, inline **Nano Banana 3 / GPT Image** sprites & **Gemini TTS / OpenAI GPT-Audio-1.5** voice audio players, live Web Search grounding, and Click-to-Edit DOM targeting.
 - **Dedicated Origin Sandbox (`play.yulya.me`)**: Every live preview and public game executes on `https://play.yulya.me` with strict CSP, zero authentication cookies, and strict `postMessage` origin verification.
 - **Community Arcade**: One-click publishing to `https://studio.yulya.me/{username}/{slug}` with likes, comments, `YulyaSDK.submitScore` high-score leaderboards, embed codes, abuse reporting, and creator opt-in Remixing (off by default).
 - **Creator Ownership**: 100% of game code and assets belong to the creator. Owners can export clean `.zip` archives and purge their accounts immediately from `/settings`.
@@ -25,9 +25,9 @@ Yulya Studio is a browser-native game & web app creation studio, Monaco code IDE
 2. If signing up with email, verify the 6-digit confirmation code (with self-service Forgot Password recovery available at `/login`).
 3. Choose a unique `@username`. Your public profile lives at `https://studio.yulya.me/@username`.
 
-### Step 2: Connect Gemini and/or Claude API Keys (BYOK)
-1. Obtain a personal Google Gemini API key from https://aistudio.google.com/app/apikey and/or an Anthropic Claude API key from https://console.anthropic.com.
-2. Open the **API Key** dialog in Yulya Studio and connect either provider (or both together for cross-AI teamwork).
+### Step 2: Connect Gemini, Claude, and/or OpenAI API Keys (BYOK)
+1. Obtain a personal Google Gemini API key from https://aistudio.google.com/app/apikey, an Anthropic Claude API key from https://console.anthropic.com, and/or an OpenAI API key from https://platform.openai.com/api-keys.
+2. Open the **API Key** dialog in Yulya Studio and connect any one provider, any two, or all three together for cross-AI teamwork.
 3. Each key is transmitted over HTTPS/TLS and encrypted server-side before database storage using **AES-256-GCM with Associated Authenticated Data (AAD)** bound to your user ID and provider. Raw keys are never logged or returned to clients.
 
 ### Step 3: Start from a Template or Blank Project
@@ -35,9 +35,9 @@ Yulya Studio is a browser-native game & web app creation studio, Monaco code IDE
    - Blank Canvas, Canvas 2D Arcade, React + TypeScript + Tailwind (`esbuild-wasm`), Three.js 3D Scene, GLSL Fragment Shader, Phaser 3 Platformer, SaaS Landing Page, or Interactive Utility Tool.
 2. Choose **Private** (HMAC-signed 24h preview) or **Public** (Community Arcade).
 
-### Step 4: Build with Monaco & Multi-AI Copilot (Gemini & Claude)
+### Step 4: Build with Monaco & Multi-AI Copilot (Gemini, Claude & OpenAI)
 1. Toggle **Plan** mode to review a step-by-step architectural roadmap without touching files, or **Build** mode to let the agent create and surgically patch files (`edit_file`).
-2. Paste or drop screenshots/mockups directly into chat, toggle **Live Screen Share**, or (with Gemini connected) ask Gemini or Claude to generate sprites (`Nano Banana 3`) and voice cues (`Gemini 3.8 TTS`) — generated images and audio players appear right inside the chat!
+2. Paste or drop screenshots/mockups directly into chat, toggle **Live Screen Share**, or (with Gemini or OpenAI connected) ask any connected AI to generate transparent sprites (`Nano Banana 3` / `GPT Image`) and voice cues (`Gemini TTS` / `GPT-Audio-1.5`) — generated images and audio players appear right inside the chat!
 3. Click the **Inspect (Click-to-Edit)** icon in the preview toolbar to pick any rendered DOM element and inject its exact selector and context into the AI prompt.
 4. Click **1-Click Fix** next to any runtime console error in the Terminal to send the exact stack trace to the Copilot.
 
@@ -62,11 +62,11 @@ Yulya Studio is a browser-native game & web app creation studio, Monaco code IDE
 
 ---
 
-## 4. Multi-AI Copilot (Gemini & Claude), Vision & Asset Studio
+## 4. Multi-AI Copilot (Gemini, Claude & OpenAI), Vision & Asset Studio
 
-- **Models & Cross-Provider Waterfall**: Dynamically lists every live chat model available on the user's Google AI Studio and/or Anthropic Console keys (Gemini 2.5/3.x/4.x, Gemma, Claude Opus/Sonnet/Haiku, and newly launched models) and preserves chosen model IDs verbatim. **Antigravity Auto** dynamically picks the newest flagship model with adaptive/deep thinking, `batch_edit_files`, `rename_file`, cross-AI delegation (`list_available_agents` / `delegate_agent_task`), autonomous image/audio asset generation & Google Search grounding (when Gemini is connected), and visual verification. Multi-turn function calls preserve full `thoughtSignature` / Claude thinking signature metadata and seamlessly cascade across providers on `429`/`529` errors.
-- **True Multimodal Vision (`inspect_game_screen`)**: When Gemini or Claude calls `inspect_game_screen`, the frontend captures a live JPEG frame of the running game and posts it back to the agent turn so the active model visually inspects rendered canvas/DOM pixels before answering or fixing layout bugs.
-- **Built-In Nano Banana 3 & Gemini 3.8 TTS Chat Tools**: When a Gemini key is connected, both Gemini and Claude can generate or edit sprites, icons, backgrounds, or voice lines directly in chat—images and playable WAV audio cards render inline and save directly into `assets/`.
+- **Models & Cross-Provider Waterfall**: Dynamically lists every live chat model available on the user's Google AI Studio, Anthropic Console, and/or OpenAI Platform keys (Gemini 2.5/3.x/4.x, Gemma, Claude Opus/Sonnet/Haiku, OpenAI GPT-6 Astra/Sol/Terra/Luna, GPT-5, o-series, and newly launched models) and preserves chosen model IDs verbatim. OpenAI requests use the stateless **Responses API** (`/v1/responses` with `store: false`, `include: ["reasoning.encrypted_content"]`, live reasoning summary streaming, and `prompt_cache_key`). **Antigravity Auto** dynamically picks the newest flagship model with adaptive/deep reasoning, `batch_edit_files`, `rename_file`, cross-AI delegation (`list_available_agents` / `delegate_agent_task`), autonomous image/audio asset generation & live web search grounding, and visual verification. Multi-turn function calls preserve full `thoughtSignature` / Claude thinking signatures / OpenAI encrypted reasoning metadata and seamlessly cascade across providers on `429`/`529`/`503` errors.
+- **True Multimodal Vision (`inspect_game_screen`)**: When Gemini, Claude, or OpenAI calls `inspect_game_screen`, the frontend captures a live JPEG frame of the running game and posts it back to the agent turn so the active model visually inspects rendered canvas/DOM pixels before answering or fixing layout bugs.
+- **Built-In Sprite, Voice & Search Chat Tools**: Whenever Gemini or OpenAI is connected, every connected AI (including Claude) can generate or edit transparent sprites (`Nano Banana 3` or `GPT Image 2.6/2.5`), voice audio (`Gemini TTS` or `GPT-Audio-1.5` WAV), and live web search directly in chat—with automatic dual-engine failover when both Gemini and OpenAI are connected.
 
 ---
 
@@ -82,6 +82,6 @@ Yulya Studio is a browser-native game & web app creation studio, Monaco code IDE
 ## 6. Security, Privacy & Account Controls
 
 - **Dual-Origin Host Isolation**: `studio.yulya.me` serves the IDE, API, and authenticated sessions (`__Host-yulya_session` HttpOnly cookie, 14-day lifespan). `play.yulya.me` serves strictly sandboxed user game assets with zero auth cookies, `robots.txt` disallowing indexing of raw sandbox paths, and all `/api/auth/*` & mutating endpoints blocked with `403`.
-- **Authenticated Key Encryption**: Gemini and Anthropic Claude API keys use versioned AES-256-GCM encryption bound to the owner's `user_id` and provider via AAD, with seamless key-rotation support.
+- **Authenticated Key Encryption**: Gemini, Anthropic Claude, and OpenAI API keys use versioned AES-256-GCM encryption bound to the owner's `user_id` and provider via AAD, with seamless key-rotation support.
 - **Account & Session Management (`/settings`)**: Change passwords, view and revoke active sessions across devices (`Logout All Devices`), export projects as `.zip`, or permanently purge your account and all data immediately (GDPR Art. 17).
 - **Contact & Creator**: Support, legal, privacy, and DMCA inquiries: `support@yulya.me`. Creator portfolio: `https://moheith.tech`.

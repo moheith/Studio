@@ -182,7 +182,7 @@ export default function PlayGamePage({
       return
     }
     if (!hasKey) {
-      notify('Connect a Gemini or Anthropic Claude API key to remix projects')
+      notify('Connect a Gemini, Claude, or OpenAI API key to remix projects')
       onOpenKeyModal()
       return
     }
@@ -575,7 +575,7 @@ export default function PlayGamePage({
                 <span>yulya<span className="lp-brand-light">studio</span></span>
               </a>
               <p className="lp-footer-tagline">
-                Browser-native game IDE, multi-AI Gemini &amp; Claude copilot, and isolated online arcade.
+                Browser-native game IDE, multi-AI Gemini, Claude &amp; OpenAI copilot, and isolated online arcade.
               </p>
               <div className="lp-footer-pills">
                 <a href="mailto:support@yulya.me" className="lp-footer-pill">

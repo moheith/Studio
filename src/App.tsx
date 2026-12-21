@@ -12,6 +12,17 @@ import {
   setCsrfToken, streamSse, updateProjectDetails, uploadAsset
 } from './api'
 import { projectNeedsTranspile } from './lib/esbuildBundler'
+import {
+  AI_PROVIDERS,
+  AI_PROVIDER_BY_ID,
+  EMPTY_CONNECTED_PROVIDERS,
+  formatConnectedProvidersList,
+  getConnectedProviderIds,
+  getProviderShortLabel,
+  hasAnyConnectedProvider,
+  normalizeConnectedProviders,
+  type AiProviderId,
+} from './lib/aiProviders'
 import LoginPage from './pages/LoginPage'
 import RegisterPage from './pages/RegisterPage'
 import VerifyEmailPage from './pages/VerifyEmailPage'
@@ -225,7 +236,7 @@ export default function App() {
   const [modal, setModal] = useState<'new-project' | 'api-key' | 'new-file' | 'game' | null>(null)
   const [toast, setToast] = useState('')
   const [hasKey, setHasKey] = useState(false)
-  const [connectedProviders, setConnectedProviders] = useState<ConnectedProviders>({ gemini: false, anthropic: false })
+  const [connectedProviders, setConnectedProviders] = useState<ConnectedProviders>(EMPTY_CONNECTED_PROVIDERS)
   const [models, setModels] = useState<AiModelOption[]>([])
   const [selectedModel, setSelectedModel] = useState<string>('')
   const [isAntigravityMode, setIsAntigravityMode] = useState<boolean>(true)
@@ -375,10 +386,11 @@ export default function App() {
   }
 
   const syncConnectedProvidersState = (nextMap: ConnectedProviders) => {
-    const anyOn = Boolean(nextMap.gemini || nextMap.anthropic || nextMap.openai)
-    setConnectedProviders(nextMap)
+    const normalized = normalizeConnectedProviders(nextMap)
+    const anyOn = hasAnyConnectedProvider(normalized)
+    setConnectedProviders(normalized)
     setHasKey(anyOn)
-    setUser((curr) => (curr ? { ...curr, has_api_key: anyOn, connected_providers: nextMap } : curr))
+    setUser((curr) => (curr ? { ...curr, has_api_key: anyOn, connected_providers: normalized } : curr))
   }
 
   const refreshModels = async (silent = true, preferredModel?: string) => {
@@ -405,12 +417,10 @@ export default function App() {
       })
       if (!silent) {
         if (!result.connected || result.models.length === 0) {
-          notify('Connect a Gemini or Anthropic Claude API key first to sync live models')
+          notify('Connect a Gemini, Claude, or OpenAI API key first to sync live models')
         } else {
-          const provs: string[] = []
-          if (result.connected_providers?.gemini) provs.push('Gemini')
-          if (result.connected_providers?.anthropic) provs.push('Claude')
-          const provLabel = provs.length ? provs.join(' + ') : 'connected AI'
+          const provIds = getConnectedProviderIds(result.connected_providers)
+          const provLabel = provIds.length ? provIds.map((id) => getProviderShortLabel(id)).join(' + ') : 'connected AI'
           notify(`Synced ${result.total_chat_models ?? Math.max(0, result.models.length - 1)} live chat models from ${provLabel}`)
         }
       }
@@ -425,12 +435,9 @@ export default function App() {
     api<{ user: User; csrf_token: string; needs_username: boolean; play_origin?: string }>('/api/auth/me').then(async (session) => {
       if (session.play_origin) setPlayOrigin(session.play_origin)
       setCsrfToken(session.csrf_token); setUser(session.user)
-      const cp: ConnectedProviders = session.user?.connected_providers || {
-        gemini: Boolean(session.user?.has_api_key),
-        anthropic: false,
-      }
+      const cp = normalizeConnectedProviders(session.user?.connected_providers, Boolean(session.user?.has_api_key))
       setConnectedProviders(cp)
-      const anyKey = Boolean(session.user?.has_api_key || cp.gemini || cp.anthropic)
+      const anyKey = hasAnyConnectedProvider(cp, Boolean(session.user?.has_api_key))
       setHasKey(anyKey)
       if (anyKey) void refreshModels(true)
       if (session.needs_username || !session.user?.username) setPage('setup-profile')
@@ -619,7 +626,7 @@ export default function App() {
   const submitPrompt = async (attachedImages?: string[]): Promise<boolean> => {
     const cleanImgs = (attachedImages || []).filter((u) => typeof u === 'string' && u.startsWith('data:image/')).slice(0, 4)
     if (!chat.trim() && cleanImgs.length === 0) return false
-    if (!hasKey) { setModal('api-key'); notify('Connect a Google Gemini or Anthropic Claude API key to use AI Copilot'); return false }
+    if (!hasKey) { setModal('api-key'); notify('Connect a Google Gemini, Anthropic Claude, or OpenAI API key to use AI Copilot'); return false }
     if (!selectedModel) { notify('Choose an available AI model first'); return false }
     const activePid = currentProjectId
     const prompt = chat.trim() || 'Inspect the attached image(s) and help me with this.'
@@ -789,7 +796,7 @@ export default function App() {
             : actionName === 'url_fetch'
             ? `Fetched ${actionPath}`
             : actionName === 'search_grounding'
-            ? `Grounded with Google Search: "${event.data.query || actionPath}"`
+            ? `Grounded with Web Search: "${event.data.query || actionPath}"`
             : `Updated ${actionPath}`
           if (actionName !== 'search_grounding' && actionName !== 'url_fetch') {
             toolsUsed.push({ name: actionName, path: actionPath })
@@ -1106,55 +1113,59 @@ export default function App() {
     setDirtyFiles(new Set())
     setSaveState('Saved')
     setHasKey(false)
-    setConnectedProviders({ gemini: false, anthropic: false })
+    setConnectedProviders(EMPTY_CONNECTED_PROVIDERS)
     setModels([])
     setSelectedModel('')
     setModal(null)
     safeLocalRemove('yulya:selected-model')
   }
 
-  const saveProviderKey = async (provider: 'gemini' | 'anthropic', rawKey: string) => {
+  const saveProviderKey = async (provider: AiProviderId, rawKey: string) => {
     const clean = rawKey.trim()
-    if (provider === 'anthropic') {
-      if (clean.length < 16) throw new Error('Enter a valid Anthropic Claude API key')
-      const verified = await api<{ verified_model?: string; total_models?: number; connected_providers?: ConnectedProviders }>(
-        '/api/keys/anthropic',
-        { method: 'POST', body: JSON.stringify({ api_key: clean }) },
-      )
-      const nextMap = verified.connected_providers || { ...connectedProviders, anthropic: true }
-      modelsLoadedOnceRef.current = true
-      syncConnectedProvidersState(nextMap)
-      notify(`Anthropic Claude connected (${verified.total_models ?? 'live'} models verified via ${verified.verified_model ?? 'Claude'})`)
-      try {
-        await refreshModels(true, selectedModel || 'antigravity-auto')
-      } catch {
-        notify('Claude key connected. Models could not be loaded yet; try again shortly.')
-      }
-      return
+    const meta = AI_PROVIDER_BY_ID[provider]
+    if (!meta || clean.length < meta.minKeyLength) {
+      throw new Error(`Enter a valid ${meta ? meta.displayName : provider} API key`)
     }
-    if (clean.length < 12) throw new Error('Enter a valid Gemini API key')
-    const verified = await api<{ verified_model?: string; fallback_used?: boolean; connected_providers?: ConnectedProviders }>(
-      '/api/keys/gemini',
+    const verified = await api<{
+      verified_model?: string
+      total_models?: number
+      fallback_used?: boolean
+      connected_providers?: ConnectedProviders
+    }>(
+      `/api/keys/${provider}`,
       { method: 'POST', body: JSON.stringify({ api_key: clean }) },
     )
-    const nextMap = verified.connected_providers || { ...connectedProviders, gemini: true }
+    const nextMap = normalizeConnectedProviders(
+      verified.connected_providers || { ...connectedProviders, [provider]: true },
+    )
     modelsLoadedOnceRef.current = true
     syncConnectedProvidersState(nextMap)
-    notify(verified.fallback_used ? `Gemini key connected with ${verified.verified_model ?? 'Gemma'} fallback` : 'Gemini key verified and connected')
+    if (provider === 'gemini' && verified.fallback_used) {
+      notify(`Gemini key connected with ${verified.verified_model ?? 'Gemma'} fallback`)
+    } else if (verified.total_models) {
+      notify(`${meta.displayName} connected (${verified.total_models} live models verified via ${verified.verified_model ?? meta.shortName})`)
+    } else {
+      notify(`${meta.displayName} key verified and connected`)
+    }
     try {
-      const preferred = selectedModel || (verified.fallback_used ? verified.verified_model : 'antigravity-auto') || 'antigravity-auto'
+      const preferred =
+        selectedModel ||
+        (verified.fallback_used ? verified.verified_model : 'antigravity-auto') ||
+        'antigravity-auto'
       await refreshModels(true, preferred)
     } catch {
-      notify('Key connected. Models could not be loaded yet; try again shortly.')
+      notify(`${meta.shortName} key connected. Models could not be loaded yet; try again shortly.`)
     }
   }
-  const removeProviderKey = async (provider: 'gemini' | 'anthropic') => {
+  const removeProviderKey = async (provider: AiProviderId) => {
+    const meta = AI_PROVIDER_BY_ID[provider]
     try {
       const res = await api<{ connected_providers?: ConnectedProviders }>(`/api/keys/${provider}`, { method: 'DELETE' })
-      const nextMap = res.connected_providers || { ...connectedProviders, [provider]: false }
+      const nextMap = normalizeConnectedProviders(
+        res.connected_providers || { ...connectedProviders, [provider]: false },
+      )
       syncConnectedProvidersState(nextMap)
-      const stillHasAny = Boolean(nextMap.gemini || nextMap.anthropic || nextMap.openai)
-      if (stillHasAny) {
+      if (hasAnyConnectedProvider(nextMap)) {
         await refreshModels(true, 'antigravity-auto')
       } else {
         modelsLoadedOnceRef.current = false
@@ -1162,7 +1173,7 @@ export default function App() {
         setSelectedModel('')
         safeLocalRemove('yulya:selected-model')
       }
-      notify(provider === 'anthropic' ? 'Anthropic Claude key removed' : 'Gemini key removed')
+      notify(`${meta ? meta.displayName : provider} key removed`)
     } catch (error) {
       notify(error instanceof Error ? error.message : 'Could not remove key')
     }
@@ -1176,12 +1187,9 @@ export default function App() {
   const completeLogin = (nextUser: User, csrf: string, needsUsername?: boolean) => {
     setCsrfToken(csrf)
     setUser(nextUser)
-    const cp: ConnectedProviders = nextUser?.connected_providers || {
-      gemini: Boolean(nextUser?.has_api_key),
-      anthropic: false,
-    }
+    const cp = normalizeConnectedProviders(nextUser?.connected_providers, Boolean(nextUser?.has_api_key))
     setConnectedProviders(cp)
-    const anyKey = Boolean(nextUser?.has_api_key || cp.gemini || cp.anthropic)
+    const anyKey = hasAnyConnectedProvider(cp, Boolean(nextUser?.has_api_key))
     setHasKey(anyKey)
     api<{ projects: Array<Record<string, unknown>> }>('/api/projects').then(result => setProjects(result.projects.map(projectToGame))).catch(() => {})
     if (anyKey) void refreshModels(true)
@@ -1905,7 +1913,7 @@ export default function App() {
 
             <p className="lp-hero-desc">
               Build 2D arcade hits, Three.js 3D worlds, or interactive web apps directly in your browser.
-              Code with Monaco, build with Google Gemini &amp; Anthropic Claude multi-AI teamwork, let the AI headlessly playtest your game—and ship one link on isolated <code>play.yulya.me</code>.
+              Code with Monaco, build with Google Gemini, Anthropic Claude &amp; OpenAI multi-AI teamwork, let the AI headlessly playtest your game—and ship one link on isolated <code>play.yulya.me</code>.
             </p>
 
             <div className="lp-hero-ctas">
@@ -2004,13 +2012,13 @@ export default function App() {
           </article>
           <article className="lp-feature-card">
             <div className="lp-feature-icon"><Wand2 size={18} /></div>
-            <h3>Multi-AI Gemini &amp; Claude Chat</h3>
-            <p>Connect Google AI Studio (Gemini), Anthropic (Claude), or both for cross-AI delegation, inline Nano Banana 3 transparent sprites, Gemini TTS voices, and cross-provider Waterfall failover.</p>
+            <h3>Multi-AI Gemini, Claude &amp; OpenAI Chat</h3>
+            <p>Connect Google Gemini, Anthropic Claude, OpenAI GPT, or any combo for cross-AI delegation, inline Nano Banana / GPT Image transparent sprites, AI voice audio, and cross-provider Waterfall failover.</p>
           </article>
           <article className="lp-feature-card">
             <div className="lp-feature-icon"><Eye size={18} /></div>
             <h3>Headless Game Playtester</h3>
-            <p>Stream only your game canvas headlessly to Gemini or Claude so the AI can press keys, click menus, inspect runtime state, and squash visual bugs without leaving the IDE.</p>
+            <p>Stream only your game canvas headlessly to Gemini, Claude, or OpenAI so the AI can press keys, click menus, inspect runtime state, and squash visual bugs without leaving the IDE.</p>
           </article>
           <article className="lp-feature-card">
             <div className="lp-feature-icon"><ShieldCheck size={18} /></div>
@@ -2128,7 +2136,7 @@ export default function App() {
           <div className="lp-step-card">
             <span className="lp-step-num">01</span>
             <h3>Start from a game engine or prompt</h3>
-            <p>Launch Canvas 2D, Three.js, Phaser 3, GLSL, or React + TypeScript—or describe your game idea to Gemini or Claude with reference art.</p>
+            <p>Launch Canvas 2D, Three.js, Phaser 3, GLSL, or React + TypeScript—or describe your game idea to Gemini, Claude, or OpenAI with reference art.</p>
           </div>
           <div className="lp-step-card">
             <span className="lp-step-num">02</span>
@@ -2149,7 +2157,7 @@ export default function App() {
           <div className="lp-cta-copy">
             <div className="lp-eyebrow">FREE TO START · ZERO VENDOR LOCK-IN</div>
             <h2>Ready to build your first playable world?</h2>
-            <p>Open the browser IDE in seconds, bring your own Gemini and/or Claude API keys, and export your full source code whenever you want.</p>
+            <p>Open the browser IDE in seconds, bring your own Gemini, Claude, and/or OpenAI API keys, and export your full source code whenever you want.</p>
           </div>
           <div className="lp-cta-actions">
             <button className="lp-btn lp-btn-amber lp-btn-lg" onClick={() => setPage(user ? 'profile' : 'login')}>
@@ -2172,7 +2180,7 @@ export default function App() {
               <span>yulya<span className="lp-brand-light">studio</span></span>
             </a>
             <p className="lp-footer-tagline">
-              Browser-native game IDE, multi-AI Gemini &amp; Claude copilot, and isolated online arcade.
+              Browser-native game IDE, multi-AI Gemini, Claude &amp; OpenAI copilot, and isolated online arcade.
             </p>
             <div className="lp-footer-pills">
               <a href="mailto:support@yulya.me" className="lp-footer-pill">
@@ -2277,29 +2285,28 @@ function KeyModal({
   connectedProviders,
 }: {
   close: () => void
-  saveProviderKey: (provider: 'gemini' | 'anthropic', key: string) => Promise<void>
-  removeProviderKey: (provider: 'gemini' | 'anthropic') => Promise<void>
+  saveProviderKey: (provider: AiProviderId, key: string) => Promise<void>
+  removeProviderKey: (provider: AiProviderId) => Promise<void>
   connectedProviders: ConnectedProviders
 }) {
-  const [activeTab, setActiveTab] = useState<'gemini' | 'anthropic'>(
-    connectedProviders.anthropic && !connectedProviders.gemini ? 'anthropic' : 'gemini',
+  const connectedIds = getConnectedProviderIds(connectedProviders)
+  const [activeTab, setActiveTab] = useState<AiProviderId>(
+    connectedIds[0] || AI_PROVIDERS[0].id,
   )
   // Keep plaintext API keys strictly scoped inside KeyModal so they never linger in App state across close/logout (S0-2)
-  const [geminiValue, setGeminiValue] = useState('')
-  const [claudeValue, setClaudeValue] = useState('')
+  const [draftKeys, setDraftKeys] = useState<Record<string, string>>({})
   const [checking, setChecking] = useState(false)
   const [removing, setRemoving] = useState(false)
   const [error, setError] = useState('')
 
-  const isGemini = activeTab === 'gemini'
-  const currentValue = isGemini ? geminiValue : claudeValue
-  const isConnected = isGemini ? connectedProviders.gemini : connectedProviders.anthropic
-  const bothConnected = connectedProviders.gemini && connectedProviders.anthropic
+  const activeMeta = AI_PROVIDER_BY_ID[activeTab] || AI_PROVIDERS[0]
+  const currentValue = draftKeys[activeTab] || ''
+  const isConnected = Boolean(connectedProviders[activeTab])
+  const multiConnected = connectedIds.length >= 2
   const busy = checking || removing
 
   const handleClose = () => {
-    setGeminiValue('')
-    setClaudeValue('')
+    setDraftKeys({})
     close()
   }
 
@@ -2309,8 +2316,7 @@ function KeyModal({
     setError('')
     try {
       await saveProviderKey(activeTab, currentValue)
-      setGeminiValue('')
-      setClaudeValue('')
+      setDraftKeys({})
       close()
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not verify this key. Please try again.')
@@ -2331,101 +2337,85 @@ function KeyModal({
   }
 
   return (
-    <Modal close={handleClose}>
+    <Modal close={handleClose} cardClassName="modal-key">
       <div className="modal-icon key-modal-icon"><Zap size={18} /></div>
       <div className="eyebrow">MULTI-AI BYOK (AES-256-GCM ENCRYPTED)</div>
-      <h2>Connect Gemini, Claude, or both.</h2>
+      <h2>Connect Gemini, Claude, OpenAI — any one or any combo.</h2>
       <p>
-        Use Google AI Studio, Anthropic Claude, or connect both so Antigravity can run cross-AI delegation, shared tools, and multi-provider Waterfall failover.
+        Every provider works standalone out of the box. Connect any 2 or all {AI_PROVIDERS.length} so Antigravity unlocks cross-AI delegation, shared sprite/audio/search tools, and multi-provider Waterfall failover.
       </p>
 
-      {/* Provider Switcher Tabs */}
+      {/* Extensible N-Provider Switcher Tabs */}
       <div
         role="tablist"
         aria-label="AI Providers"
-        style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginTop: 12, marginBottom: 14 }}
+        className="key-provider-tabs"
+        style={{
+          display: 'grid',
+          gridTemplateColumns: `repeat(${Math.min(AI_PROVIDERS.length, 3)}, minmax(0, 1fr))`,
+          gap: 8,
+          marginTop: 12,
+          marginBottom: 14,
+        }}
       >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={isGemini}
-          onClick={() => { setActiveTab('gemini'); setError('') }}
-          disabled={busy}
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 6,
-            padding: '9px 11px',
-            borderRadius: 10,
-            border: isGemini ? '1px solid rgba(167,139,250,0.75)' : '1px solid rgba(148,163,184,0.2)',
-            background: isGemini ? 'rgba(139,92,246,0.16)' : 'rgba(15,23,42,0.55)',
-            color: '#f8fafc',
-            cursor: busy ? 'not-allowed' : 'pointer',
-            textAlign: 'left',
-            minWidth: 0,
-          }}
-        >
-          <span style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
-            <span style={{ fontSize: 13, fontWeight: 700, lineHeight: 1.2, whiteSpace: 'nowrap' }}>Gemini</span>
-            <span style={{ fontSize: 10.5, color: '#94a3b8', lineHeight: 1.2, whiteSpace: 'nowrap' }}>Google AI</span>
-          </span>
-          <span
-            style={{
-              fontSize: 10,
-              fontWeight: 600,
-              padding: '2px 7px',
-              borderRadius: 999,
-              flexShrink: 0,
-              whiteSpace: 'nowrap',
-              background: connectedProviders.gemini ? 'rgba(16,185,129,0.2)' : 'rgba(148,163,184,0.14)',
-              color: connectedProviders.gemini ? '#34d399' : '#94a3b8',
-            }}
-          >
-            {connectedProviders.gemini ? 'Connected' : 'Unset'}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={!isGemini}
-          onClick={() => { setActiveTab('anthropic'); setError('') }}
-          disabled={busy}
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 6,
-            padding: '9px 11px',
-            borderRadius: 10,
-            border: !isGemini ? '1px solid rgba(251,191,36,0.75)' : '1px solid rgba(148,163,184,0.2)',
-            background: !isGemini ? 'rgba(245,158,11,0.15)' : 'rgba(15,23,42,0.55)',
-            color: '#f8fafc',
-            cursor: busy ? 'not-allowed' : 'pointer',
-            textAlign: 'left',
-            minWidth: 0,
-          }}
-        >
-          <span style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
-            <span style={{ fontSize: 13, fontWeight: 700, lineHeight: 1.2, whiteSpace: 'nowrap' }}>Claude</span>
-            <span style={{ fontSize: 10.5, color: '#94a3b8', lineHeight: 1.2, whiteSpace: 'nowrap' }}>Anthropic</span>
-          </span>
-          <span
-            style={{
-              fontSize: 10,
-              fontWeight: 600,
-              padding: '2px 7px',
-              borderRadius: 999,
-              flexShrink: 0,
-              whiteSpace: 'nowrap',
-              background: connectedProviders.anthropic ? 'rgba(16,185,129,0.2)' : 'rgba(148,163,184,0.14)',
-              color: connectedProviders.anthropic ? '#34d399' : '#94a3b8',
-            }}
-          >
-            {connectedProviders.anthropic ? 'Connected' : 'Unset'}
-          </span>
-        </button>
+        {AI_PROVIDERS.map((prov) => {
+          const isSelected = activeTab === prov.id
+          const provConnected = Boolean(connectedProviders[prov.id])
+          return (
+            <button
+              key={prov.id}
+              type="button"
+              role="tab"
+              aria-selected={isSelected}
+              onClick={() => { setActiveTab(prov.id); setError('') }}
+              disabled={busy}
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'stretch',
+                gap: 4,
+                padding: '9px 10px',
+                borderRadius: 10,
+                border: isSelected ? `1px solid ${prov.accentBorder}` : '1px solid rgba(148,163,184,0.2)',
+                background: isSelected ? prov.accentBg : 'rgba(15,23,42,0.55)',
+                color: '#f8fafc',
+                cursor: busy ? 'not-allowed' : 'pointer',
+                textAlign: 'left',
+                minWidth: 0,
+              }}
+            >
+              <span style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, minWidth: 0 }}>
+                <span style={{ fontSize: 13, fontWeight: 700, lineHeight: 1.2, whiteSpace: 'nowrap' }}>{prov.shortName}</span>
+                <span
+                  style={{
+                    fontSize: 9.5,
+                    fontWeight: 600,
+                    padding: '2px 6px',
+                    borderRadius: 999,
+                    flexShrink: 0,
+                    whiteSpace: 'nowrap',
+                    background: provConnected ? 'rgba(16,185,129,0.2)' : 'rgba(148,163,184,0.14)',
+                    color: provConnected ? '#34d399' : '#94a3b8',
+                  }}
+                >
+                  {provConnected ? 'Connected' : 'Unset'}
+                </span>
+              </span>
+              <span
+                style={{
+                  fontSize: 10.5,
+                  color: '#94a3b8',
+                  lineHeight: 1.2,
+                  whiteSpace: 'nowrap',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                }}
+              >
+                {prov.vendor}
+              </span>
+            </button>
+          )
+        })}
       </div>
 
       {/* Live Cross-AI Capability Banner */}
@@ -2436,17 +2426,18 @@ function KeyModal({
           padding: '10px 12px',
           borderRadius: 10,
           marginBottom: 14,
-          background: bothConnected ? 'rgba(16,185,129,0.1)' : 'rgba(148,163,184,0.08)',
-          border: bothConnected ? '1px solid rgba(16,185,129,0.3)' : '1px solid rgba(148,163,184,0.16)',
+          background: multiConnected ? 'rgba(16,185,129,0.1)' : 'rgba(148,163,184,0.08)',
+          border: multiConnected ? '1px solid rgba(16,185,129,0.3)' : '1px solid rgba(148,163,184,0.16)',
           color: '#cbd5e1',
         }}
       >
-        {bothConnected ? (
-          <span><strong style={{ color: '#34d399' }}>Multi-AI Teamwork Active:</strong> Gemini and Claude can discover &amp; consult each other, share Nano Banana sprites, TTS voices, &amp; Google Search, and failover across providers in Waterfall.</span>
-        ) : isGemini ? (
-          <span>Unlocks all live Google Gemini chat models, Antigravity coding, Nano Banana 3 transparent sprites, Gemini TTS voices, Google Search Grounding, and headless game vision.</span>
+        {multiConnected ? (
+          <span>
+            <strong style={{ color: '#34d399' }}>Multi-AI Teamwork Active ({connectedIds.length} Providers):</strong>{' '}
+            {formatConnectedProvidersList(connectedProviders)} can discover &amp; delegate tasks to each other, share transparent sprites, AI voice audio &amp; live web search, and failover across providers in Waterfall.
+          </span>
         ) : (
-          <span>Unlocks all live Anthropic Claude models (Opus, Sonnet, Haiku) with live thinking, full Antigravity coding, and headless game vision/playtesting — works standalone even without a Gemini key!</span>
+          <span>{activeMeta.standaloneSummary}</span>
         )}
       </div>
 
@@ -2457,7 +2448,7 @@ function KeyModal({
         }}
       >
         <label htmlFor="byok-provider-api-key">
-          {isGemini ? 'Google AI Studio API key' : 'Anthropic Claude API key'}
+          {activeMeta.keyLabel}
           <input
             id="byok-provider-api-key"
             name="api_key"
@@ -2465,11 +2456,11 @@ function KeyModal({
             type="password"
             value={currentValue}
             onChange={(e) => {
-              if (isGemini) setGeminiValue(e.target.value)
-              else setClaudeValue(e.target.value)
+              const val = e.target.value
+              setDraftKeys((prev) => ({ ...prev, [activeTab]: val }))
               setError('')
             }}
-            placeholder={isGemini ? 'AIza...' : 'sk-ant-...'}
+            placeholder={activeMeta.placeholder}
             autoComplete="off"
             disabled={busy}
           />
@@ -2477,17 +2468,17 @@ function KeyModal({
 
         <a
           className="key-help"
-          href={isGemini ? 'https://aistudio.google.com/apikey' : 'https://console.anthropic.com/settings/keys'}
+          href={activeMeta.helpUrl}
           target="_blank"
           rel="noreferrer"
         >
-          {isGemini ? 'Get a key from Google AI Studio' : 'Get a key from Anthropic Console'} <ArrowUpRight size={12} />
+          {activeMeta.helpLabel} <ArrowUpRight size={12} />
         </a>
 
         {checking && (
           <div className="key-status" role="status" aria-live="polite">
             <span className="key-spinner" />
-            {isGemini ? 'Verifying your key with Google…' : 'Verifying your key with Anthropic…'}
+            {activeMeta.verifyingLabel}
           </div>
         )}
         {error && <div className="key-error" role="alert">{error}</div>}
@@ -2497,7 +2488,11 @@ function KeyModal({
           className="button button-primary modal-submit"
           disabled={busy || !currentValue.trim()}
         >
-          {checking ? 'Verifying key…' : isConnected ? `Replace ${isGemini ? 'Gemini' : 'Claude'} key` : `Verify and connect ${isGemini ? 'Gemini' : 'Claude'}`}{' '}
+          {checking
+            ? 'Verifying key…'
+            : isConnected
+            ? `Replace ${activeMeta.shortName} key`
+            : `Verify and connect ${activeMeta.shortName}`}{' '}
           {!checking && <ArrowRight size={15} />}
         </button>
       </form>
@@ -2509,7 +2504,7 @@ function KeyModal({
           onClick={handleRemove}
           disabled={busy}
         >
-          {removing ? 'Removing key…' : `Remove connected ${isGemini ? 'Gemini' : 'Claude'} key`}
+          {removing ? 'Removing key…' : `Remove connected ${activeMeta.shortName} key`}
         </button>
       )}
     </Modal>
@@ -2559,7 +2554,7 @@ function GameModal({ game, close, play }: { game: Game; close: () => void; play:
     </Modal>
   )
 }
-function Modal({ children, close, wide = false }: { children: React.ReactNode; close: () => void; wide?: boolean }) {
+function Modal({ children, close, wide = false, cardClassName = '' }: { children: React.ReactNode; close: () => void; wide?: boolean; cardClassName?: string }) {
   useEffect(() => {
     const onEsc = (e: KeyboardEvent) => { if (e.key === 'Escape') close() }
     document.addEventListener('keydown', onEsc)
@@ -2572,7 +2567,7 @@ function Modal({ children, close, wide = false }: { children: React.ReactNode; c
       aria-modal="true"
       onMouseDown={(e) => e.target === e.currentTarget && close()}
     >
-      <div className={`modal-card ${wide ? 'modal-wide' : ''}`}>
+      <div className={`modal-card ${wide ? 'modal-wide' : ''} ${cardClassName}`.trim()}>
         <button type="button" className="modal-close" onClick={close} aria-label="Close">
           <X size={17}/>
         </button>

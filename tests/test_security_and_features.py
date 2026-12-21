@@ -32,12 +32,17 @@ from backend.ai_providers import (
     CanonicalTool,
     anthropic_history_supports_thinking,
     build_available_agents_catalog,
+    build_openai_reasoning_config,
     canonical_history_to_anthropic,
     canonical_history_to_gemini,
+    canonical_history_to_openai,
     claude_safe_max_tokens,
+    default_waterfall_for_connected_providers,
     format_tools_for_provider,
+    is_openai_chat_model,
     parse_provider_model,
     pick_model_for_tier,
+    rank_openai_model,
 )
 from backend.security import KeyCipher, build_sandbox_bridge_html, client_ip, safe_relative_path
 
@@ -51,9 +56,29 @@ class CapturingMockClient:
     def __init__(self, *args, **kwargs): pass
     async def __aenter__(self): return self
     async def __aexit__(self, *args): return None
+    async def aclose(self): return None
 
     async def get(self, url, **kwargs):
         params = kwargs.get("params") or {}
+        if "api.openai.com" in url and url.endswith("/models"):
+            return httpx.Response(200, json={
+                "object": "list",
+                "data": [
+                    {"id": "gpt-6.3-astra", "object": "model", "created": 1796000000, "owned_by": "openai"},
+                    {"id": "gpt-6.2-sol", "object": "model", "created": 1794000000, "owned_by": "openai"},
+                    {"id": "gpt-6-luna", "object": "model", "created": 1790000000, "owned_by": "openai"},
+                    {"id": "gpt-5.4", "object": "model", "created": 1785000000, "owned_by": "openai"},
+                    {"id": "o3", "object": "model", "created": 1750000000, "owned_by": "openai"},
+                    {"id": "gpt-image-2.6-sunburst", "object": "model", "created": 1796000000, "owned_by": "openai"},
+                    {"id": "gpt-audio-1.5", "object": "model", "created": 1791000000, "owned_by": "openai"},
+                    {"id": "gpt-realtime-1.5", "object": "model", "created": 1791000000, "owned_by": "openai"},
+                    {"id": "text-embedding-3-large", "object": "model", "created": 1706000000, "owned_by": "openai"},
+                    {"id": "tts-1", "object": "model", "created": 1700000000, "owned_by": "openai"},
+                    {"id": "whisper-1", "object": "model", "created": 1680000000, "owned_by": "openai"},
+                    {"id": "omni-moderation-latest", "object": "model", "created": 1720000000, "owned_by": "openai"},
+                    {"id": "sora-2", "object": "model", "created": 1780000000, "owned_by": "openai"},
+                ],
+            })
         if "anthropic.com" in url:
             if params.get("after_id") == "claude-sonnet-5-5":
                 return httpx.Response(200, json={
@@ -95,6 +120,54 @@ class CapturingMockClient:
 
     async def post(self, url, **kwargs):
         CapturingMockClient.last_requests.append({"url": url, "json": copy.deepcopy(kwargs.get("json"))})
+        if "api.openai.com" in url:
+            body = kwargs.get("json") or {}
+            if url.endswith("/images/generations") or url.endswith("/images/edits"):
+                png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nopenai-gpt-image-png").decode()
+                return httpx.Response(200, json={"data": [{"b64_json": png_b64}]})
+            if url.endswith("/chat/completions"):
+                wav_b64 = base64.b64encode(b"RIFF\x24\x00\x00\x00WAVEfmt_oai_audio").decode()
+                return httpx.Response(200, json={
+                    "id": "chatcmpl_audio_1",
+                    "choices": [{"message": {"role": "assistant", "audio": {"id": "aud_1", "data": wav_b64, "transcript": "Level up!"}}}],
+                })
+            if url.endswith("/audio/speech"):
+                return httpx.Response(200, content=b"RIFF\x24\x00\x00\x00WAVEfmt_oai_tts")
+            if url.endswith("/responses"):
+                model = body.get("model", "gpt-6.3-astra")
+                tools = body.get("tools") or []
+                if any(isinstance(t, dict) and t.get("type") == "web_search" for t in tools):
+                    return httpx.Response(200, json={
+                        "id": "resp_search_1",
+                        "status": "completed",
+                        "output_text": "WebGL2 instanced rendering uses drawArraysInstanced for high-FPS sprites.",
+                        "output": [{
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{
+                                "type": "output_text",
+                                "text": "WebGL2 instanced rendering uses drawArraysInstanced for high-FPS sprites.",
+                                "annotations": [{
+                                    "type": "url_citation",
+                                    "url": "https://developer.mozilla.org/en-US/docs/Web/API/WebGL2RenderingContext",
+                                    "title": "MDN WebGL2RenderingContext",
+                                }],
+                            }],
+                        }],
+                        "usage": {"input_tokens": 60, "output_tokens": 25},
+                    })
+                return httpx.Response(200, json={
+                    "id": "resp_mock_01",
+                    "status": "completed",
+                    "model": model,
+                    "output": [{
+                        "type": "message",
+                        "role": "assistant",
+                        "phase": "final_answer",
+                        "content": [{"type": "output_text", "text": f"OpenAI ({model}) specialist review: use spatial hash grid and pooled particles."}],
+                    }],
+                    "usage": {"input_tokens": 90, "output_tokens": 35},
+                })
         if "anthropic.com" in url and url.endswith("/messages"):
             body = kwargs.get("json") or {}
             model = body.get("model", "claude-sonnet-5-5")
@@ -145,26 +218,160 @@ class CapturingMockClient:
         CapturingMockClient.last_requests.append({"url": url, "json": copy.deepcopy(kwargs.get("json"))})
         idx = CapturingMockClient.call_index
         CapturingMockClient.call_index += 1
-        return _MockStream(CapturingMockClient.mode, idx, url=url)
+        return _MockStream(CapturingMockClient.mode, idx, url=url, req_json=kwargs.get("json") or {})
 
 
 class _MockStream:
-    def __init__(self, mode: str, idx: int, url: str = ""):
+    def __init__(self, mode: str, idx: int, url: str = "", req_json: dict | None = None):
         self.mode = mode
         self.idx = idx
         self.url = url
-        self.status_code = 529 if (
+        self.req_json = req_json or {}
+        if (
+            mode == "openai_solo_antigravity_vision_and_tools"
+            and "api.openai.com" in url
+            and isinstance(self.req_json.get("reasoning"), dict)
+            and self.req_json["reasoning"].get("summary")
+            and idx == 0
+        ):
+            self.status_code = 400
+        elif mode == "three_way_waterfall_openai_429_claude_529_gemini_200" and "api.openai.com" in url and idx == 1:
+            self.status_code = 429
+        elif (
             (mode == "claude_529_to_gemini_waterfall" and "anthropic.com" in url)
             or (mode == "claude_tool_then_529_to_gemini" and "anthropic.com" in url and idx == 1)
-        ) else 200
+            or (mode == "three_way_waterfall_openai_429_claude_529_gemini_200" and "anthropic.com" in url)
+        ):
+            self.status_code = 529
+        else:
+            self.status_code = 200
     async def __aenter__(self): return self
     async def __aexit__(self, *args): return None
     async def aread(self):
+        if self.status_code == 400:
+            return json.dumps({"error": {"type": "invalid_request_error", "message": "Your organization must be verified to generate reasoning summaries."}}).encode()
+        if self.status_code == 429:
+            return json.dumps({"error": {"type": "rate_limit_exceeded", "message": "Rate limit reached for OpenAI"}}).encode()
         if self.status_code == 529:
             return json.dumps({"error": {"type": "overloaded_error", "message": "Anthropic overloaded"}}).encode()
         return b""
     async def aiter_lines(self):
+        if "api.openai.com" in self.url:
+            if self.mode == "openai_solo_antigravity_vision_and_tools" and self.idx == 1:
+                events = [
+                    {"type": "response.created", "response": {"id": "resp_oai_1"}},
+                    {"type": "response.reasoning_summary_text.delta", "delta": "Planning edits, sprites, voice audio, web search, and vision playtest."},
+                    {"type": "response.output_item.done", "item": {
+                        "type": "reasoning",
+                        "id": "rs_001",
+                        "summary": [{"type": "summary_text", "text": "Planning edits, sprites, voice audio, web search, and vision playtest."}],
+                        "encrypted_content": "ENC_OAI_REASONING_001",
+                    }},
+                    {"type": "response.output_item.done", "item": {
+                        "type": "function_call",
+                        "id": "fc_1",
+                        "call_id": "call_oai_edit_1",
+                        "name": "edit_file",
+                        "arguments": json.dumps({"path": "app.js", "search": "Yulya Studio project ready!", "replace": "OpenAI Responses Active!"}),
+                    }},
+                    {"type": "response.output_item.done", "item": {
+                        "type": "function_call",
+                        "id": "fc_2",
+                        "call_id": "call_oai_img_2",
+                        "name": "generate_image_asset",
+                        "arguments": json.dumps({"path": "assets/oai_ship.png", "prompt": "retro neon starfighter", "transparent": True}),
+                    }},
+                    {"type": "response.output_item.done", "item": {
+                        "type": "function_call",
+                        "id": "fc_3",
+                        "call_id": "call_oai_aud_3",
+                        "name": "generate_audio_asset",
+                        "arguments": json.dumps({"path": "assets/audio/oai_voice.wav", "text": "Level up!", "voice": "Kore"}),
+                    }},
+                    {"type": "response.output_item.done", "item": {
+                        "type": "function_call",
+                        "id": "fc_4",
+                        "call_id": "call_oai_srch_4",
+                        "name": "search_grounding",
+                        "arguments": json.dumps({"query": "WebGL2 instanced sprites"}),
+                    }},
+                    {"type": "response.output_item.done", "item": {
+                        "type": "function_call",
+                        "id": "fc_5",
+                        "call_id": "call_oai_vis_5",
+                        "name": "inspect_game_screen",
+                        "arguments": json.dumps({"device_mode": "desktop"}),
+                    }},
+                    {"type": "response.completed", "response": {
+                        "id": "resp_oai_1",
+                        "status": "completed",
+                        "usage": {
+                            "input_tokens": 320,
+                            "input_tokens_details": {"cached_tokens": 128},
+                            "output_tokens": 140,
+                            "output_tokens_details": {"reasoning_tokens": 48},
+                        },
+                    }},
+                ]
+                for ev in events:
+                    yield f"event: {ev['type']}"
+                    yield "data: " + json.dumps(ev)
+                return
+            if self.mode == "three_way_waterfall_openai_429_claude_529_gemini_200" and self.idx == 0:
+                events = [
+                    {"type": "response.created", "response": {"id": "resp_wf_0"}},
+                    {"type": "response.output_item.done", "item": {
+                        "type": "function_call",
+                        "id": "fc_wf_1",
+                        "call_id": "call_wf_read_1",
+                        "name": "read_file",
+                        "arguments": json.dumps({"path": "app.js"}),
+                    }},
+                    {"type": "response.completed", "response": {"id": "resp_wf_0", "status": "completed", "usage": {"input_tokens": 110, "output_tokens": 25}}},
+                ]
+                for ev in events:
+                    yield f"event: {ev['type']}"
+                    yield "data: " + json.dumps(ev)
+                return
+            # Final OpenAI text reply
+            events = [
+                {"type": "response.created", "response": {"id": "resp_oai_done"}},
+                {"type": "response.output_text.delta", "delta": "OpenAI Responses finished and verified everything cleanly!"},
+                {"type": "response.output_item.done", "item": {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "content": [{"type": "output_text", "text": "OpenAI Responses finished and verified everything cleanly!"}],
+                }},
+                {"type": "response.completed", "response": {"id": "resp_oai_done", "status": "completed", "usage": {"input_tokens": 260, "output_tokens": 30}}},
+            ]
+            for ev in events:
+                yield f"event: {ev['type']}"
+                yield "data: " + json.dumps(ev)
+            return
         if "anthropic.com" in self.url:
+            if self.mode == "claude_plus_openai_no_gemini" and self.idx == 0:
+                events = [
+                    {"type": "message_start", "message": {"id": "msg_co_1", "role": "assistant", "usage": {"input_tokens": 260, "output_tokens": 1}}},
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_co_img", "name": "generate_image_asset", "input": {}}},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": json.dumps({"path": "assets/co_hero.png", "prompt": "mecha pilot sprite", "transparent": True})}},
+                    {"type": "content_block_stop", "index": 0},
+                    {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_co_aud", "name": "generate_audio_asset", "input": {}}},
+                    {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": json.dumps({"path": "assets/audio/co_go.wav", "text": "Launch sequence!", "voice": "echo"})}},
+                    {"type": "content_block_stop", "index": 1},
+                    {"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_co_srch", "name": "search_grounding", "input": {}}},
+                    {"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": json.dumps({"query": "WebGL2 instanced sprites"})}},
+                    {"type": "content_block_stop", "index": 2},
+                    {"type": "content_block_start", "index": 3, "content_block": {"type": "tool_use", "id": "toolu_co_del", "name": "delegate_agent_task", "input": {}}},
+                    {"type": "content_block_delta", "index": 3, "delta": {"type": "input_json_delta", "partial_json": json.dumps({"agent_id": "architect", "task": "Optimize particle pool", "target_model": "openai"})}},
+                    {"type": "content_block_stop", "index": 3},
+                    {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 95}},
+                    {"type": "message_stop"},
+                ]
+                for ev in events:
+                    yield f"event: {ev['type']}"
+                    yield "data: " + json.dumps(ev)
+                return
             if self.mode == "claude_only_antigravity_vision" and self.idx == 0:
                 events = [
                     {"type": "message_start", "message": {"id": "msg_c0", "role": "assistant", "usage": {"input_tokens": 210, "cache_creation_input_tokens": 50, "output_tokens": 1}}},
@@ -1247,9 +1454,9 @@ async def test_claude_only_onboarding_models_streaming_thinking_vision_and_remix
     assert first_req["output_config"] == {"effort": "high"}
     assert "temperature" not in first_req and "top_p" not in first_req and "top_k" not in first_req
     assert first_req["system"][0]["cache_control"] == {"type": "ephemeral"}
-    # System prompt clearly explains Yulya Studio + Claude-Only Mode!
+    # System prompt clearly explains Yulya Studio + Standalone Anthropic Claude Mode!
     sys_txt = first_req["system"][0]["text"]
-    assert "YULYA STUDIO ARCHITECTURE" in sys_txt and "Claude-Only Mode" in sys_txt
+    assert "YULYA STUDIO ARCHITECTURE" in sys_txt and "Standalone Anthropic Claude Mode" in sys_txt
     # Gemini-only tools are cleanly omitted in Claude-only mode
     declared_names = {t["name"] for t in first_req["tools"]}
     assert "edit_file" in declared_names and "inspect_game_screen" in declared_names and "delegate_agent_task" in declared_names
@@ -1313,7 +1520,9 @@ async def test_dual_provider_gemini_and_claude_cross_ai_delegation_shared_tools_
     assert (await app_client.get(f"/api/projects/{pid}/files/assets/audio/claude_voice.wav")).status_code == 200
     # Verify Claude's system prompt advertised BOTH connected providers AND Gemini media tools were declared!
     ant_stream_reqs = [r for r in CapturingMockClient.last_requests if "anthropic.com" in r["url"] and r["url"].endswith("/messages")]
-    assert "BOTH CLAUDE & GEMINI ARE CONNECTED" in ant_stream_reqs[0]["json"]["system"][0]["text"]
+    sys_dual = ant_stream_reqs[0]["json"]["system"][0]["text"]
+    assert "CROSS-AI MODE ACTIVE (2 PROVIDERS CONNECTED)" in sys_dual
+    assert "Google Gemini" in sys_dual and "Anthropic Claude" in sys_dual
     assert {"generate_image_asset", "generate_audio_asset", "search_grounding"}.issubset({t["name"] for t in ant_stream_reqs[0]["json"]["tools"]})
     # Verify Gemini search grounding used a Gemini model (never claude-opus-5-5!) and Gemini delegation hit Gemini!
     gem_gc_urls = [r["url"] for r in CapturingMockClient.last_requests if ":generateContent" in r["url"]]
@@ -1763,3 +1972,222 @@ async def test_t3_zero_defect_redos_oom_security_and_ai_pipeline_hardening(clien
     )
     assert chunked_res.status_code == 413
     assert "error" in chunked_res.json()
+
+
+@pytest.mark.asyncio
+async def test_openai_only_onboarding_models_responses_streaming_tools_media_and_web_search(clients):
+    app_client, app_client2, _ = clients
+
+    # 1. Signup WITHOUT Gemini or Claude -> connect ONLY OpenAI key!
+    oai_auth = await _signup_user(app_client, "openai_solo@test.dev", username="openai_solo", connect_key=False)
+    me_before = (await app_client.get("/api/auth/me")).json()["user"]
+    assert me_before["has_api_key"] is False
+    assert me_before["connected_providers"] == {"gemini": False, "anthropic": False, "openai": False}
+
+    conn = await app_client.post(
+        "/api/keys/openai",
+        headers=oai_auth["headers"],
+        json={"api_key": "sk-proj-openai-solo-secret-key-1234567890"},
+    )
+    assert conn.status_code == 200
+    assert conn.json()["connected"] is True and conn.json()["provider"] == "openai"
+    assert conn.json()["total_models"] == 5  # Non-chat image/audio/embedding/tts/whisper/moderation/sora excluded!
+    assert conn.json()["connected_providers"] == {"gemini": False, "anthropic": False, "openai": True}
+
+    # Duplicate OpenAI key on second account MUST be rejected with HTTP 409!
+    other_auth = await _signup_user(app_client2, "other_openai@test.dev", username="other_openai", connect_key=False)
+    dup = await app_client2.post(
+        "/api/keys/openai",
+        headers=other_auth["headers"],
+        json={"api_key": "sk-proj-openai-solo-secret-key-1234567890"},
+    )
+    assert dup.status_code == 409
+
+    # /api/models discovers ONLY chat models and resolves antigravity-auto to gpt-6.3-astra!
+    models_res = (await app_client.get("/api/models")).json()
+    assert models_res["connected"] is True
+    assert models_res["models"][0]["id"] == "antigravity-auto"
+    assert models_res["models"][0]["resolved_model"] == "gpt-6.3-astra"
+    assert models_res["models"][0]["provider"] == "openai"
+    model_ids = {m["id"] for m in models_res["models"] if not m.get("dynamic")}
+    assert model_ids == {"gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna", "gpt-5.4", "o3"}
+    assert "gpt-image-2.6-sunburst" not in model_ids
+    assert "gpt-audio-1.5" not in model_ids
+    assert "text-embedding-3-large" not in model_ids
+    assert "sora-2" not in model_ids
+
+    # Unit checks for OpenAI filter, ranking, reasoning config, and N-provider default waterfalls
+    assert is_openai_chat_model("gpt-6.3-astra") is True
+    assert is_openai_chat_model("gpt-image-2.6-sunburst") is False
+    assert is_openai_chat_model("gpt-audio-1.5") is False
+    assert is_openai_chat_model("tts-1") is False
+    assert rank_openai_model({"id": "gpt-6.3-astra"}) < rank_openai_model({"id": "gpt-6.2-sol"}) < rank_openai_model({"id": "gpt-5.4"})
+    assert build_openai_reasoning_config("gpt-6.3-astra", is_antigravity=True, is_plan_mode=False, include_summary=True)[0] == {"effort": "high", "summary": "auto"}
+    assert build_openai_reasoning_config("gpt-6.3-astra", is_antigravity=True, is_plan_mode=False, include_summary=False)[0] == {"effort": "high"}
+    assert build_openai_reasoning_config("gpt-4.1", is_antigravity=True, is_plan_mode=False)[0] is None
+    assert default_waterfall_for_connected_providers({"openai": True})[0] == "gpt-6.3-astra"
+    assert len(default_waterfall_for_connected_providers({"gemini": True, "anthropic": True, "openai": True})) == 6
+
+    # 2. Standalone OpenAI Responses API Antigravity run:
+    #    - Auto-downgrades HTTP 400 unverified reasoning summary
+    #    - Streams reasoning summary -> thought, edit_file, GPT Image transparent sprite, GPT-Audio-1.5 WAV, Responses Web Search, AND live vision screenshot!
+    proj = (await app_client.post("/api/projects", headers=oai_auth["headers"], json={"title": "OpenAI Arcade", "visibility": "private"})).json()["project"]
+    pid = proj["id"]
+    CapturingMockClient.mode = "openai_solo_antigravity_vision_and_tools"
+    CapturingMockClient.call_index = 0
+    CapturingMockClient.last_requests = []
+
+    async def _feed_vision():
+        for _ in range(40):
+            await asyncio.sleep(0.03)
+            if service.vision_broker._pending:
+                cid = next(iter(service.vision_broker._pending.keys()))
+                tiny_jpg = "data:image/jpeg;base64," + base64.b64encode(b"\xff\xd8\xff\xe0" + b"\x00" * 64).decode()
+                await app_client.post(
+                    f"/api/projects/{pid}/ai/tool-result/{cid}",
+                    headers=oai_auth["headers"],
+                    json={"dataUrl": tiny_jpg, "width": 1280, "height": 720, "consoleErrors": [], "domElements": [{"tag": "canvas"}]},
+                )
+                return
+
+    feeder = asyncio.create_task(_feed_vision())
+    stream_res = await app_client.post(
+        f"/api/projects/{pid}/ai/stream",
+        headers=oai_auth["headers"],
+        json={"prompt": "Patch app.js, generate sprite + voice + search WebGL2 + inspect preview", "model": "antigravity-auto", "antigravity": True},
+    )
+    await feeder
+    assert stream_res.status_code == 200
+    assert "event: thought" in stream_res.text and "Planning edits" in stream_res.text
+    assert "event: grounding" in stream_res.text and "MDN WebGL2RenderingContext" in stream_res.text
+    assert "OpenAI Responses finished and verified everything cleanly!" in stream_res.text
+    assert "OpenAI Responses Active!" in (await app_client.get(f"/api/projects/{pid}/files/app.js")).text
+    assert (await app_client.get(f"/api/projects/{pid}/files/assets/oai_ship.png")).status_code == 200
+    assert (await app_client.get(f"/api/projects/{pid}/files/assets/audio/oai_voice.wav")).status_code == 200
+
+    # Inspect exact OpenAI API requests
+    oai_resp_reqs = [
+        r for r in CapturingMockClient.last_requests
+        if "api.openai.com" in r["url"] and r["url"].endswith("/responses") and r["json"].get("stream") is True
+    ]
+    # 3 streaming calls: attempt 0 (400 unverified summary) -> retry 0 (200 without summary) -> turn 2 (200 with tool results + encrypted reasoning)
+    assert len(oai_resp_reqs) == 3
+    first_attempt = oai_resp_reqs[0]["json"]
+    retry_attempt = oai_resp_reqs[1]["json"]
+    second_turn = oai_resp_reqs[2]["json"]
+
+    assert first_attempt["model"] == "gpt-6.3-astra"
+    assert first_attempt["store"] is False
+    assert first_attempt["include"] == ["reasoning.encrypted_content"]
+    assert len(first_attempt["prompt_cache_key"]) >= 16 and first_attempt["prompt_cache_key"] == retry_attempt["prompt_cache_key"]
+    assert "temperature" not in first_attempt and "top_p" not in first_attempt
+    assert first_attempt["reasoning"] == {"effort": "high", "summary": "auto"}
+    # Every Responses API function tool explicitly sets strict: False so optional params never trigger HTTP 400!
+    assert first_attempt["tools"] and all(t.get("strict") is False and t.get("type") == "function" for t in first_attempt["tools"])
+    # Retry stripped summary while preserving reasoning effort!
+    assert retry_attempt["reasoning"] == {"effort": "high"}
+    assert "Standalone OpenAI" in retry_attempt["instructions"]
+
+    # Turn 2 replays encrypted reasoning verbatim WITHOUT server item `id` (store: false ZDR compliance!) AND attaches live preview screenshot inside function_call_output!
+    turn2_input = second_turn["input"]
+    replayed_reasoning = next(it for it in turn2_input if it.get("type") == "reasoning" and it.get("encrypted_content") == "ENC_OAI_REASONING_001")
+    assert "id" not in replayed_reasoning
+    replayed_fcs = [it for it in turn2_input if it.get("type") == "function_call"]
+    assert replayed_fcs and all("id" not in it and it.get("call_id") for it in replayed_fcs)
+    vis_out = next(it for it in turn2_input if it.get("type") == "function_call_output" and it.get("call_id") == "call_oai_vis_5")
+    assert isinstance(vis_out["output"], list)
+    assert any(c.get("type") == "input_image" and c.get("image_url", "").startswith("data:image/jpeg;base64,") for c in vis_out["output"])
+
+    # Verify GPT Image requested native transparent background and GPT-Audio-1.5 used WAV!
+    img_req = next(r for r in CapturingMockClient.last_requests if "/images/generations" in r["url"])
+    assert img_req["json"]["background"] == "transparent" and img_req["json"]["output_format"] == "png"
+    aud_req = next(r for r in CapturingMockClient.last_requests if "/chat/completions" in r["url"])
+    assert aud_req["json"]["model"] == "gpt-audio-1.5" and aud_req["json"]["store"] is False
+    assert aud_req["json"]["audio"]["format"] == "wav"
+
+    # Disconnect OpenAI cleanly and verify user 2 can now link the freed key!
+    del_res = await app_client.delete("/api/keys/openai", headers=oai_auth["headers"])
+    assert del_res.status_code == 200 and del_res.json()["connected"] is False
+    relink = await app_client2.post(
+        "/api/keys/openai",
+        headers=other_auth["headers"],
+        json={"api_key": "sk-proj-openai-solo-secret-key-1234567890"},
+    )
+    assert relink.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_three_provider_cross_ai_delegation_claude_with_openai_and_three_way_waterfall(clients):
+    app_client, _, _ = clients
+    auth = await _signup_user(app_client, "tri_ai@test.dev", username="tri_ai", connect_key=False)
+
+    # Phase A: Connect Claude + OpenAI ONLY (no Gemini!) -> verify Claude gains OpenAI sprites, audio, web search, & delegation!
+    assert (await app_client.post("/api/keys/anthropic", headers=auth["headers"], json={"api_key": "sk-ant-api03-tri-key-1111111111"})).status_code == 200
+    assert (await app_client.post("/api/keys/openai", headers=auth["headers"], json={"api_key": "sk-proj-tri-openai-key-2222222222"})).status_code == 200
+
+    proj = (await app_client.post("/api/projects", headers=auth["headers"], json={"title": "Tri-AI Engine", "visibility": "private"})).json()["project"]
+    pid = proj["id"]
+
+    CapturingMockClient.mode = "claude_plus_openai_no_gemini"
+    CapturingMockClient.call_index = 0
+    CapturingMockClient.last_requests = []
+    res_co = await app_client.post(
+        f"/api/projects/{pid}/ai/stream",
+        headers=auth["headers"],
+        json={"prompt": "Build sprite, voice, search, and consult OpenAI architect", "model": "claude-opus-5-5", "antigravity": True},
+    )
+    assert res_co.status_code == 200
+    assert (await app_client.get(f"/api/projects/{pid}/files/assets/co_hero.png")).status_code == 200
+    assert (await app_client.get(f"/api/projects/{pid}/files/assets/audio/co_go.wav")).status_code == 200
+    ant_co = next(r for r in CapturingMockClient.last_requests if "anthropic.com" in r["url"] and r["url"].endswith("/messages"))
+    assert "CROSS-AI MODE ACTIVE (2 PROVIDERS CONNECTED)" in ant_co["json"]["system"][0]["text"]
+    assert "OpenAI" in ant_co["json"]["system"][0]["text"]
+    assert {"generate_image_asset", "generate_audio_asset", "search_grounding"}.issubset({t["name"] for t in ant_co["json"]["tools"]})
+    # Verify OpenAI handled delegation cleanly!
+    oai_deleg = [r for r in CapturingMockClient.last_requests if "api.openai.com" in r["url"] and r["url"].endswith("/responses") and not r["json"].get("tools")]
+    assert len(oai_deleg) == 1 and oai_deleg[0]["json"]["store"] is False
+
+    # Phase B: Connect Gemini too -> ALL 3 PROVIDERS CONNECTED!
+    assert (await app_client.post("/api/keys/gemini", headers=auth["headers"], json={"api_key": "AIzaSyTriProviderKey333333333"})).status_code == 200
+    m_all = (await app_client.get("/api/models")).json()
+    provs_all = {m.get("provider") for m in m_all["models"] if not m.get("dynamic")}
+    assert provs_all == {"gemini", "anthropic", "openai"}
+    ag_all = (await app_client.get("/api/ai/agents")).json()
+    assert set(ag_all["connected_providers"]) == {"gemini", "anthropic", "openai"}
+
+    # Phase C: Live 3-Provider Waterfall Failover! OpenAI (turn 1 tool_call -> turn 2 HTTP 429) -> Claude (HTTP 529) -> Gemini (HTTP 200)!
+    wf_save = await app_client.put(
+        "/api/profile/waterfall",
+        headers=auth["headers"],
+        json={"models": ["gpt-6.3-astra", "claude-sonnet-5-5", "gemini-3.8-flash"]},
+    )
+    assert wf_save.status_code == 200
+    CapturingMockClient.mode = "three_way_waterfall_openai_429_claude_529_gemini_200"
+    CapturingMockClient.call_index = 0
+    CapturingMockClient.last_requests = []
+    res_wf = await app_client.post(
+        f"/api/projects/{pid}/ai/stream",
+        headers=auth["headers"],
+        json={"prompt": "Read app.js and finish via 3-way waterfall", "model": "gpt-6.3-astra", "waterfall": True},
+    )
+    assert res_wf.status_code == 200
+    assert "event: waterfall_transition" in res_wf.text
+    assert '"to_provider": "anthropic"' in res_wf.text
+    assert '"to_provider": "gemini"' in res_wf.text and '"to_model": "gemini-3.8-flash"' in res_wf.text
+    assert "All done!" in res_wf.text
+
+    # Verify cross-provider OpenAI -> Claude -> Gemini canonical history translation stayed intact!
+    gem_final = [r for r in CapturingMockClient.last_requests if ":streamGenerateContent" in r["url"]]
+    assert len(gem_final) == 1
+    gem_contents_dump = json.dumps(gem_final[0]["json"]["contents"])
+    assert "read_file" in gem_contents_dump and "skip_thought_signature_validator" in gem_contents_dump
+
+    # Unit check: canonical_history_to_openai cleanly converts foreign Gemini/Claude tool turns!
+    foreign_hist = [
+        {"role": "user", "blocks": [{"type": "text", "text": "Inspect"}]},
+        {"role": "assistant", "provider": "anthropic", "model": "claude-opus-5-5", "blocks": [{"type": "tool_call", "id": "toolu_9", "name": "read_file", "args": {"path": "app.js"}}]},
+        {"role": "user", "blocks": [{"type": "tool_result", "id": "toolu_9", "name": "read_file", "result": {"ok": True}}]},
+    ]
+    oai_items = canonical_history_to_openai(foreign_hist, active_model="gpt-6.3-astra")
+    assert any(it.get("type") == "function_call" and it.get("call_id") == "toolu_9" for it in oai_items)
+    assert any(it.get("type") == "function_call_output" and it.get("call_id") == "toolu_9" for it in oai_items)
