@@ -276,7 +276,7 @@ def parse_provider_model(raw_model: str) -> tuple[str, str]:
             return p_low, normalize_model_id(rest)
     if low.startswith("claude-"):
         return "anthropic", cleaned
-    if low.startswith(("gpt-", "o1", "o3", "o4", "o5", "chatgpt-", "chat-latest", "codex-", "ft:gpt-", "ft:o")):
+    if low.startswith(("gpt-", "chatgpt-", "codex-", "ft:gpt-", "ft:o")) or low == "chat-latest" or re.match(r"^o[1345](?:-|$)", low):
         return "openai", cleaned
     return "gemini", normalize_model_id(cleaned)
 
@@ -506,7 +506,7 @@ def is_openai_chat_model(model_id: str) -> bool:
     for tok in OPENAI_NON_CHAT_TOKENS:
         if tok in mid:
             return False
-    if mid in {"chat-latest"} or mid.startswith(("gpt-", "o1", "o3", "o4", "o5", "chatgpt-", "codex-", "ft:gpt-", "ft:o")):
+    if mid in {"chat-latest"} or mid.startswith(("gpt-", "chatgpt-", "codex-", "ft:gpt-", "ft:o")) or re.match(r"^o[1345](?:-|$)", mid):
         return True
     return False
 
@@ -516,7 +516,7 @@ def is_openai_reasoning_model(model_id: str) -> bool:
     mid = (model_id or "").strip().lower()
     if not mid or mid in {"chat-latest"} or mid.startswith("chatgpt-"):
         return False
-    if mid.startswith(("o1", "o3", "o4", "o5", "codex-", "gpt-oss")):
+    if mid.startswith(("codex-", "gpt-oss")) or re.match(r"^o[1345](?:-|$)", mid):
         return True
     if mid.startswith("gpt-"):
         major, _ = _openai_version_tuple(mid)
@@ -1518,7 +1518,7 @@ def canonical_history_to_anthropic(
                         tool_result_blocks.append(
                             {
                                 "type": "tool_result",
-                                "tool_use_id": _sanitize_anthropic_tool_id(blk.get("tool_call_id"), str(blk["name"])),
+                                "tool_use_id": _sanitize_anthropic_tool_id(blk.get("tool_call_id") or blk.get("id"), str(blk["name"])),
                                 "content": tr_content,
                             }
                         )
@@ -1526,7 +1526,7 @@ def canonical_history_to_anthropic(
                         tool_result_blocks.append(
                             {
                                 "type": "tool_result",
-                                "tool_use_id": _sanitize_anthropic_tool_id(blk.get("tool_call_id"), str(blk["name"])),
+                                "tool_use_id": _sanitize_anthropic_tool_id(blk.get("tool_call_id") or blk.get("id"), str(blk["name"])),
                                 "content": res_json,
                             }
                         )
@@ -1576,6 +1576,7 @@ def canonical_history_to_openai(
     keep_recent_images: int = 2,
     *,
     active_model: str = "",
+    include_reasoning: bool = True,
 ) -> list[dict[str, Any]]:
     """Serialize canonical multi-provider history into OpenAI Responses API `input` items.
 
@@ -1604,7 +1605,7 @@ def canonical_history_to_openai(
                     itype = raw_it.get("type")
                     if itype == "reasoning":
                         # Stateless replay (`store: false`) requires encrypted_content and MUST omit server item `id`
-                        if raw_it.get("encrypted_content"):
+                        if include_reasoning and raw_it.get("encrypted_content"):
                             items.append(
                                 {
                                     "type": "reasoning",
@@ -1912,7 +1913,7 @@ async def execute_delegated_agent_task(
         picked = pick_model_for_tier(live_models, prof.recommended_tier) or fallback_model
         provider, model_id = parse_provider_model(picked)
 
-    if not re.fullmatch(r"[a-zA-Z0-9._:-]{3,100}", model_id or "") or ".." in (model_id or ""):
+    if not re.fullmatch(r"[a-zA-Z0-9._:-]{2,100}", model_id or "") or ".." in (model_id or ""):
         raise HTTPException(400, f"Invalid delegated model identifier: '{model_id}'")
 
     api_key = resolve_user_provider_key(user, provider, decrypt_fn)

@@ -1796,7 +1796,7 @@ async def update_user_waterfall(body: WaterfallBody, user: dict[str, Any] = Depe
         raise HTTPException(400, "Waterfall cannot exceed 15 models")
     for m in deduped:
         wf_prov, wf_id = parse_provider_model(m)
-        if wf_prov not in SUPPORTED_PROVIDERS or not wf_id or ".." in wf_id or not re.fullmatch(r"[a-zA-Z0-9._:-]{3,100}", wf_id):
+        if wf_prov not in SUPPORTED_PROVIDERS or not wf_id or ".." in wf_id or not re.fullmatch(r"[a-zA-Z0-9._:-]{2,100}", wf_id):
             raise HTTPException(400, f"Invalid model identifier in waterfall: {m}")
     await store.collection("users").update_one({"id": user["id"]}, {"$set": {"waterfall": deduped, "updated_at": _now()}})
     return {"waterfall": deduped}
@@ -2952,7 +2952,7 @@ async def remix_public_game(username: str, slug: str, user: dict[str, Any] = Dep
     if not user.get("username"):
         raise HTTPException(409, "Choose a username first")
     if not any(get_connected_providers_map(user).values()):
-        raise HTTPException(428, "Connect a Gemini or Anthropic Claude API key first")
+        raise HTTPException(428, "Connect a Google Gemini, Anthropic Claude, or OpenAI API key first")
     source = await store.collection("projects").find_one({"username": username.lstrip("@").lower(), "slug": slug.lower(), "visibility": "public"}, _NO_THUMB_PROJ)
     if not source:
         raise HTTPException(404, "Game not found")
@@ -3227,14 +3227,45 @@ async def submit_ai_tool_result(
 
 @app.post("/api/projects/{project_id}/ai/generate-image")
 async def ai_generate_image(project_id: str, body: GenerateImageBody, user: dict[str, Any] = Depends(mutating_user)):
-    """Generate a game sprite, texture, or Arcade cover with Nano Banana 2.1 using the user's BYOK key."""
+    """Generate a game sprite, texture, or Arcade cover with Gemini Nano Banana or OpenAI GPT Image (with dual-engine failover)."""
     await rate_limit("ai-image", user["id"], 8)
     project = await owned_project(user, project_id)
-    api_key = await gemini_key(user)
+    gem_k = resolve_user_provider_key(user, "gemini", key_cipher.decrypt)
+    oai_k = resolve_user_provider_key(user, "openai", key_cipher.decrypt)
+    if not gem_k and not oai_k:
+        raise HTTPException(428, "Connect a Google Gemini or OpenAI API key first to generate images")
     rel = files_store._relative(body.filename)
     if Path(rel).suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
         raise HTTPException(400, "Generated image filename must end in .png, .jpg, or .webp")
-    raw, mime = await generate_image_nano_banana(api_key, GEMINI_API_BASE, body.prompt, body.model)
+    prefer_openai = bool(oai_k and ((body.model or "").lower().startswith("gpt-") or not gem_k))
+    order = [eng for eng in (("openai", "gemini") if prefer_openai else ("gemini", "openai")) if (oai_k if eng == "openai" else gem_k)]
+    last_exc: Exception | None = None
+    raw: bytes = b""
+    mime: str = "image/png"
+    engine_used = order[0]
+    for eng in order:
+        try:
+            if eng == "openai" and oai_k:
+                raw, mime = await generate_image_openai(
+                    oai_k,
+                    body.prompt,
+                    openai_api_base=OPENAI_API_BASE,
+                    output_ext=Path(rel).suffix.lower(),
+                    user_id=user["id"],
+                )
+            else:
+                assert gem_k is not None
+                raw, mime = await generate_image_nano_banana(gem_k, GEMINI_API_BASE, body.prompt, body.model)
+            engine_used = eng
+            last_exc = None
+            break
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("REST image generation failover after %s error: %s", eng, exc)
+    if last_exc is not None:
+        if isinstance(last_exc, HTTPException):
+            raise last_exc
+        raise HTTPException(502, f"Image generation failed: {last_exc}")
     etag = await persist_project_file(project, rel, raw, enforce_etag=False)
     thumb_url = None
     thumb_skipped_reason = None
@@ -3254,6 +3285,7 @@ async def ai_generate_image(project_id: str, body: GenerateImageBody, user: dict
         "etag": etag,
         "size": len(raw),
         "mime_type": mime,
+        "engine": engine_used,
         "thumbnail_url": thumb_url,
         "thumbnail_skipped_reason": thumb_skipped_reason,
     }
@@ -3261,16 +3293,47 @@ async def ai_generate_image(project_id: str, body: GenerateImageBody, user: dict
 
 @app.post("/api/projects/{project_id}/ai/generate-audio")
 async def ai_generate_audio(project_id: str, body: GenerateAudioBody, user: dict[str, Any] = Depends(mutating_user)):
-    """Generate WAV character voice lines or narration with Gemini 3.8 Flash TTS using the user's BYOK key."""
+    """Generate WAV character voice lines or narration with Gemini TTS or OpenAI GPT-Audio-1.5 (with dual-engine failover)."""
     await rate_limit("ai-audio", user["id"], 8)
     project = await owned_project(user, project_id)
-    api_key = await gemini_key(user)
+    gem_k = resolve_user_provider_key(user, "gemini", key_cipher.decrypt)
+    oai_k = resolve_user_provider_key(user, "openai", key_cipher.decrypt)
+    if not gem_k and not oai_k:
+        raise HTTPException(428, "Connect a Google Gemini or OpenAI API key first to generate voice audio")
     rel = files_store._relative(body.filename)
     if Path(rel).suffix.lower() != ".wav":
         raise HTTPException(400, "Generated audio filename must end in .wav")
-    raw, mime = await generate_tts_gemini(api_key, GEMINI_API_BASE, body.text, body.voice, body.style, body.model)
+    prefer_openai = bool(oai_k and ((body.model or "").lower().startswith(("gpt-", "tts-")) or not gem_k))
+    order = [eng for eng in (("openai", "gemini") if prefer_openai else ("gemini", "openai")) if (oai_k if eng == "openai" else gem_k)]
+    last_exc: Exception | None = None
+    raw: bytes = b""
+    mime: str = "audio/wav"
+    engine_used = order[0]
+    for eng in order:
+        try:
+            if eng == "openai" and oai_k:
+                raw, mime = await generate_audio_openai(
+                    oai_k,
+                    body.text,
+                    body.voice,
+                    body.style,
+                    openai_api_base=OPENAI_API_BASE,
+                )
+            else:
+                assert gem_k is not None
+                raw, mime = await generate_tts_gemini(gem_k, GEMINI_API_BASE, body.text, body.voice, body.style, body.model)
+            engine_used = eng
+            last_exc = None
+            break
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("REST audio synthesis failover after %s error: %s", eng, exc)
+    if last_exc is not None:
+        if isinstance(last_exc, HTTPException):
+            raise last_exc
+        raise HTTPException(502, f"Audio generation failed: {last_exc}")
     etag = await persist_project_file(project, rel, raw, enforce_etag=False)
-    return {"path": rel, "etag": etag, "size": len(raw), "mime_type": mime}
+    return {"path": rel, "etag": etag, "size": len(raw), "mime_type": mime, "engine": engine_used}
 
 
 # --------------------------------------------------------------------------- Google Search Grounding & Gemini 3.x Stream
@@ -3416,7 +3479,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
             parsed_model = default_model_for_provider(req_provider)
         primary_provider, model = req_provider, parsed_model
         saved_model_name = f"Antigravity ({model})" if is_antigravity else model
-    if not re.fullmatch(r"[a-zA-Z0-9._:-]{3,100}", model) or ".." in model:
+    if not re.fullmatch(r"[a-zA-Z0-9._:-]{2,100}", model) or ".." in model:
         raise HTTPException(400, "Invalid model identifier")
 
     is_plan_mode = body.mode == "plan"
@@ -3789,7 +3852,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                 if (
                     wf_id
                     and ".." not in wf_id
-                    and re.fullmatch(r"[a-zA-Z0-9._:-]{3,100}", wf_id)
+                    and re.fullmatch(r"[a-zA-Z0-9._:-]{2,100}", wf_id)
                     and provider_api_keys.get(wf_p)
                     and (wf_p, wf_id) not in chain_pairs
                 ):
@@ -4189,6 +4252,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                             canonical_history,
                             keep_recent_images=2,
                             active_model=active_model,
+                            include_reasoning=bool(oai_reason_cfg),
                         )
                         oai_tools = format_tools_for_provider(canonical_tools, "openai")
                         oai_body: dict[str, Any] = {
@@ -5188,8 +5252,6 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                     rel = files_store._relative(str(args.get("path") or "assets/audio/voice.wav"))
                                     if Path(rel).suffix.lower() != ".wav":
                                         raise HTTPException(400, "Audio asset path must end in .wav")
-                                    tts_voice = str(args.get("voice") or ("coral" if active_provider == "openai" and not gemini_api_key else "Kore"))
-                                    tts_style = str(args.get("style") or "clear and expressive")
                                     tts_engine_order: list[str] = []
                                     if active_provider == "openai" and openai_api_key:
                                         tts_engine_order.append("openai")
@@ -5197,6 +5259,8 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                         tts_engine_order.append("gemini")
                                     if openai_api_key and "openai" not in tts_engine_order:
                                         tts_engine_order.append("openai")
+                                    tts_voice = str(args.get("voice") or ("coral" if tts_engine_order[0] == "openai" else "Kore"))
+                                    tts_style = str(args.get("style") or "clear and expressive")
                                     primary_tts_label = "OpenAI Audio" if tts_engine_order[0] == "openai" else "Gemini 3.8 TTS"
                                     yield "event: status\ndata: " + json.dumps({"message": f"Synthesizing '{rel}' ({tts_voice}) with {primary_tts_label}…"}) + "\n\n"
 

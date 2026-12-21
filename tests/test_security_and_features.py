@@ -2105,6 +2105,63 @@ async def test_openai_only_onboarding_models_responses_streaming_tools_media_and
     assert aud_req["json"]["model"] == "gpt-audio-1.5" and aud_req["json"]["store"] is False
     assert aud_req["json"]["audio"]["format"] == "wav"
 
+    # 3. Direct REST /ai/generate-image and /ai/generate-audio MUST work in OpenAI-only mode (no Gemini key required!)
+    rest_img = await app_client.post(
+        f"/api/projects/{pid}/ai/generate-image",
+        headers=oai_auth["headers"],
+        json={"prompt": "retro arcade badge", "filename": "assets/rest_oai.png"},
+    )
+    assert rest_img.status_code == 200 and rest_img.json()["engine"] == "openai"
+    rest_aud = await app_client.post(
+        f"/api/projects/{pid}/ai/generate-audio",
+        headers=oai_auth["headers"],
+        json={"text": "Insert coin!", "filename": "assets/audio/rest_oai.wav"},
+    )
+    assert rest_aud.status_code == 200 and rest_aud.json()["engine"] == "openai"
+
+    # 4. 2-character OpenAI flagship models (`o3`, `o1`) MUST pass Waterfall save & streaming validation!
+    assert parse_provider_model("o3") == ("openai", "o3")
+    assert parse_provider_model("o365-custom")[0] != "openai"
+    wf_o3 = await app_client.put(
+        "/api/profile/waterfall",
+        headers=oai_auth["headers"],
+        json={"models": ["o3", "gpt-6.3-astra"]},
+    )
+    assert wf_o3.status_code == 200 and wf_o3.json()["waterfall"] == ["o3", "gpt-6.3-astra"]
+    CapturingMockClient.mode = "simple"
+    CapturingMockClient.call_index = 0
+    o3_stream = await app_client.post(
+        f"/api/projects/{pid}/ai/stream",
+        headers=oai_auth["headers"],
+        json={"prompt": "Say hi from o3", "model": "o3", "antigravity": False},
+    )
+    assert o3_stream.status_code == 200 and "OpenAI Responses finished" in o3_stream.text
+
+    # 5. OpenAI-only user CAN remix a public remixable game!
+    pub_oai_target = (await app_client2.post("/api/projects", headers=other_auth["headers"], json={"title": "OAI Remix Target", "visibility": "public"})).json()["project"]
+    assert (await app_client2.patch(
+        f"/api/projects/{pub_oai_target['id']}/details",
+        headers=other_auth["headers"],
+        json={"title": "OAI Remix Target", "description": "Remixable", "genre": "ARCADE", "allow_remix": True},
+    )).status_code == 200
+    assert (await app_client.post(f"/api/games/other_openai/{pub_oai_target['slug']}/remix", headers=oai_auth["headers"], json={})).status_code == 200
+
+    # 6. include_reasoning=False omits replayed OpenAI reasoning items cleanly
+    hist_with_rs = [
+        {"role": "user", "blocks": [{"type": "text", "text": "Go"}]},
+        {
+            "role": "assistant",
+            "provider": "openai",
+            "model": "gpt-6.3-astra",
+            "raw_parts": [
+                {"type": "reasoning", "id": "rs_9", "encrypted_content": "ENC_9", "summary": []},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done"}]},
+            ],
+            "blocks": [{"type": "text", "text": "Done"}],
+        },
+    ]
+    assert not any(it.get("type") == "reasoning" for it in canonical_history_to_openai(hist_with_rs, active_model="gpt-6.3-astra", include_reasoning=False))
+
     # Disconnect OpenAI cleanly and verify user 2 can now link the freed key!
     del_res = await app_client.delete("/api/keys/openai", headers=oai_auth["headers"])
     assert del_res.status_code == 200 and del_res.json()["connected"] is False
