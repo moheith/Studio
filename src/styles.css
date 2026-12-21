@@ -11301,18 +11301,15 @@ html, body {
   flex-shrink: 0;
 }
 
-/* Crisp single-line Preview Header (never wraps "PREVIEW" or clips buttons) */
+/* Responsive Preview Header: single row when wide, wraps cleanly in narrow split panes so NO button is ever clipped offscreen */
 .vsc-preview-header {
-  gap: 8px;
-  padding: 0 8px;
+  height: auto;
+  min-height: 36px;
+  gap: 4px 6px;
+  padding: 4px 8px;
   min-width: 0;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-}
-
-.vsc-preview-header::-webkit-scrollbar {
-  display: none;
+  flex-wrap: wrap;
+  overflow: visible;
 }
 
 .preview-label-group {
@@ -11325,8 +11322,10 @@ html, body {
 }
 
 .vsc-device-controls {
-  flex-shrink: 0;
-  flex-wrap: nowrap;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
   gap: 2px;
 }
 
