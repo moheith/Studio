@@ -507,28 +507,42 @@ function buildSrcdocBridgeScript(parentOrigin: string, assetBaseUrl?: string): s
       var errors = recentLogs.filter(function(l) { return l.level === 'error' || l.level === 'warn'; }).slice(-15);
       var bg = '#0f172a';
       try { var comp = window.getComputedStyle(document.body).backgroundColor; if (comp && comp !== 'transparent' && comp !== 'rgba(0, 0, 0, 0)') bg = comp; } catch (_) {}
+      var settled = false;
       function sendCap(du, w, h) {
+        if (settled) return;
+        settled = true;
         postToHost({ type: 'yulya:screen-captured', reqId: reqId, dataUrl: du || '', hasCanvas: !!(du && du.length > 500), width: w || window.innerWidth, height: h || window.innerHeight, domElements: domItems, consoleErrors: errors });
       }
       function tryCanvasCap() {
-        var canvases = document.querySelectorAll('canvas');
+        var canvases = Array.prototype.slice.call(document.querySelectorAll('canvas'));
+        var ranked = [];
         for (var ci = 0; ci < canvases.length; ci++) {
           var c = canvases[ci];
-          if ((c.width > 20 || c.clientWidth > 20) && (c.height > 20 || c.clientHeight > 20)) {
-            try {
-              var off = document.createElement('canvas'); off.width = 960; off.height = 540;
-              var octx = off.getContext('2d');
-              if (octx) {
-                octx.fillStyle = bg; octx.fillRect(0, 0, 960, 540);
-                var srcW = c.width || c.clientWidth || 960; var srcH = c.height || c.clientHeight || 540;
-                var sc = Math.max(960 / srcW, 540 / srcH);
-                var dw = srcW * sc, dh = srcH * sc;
-                octx.drawImage(c, (960 - dw) / 2, (540 - dh) / 2, dw, dh);
-                var du = off.toDataURL('image/jpeg', 0.84);
-                if (du && du.length > 500) return du;
-              }
-            } catch(_) {}
-          }
+          try {
+            var cs = window.getComputedStyle(c);
+            if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) continue;
+            var r = c.getBoundingClientRect();
+            var visW = r.width || c.clientWidth || c.width || 0;
+            var visH = r.height || c.clientHeight || c.height || 0;
+            if (visW > 20 && visH > 20) ranked.push({ el: c, area: visW * visH });
+          } catch(_c0) {}
+        }
+        ranked.sort(function(a, b) { return b.area - a.area; });
+        for (var ri = 0; ri < ranked.length; ri++) {
+          var elC = ranked[ri].el;
+          try {
+            var off = document.createElement('canvas'); off.width = 960; off.height = 540;
+            var octx = off.getContext('2d');
+            if (octx) {
+              octx.fillStyle = bg; octx.fillRect(0, 0, 960, 540);
+              var srcW = elC.width || elC.clientWidth || 960; var srcH = elC.height || elC.clientHeight || 540;
+              var sc = Math.max(960 / srcW, 540 / srcH);
+              var dw = srcW * sc, dh = srcH * sc;
+              octx.drawImage(elC, (960 - dw) / 2, (540 - dh) / 2, dw, dh);
+              var du = off.toDataURL('image/jpeg', 0.84);
+              if (du && du.length > 500) return du;
+            }
+          } catch(_) {}
         }
         return '';
       }
@@ -538,19 +552,21 @@ function buildSrcdocBridgeScript(parentOrigin: string, assetBaseUrl?: string): s
       }
       requestAnimationFrame(function() {
         var ms = window.modernScreenshot;
-        if (ms && typeof ms.createContext === 'function' && typeof ms.domToDataUrl === 'function') {
+        if (!ms) { fallbackCap(); return; }
+        var capTimer = setTimeout(fallbackCap, 1800);
+        if (typeof ms.createContext === 'function' && typeof ms.domToDataUrl === 'function') {
           ms.createContext(document.body, { type: 'image/jpeg', quality: 0.82, scale: 0.75, backgroundColor: bg, width: window.innerWidth, height: window.innerHeight, autoDestruct: true })
             .then(function(ctx) {
               ctx.sandbox = { contentWindow: null, remove: function() {} };
               return ms.domToDataUrl(ctx);
             })
-            .then(function(du) { if (du && du.length > 500) sendCap(du); else fallbackCap(); })
-            .catch(function() { fallbackCap(); });
-        } else if (ms && typeof ms.domToJpeg === 'function') {
+            .then(function(du) { clearTimeout(capTimer); if (du && du.length > 500) sendCap(du); else fallbackCap(); })
+            .catch(function() { clearTimeout(capTimer); fallbackCap(); });
+        } else if (typeof ms.domToJpeg === 'function') {
           ms.domToJpeg(document.body, { quality: 0.82, scale: 0.75, backgroundColor: bg, width: window.innerWidth, height: window.innerHeight })
-            .then(function(du) { if (du && du.length > 500) sendCap(du); else fallbackCap(); })
-            .catch(function() { fallbackCap(); });
-        } else { fallbackCap(); }
+            .then(function(du) { clearTimeout(capTimer); if (du && du.length > 500) sendCap(du); else fallbackCap(); })
+            .catch(function() { clearTimeout(capTimer); fallbackCap(); });
+        } else { clearTimeout(capTimer); fallbackCap(); }
       });
     }
   });

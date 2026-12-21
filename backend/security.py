@@ -346,12 +346,18 @@ class KeyCipher:
         raw = base64.urlsafe_b64encode(hashlib.sha256(secret.encode("utf-8")).digest())
         return Fernet(raw)
 
-    def encrypt(self, plaintext: str, user_id: str) -> str:
+    def encrypt(self, plaintext: str, user_id: str, provider: str = "") -> str:
         if not self.primary_secret:
             raise HTTPException(503, "API key encryption is not configured")
         try:
             aesgcm = AESGCM(self._aes_key(self.primary_secret))
             nonce = secrets.token_bytes(12)
+            clean_prov = (provider or "").strip().lower()
+            if clean_prov:
+                aad = f"yulya-key-v3:{user_id}:{clean_prov}".encode("utf-8")
+                ct = aesgcm.encrypt(nonce, plaintext.encode("utf-8"), aad)
+                token = base64.urlsafe_b64encode(nonce + ct).decode("ascii")
+                return f"v3:{token}"
             aad = f"yulya-key-v2:{user_id}".encode("utf-8")
             ct = aesgcm.encrypt(nonce, plaintext.encode("utf-8"), aad)
             token = base64.urlsafe_b64encode(nonce + ct).decode("ascii")
@@ -359,10 +365,27 @@ class KeyCipher:
         except Exception:
             raise HTTPException(503, "API key encryption configuration is invalid")
 
-    def decrypt(self, ciphertext: str, user_id: str) -> str:
+    def decrypt(self, ciphertext: str, user_id: str, provider: str = "") -> str:
         if not self.primary_secret:
             raise HTTPException(503, "API key encryption is not configured")
         secrets_to_try = [s for s in (self.primary_secret, self.previous_secret) if s]
+        if ciphertext.startswith("v3:"):
+            encoded = ciphertext[3:]
+            clean_prov = (provider or "").strip().lower()
+            if not clean_prov:
+                raise InvalidToken("Provider context required to decrypt v3 key")
+            try:
+                blob = base64.urlsafe_b64decode(encoded.encode("ascii"))
+                nonce, ct = blob[:12], blob[12:]
+                aad = f"yulya-key-v3:{user_id}:{clean_prov}".encode("utf-8")
+            except Exception as exc:
+                raise InvalidToken("Malformed v3 ciphertext") from exc
+            for secret in secrets_to_try:
+                try:
+                    return AESGCM(self._aes_key(secret)).decrypt(nonce, ct, aad).decode("utf-8")
+                except Exception:
+                    continue
+            raise InvalidToken("Could not decrypt v3 key")
         if ciphertext.startswith("v2:"):
             encoded = ciphertext[3:]
             try:
@@ -754,7 +777,10 @@ def build_sandbox_bridge_html(
         "      var reqId = e.data.reqId;\n"
         "      var domItems = collectInteractiveDom();\n"
         "      var errors = recentLogs.filter(function(l) { return l.level === 'error' || l.level === 'warn'; }).slice(-15);\n"
+        "      var settled = false;\n"
         "      function sendCapture(dUrl, hasC, w, h) {\n"
+        "        if (settled) return;\n"
+        "        settled = true;\n"
         "        postToHost({ type: 'yulya:screen-captured', reqId: reqId, dataUrl: dUrl || '', hasCanvas: hasC, width: w || window.innerWidth, height: h || window.innerHeight, domElements: domItems, consoleErrors: errors });\n"
         "      }\n"
         "      function getSafeBg() {\n"
@@ -766,24 +792,35 @@ def build_sandbox_bridge_html(
         "        return bg;\n"
         "      }\n"
         "      function tryCanvas() {\n"
-        "        var canvases = document.querySelectorAll('canvas');\n"
+        "        var canvases = Array.prototype.slice.call(document.querySelectorAll('canvas'));\n"
+        "        var ranked = [];\n"
         "        for (var ci = 0; ci < canvases.length; ci++) {\n"
         "          var c = canvases[ci];\n"
-        "          if ((c.width > 20 || c.clientWidth > 20) && (c.height > 20 || c.clientHeight > 20)) {\n"
-        "            try {\n"
-        "              var off = document.createElement('canvas'); off.width = 640; off.height = 360;\n"
-        "              var octx = off.getContext('2d');\n"
-        "              if (octx) {\n"
-        "                octx.fillStyle = getSafeBg(); octx.fillRect(0, 0, 640, 360);\n"
-        "                var srcW = c.width || c.clientWidth || 640; var srcH = c.height || c.clientHeight || 360;\n"
-        "                var scale = Math.max(640 / srcW, 360 / srcH);\n"
-        "                var dw = srcW * scale, dh = srcH * scale;\n"
-        "                octx.drawImage(c, (640 - dw) / 2, (360 - dh) / 2, dw, dh);\n"
-        "                var dUrl = off.toDataURL('image/jpeg', 0.82);\n"
-        "                if (dUrl && dUrl.length > 500) return dUrl;\n"
-        "              }\n"
-        "            } catch(ce) {}\n"
-        "          }\n"
+        "          try {\n"
+        "            var cs = window.getComputedStyle(c);\n"
+        "            if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) continue;\n"
+        "            var r = c.getBoundingClientRect();\n"
+        "            var visW = r.width || c.clientWidth || c.width || 0;\n"
+        "            var visH = r.height || c.clientHeight || c.height || 0;\n"
+        "            if (visW > 20 && visH > 20) ranked.push({ el: c, area: visW * visH });\n"
+        "          } catch(ce0) {}\n"
+        "        }\n"
+        "        ranked.sort(function(a, b) { return b.area - a.area; });\n"
+        "        for (var ri = 0; ri < ranked.length; ri++) {\n"
+        "          var elC = ranked[ri].el;\n"
+        "          try {\n"
+        "            var off = document.createElement('canvas'); off.width = 640; off.height = 360;\n"
+        "            var octx = off.getContext('2d');\n"
+        "            if (octx) {\n"
+        "              octx.fillStyle = getSafeBg(); octx.fillRect(0, 0, 640, 360);\n"
+        "              var srcW = elC.width || elC.clientWidth || 640; var srcH = elC.height || elC.clientHeight || 360;\n"
+        "              var scale = Math.max(640 / srcW, 360 / srcH);\n"
+        "              var dw = srcW * scale, dh = srcH * scale;\n"
+        "              octx.drawImage(elC, (640 - dw) / 2, (360 - dh) / 2, dw, dh);\n"
+        "              var dUrl = off.toDataURL('image/jpeg', 0.82);\n"
+        "              if (dUrl && dUrl.length > 500) return dUrl;\n"
+        "            }\n"
+        "          } catch(ce) {}\n"
         "        }\n"
         "        return '';\n"
         "      }\n"
@@ -795,6 +832,7 @@ def build_sandbox_bridge_html(
         "        var ms = window.modernScreenshot;\n"
         "        function runCapture() {\n"
         "          if (!ms) { fallbackCanvas(); return; }\n"
+        "          var capTimer = setTimeout(fallbackCanvas, 1800);\n"
         "          var opts = { type: 'image/jpeg', quality: 0.82, scale: 0.75, backgroundColor: getSafeBg(), width: window.innerWidth, height: window.innerHeight, autoDestruct: true };\n"
         "          var p = (typeof ms.domToJpeg === 'function') ? ms.domToJpeg(document.body, opts) : Promise.reject(new Error('no-domToJpeg'));\n"
         "          p.catch(function() {\n"
@@ -803,9 +841,10 @@ def build_sandbox_bridge_html(
         "            }\n"
         "            return '';\n"
         "          }).then(function(du) {\n"
+        "            clearTimeout(capTimer);\n"
         "            if (du && du.length > 500) { sendCapture(du, true, window.innerWidth, window.innerHeight); }\n"
         "            else { fallbackCanvas(); }\n"
-        "          }).catch(function() { fallbackCanvas(); });\n"
+        "          }).catch(function() { clearTimeout(capTimer); fallbackCanvas(); });\n"
         "        }\n"
         "        runCapture();\n"
         "      });\n"

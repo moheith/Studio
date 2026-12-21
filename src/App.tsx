@@ -821,11 +821,17 @@ export default function App() {
                 mergedSources.push(s)
               }
             }
+            const existingProv = m.grounding?.provider || ''
+            const incomingProv = typeof gData.provider === 'string' ? gData.provider : ''
+            const mergedProvider = !existingProv
+              ? incomingProv
+              : (!incomingProv || existingProv === incomingProv ? existingProv : 'mixed')
             return {
               ...m,
               grounding: {
                 queries: mergedQueries,
-                sources: mergedSources
+                sources: mergedSources,
+                ...(mergedProvider ? { provider: mergedProvider } : {}),
               }
             }
           }))
@@ -885,26 +891,54 @@ export default function App() {
         setChatMessages(prev => prev.map(m => (m.id === aiMsgId && m.text === 'Thinking…') ? { ...m, text: fallbackReply, tools: [...toolsUsed] } : m))
       }
       if (anyFileMutated && currentProjectIdRef.current === activePid) {
-        const current = await api<{ files: Array<{ path: string }> }>(`/api/projects/${activePid}/files`)
-        if (currentProjectIdRef.current !== activePid) return true
-        const textFiles = current.files.filter(f => TEXT_FILE_EXT_RE.test(f.path))
-        const fetched = await Promise.all(
-          textFiles.map(f => getFile(activePid, f.path).then(res => ({ path: f.path, content: res.content })).catch(() => null))
-        )
-        if (currentProjectIdRef.current !== activePid) return true
-        const nextCode: Record<string, string> = {}
-        for (const item of fetched) {
-          if (item) nextCode[item.path] = item.content
+        try {
+          const bundle = await api<{
+            files: Array<{ path: string; etag?: string; content?: string | null }>
+          }>(`/api/projects/${activePid}/bundle`)
+          if (currentProjectIdRef.current !== activePid) return true
+          const nextCode: Record<string, string> = {}
+          for (const f of bundle.files) {
+            if (f.etag) seedFileEtag(activePid, f.path, f.etag)
+            if (typeof f.content === 'string') {
+              nextCode[f.path] = f.content
+            } else if (TEXT_FILE_EXT_RE.test(f.path) && codeRef.current[f.path] !== undefined) {
+              nextCode[f.path] = codeRef.current[f.path]
+            }
+          }
+          setCode(nextCode)
+          setDirtyFiles(new Set())
+          setSaveState('Saved')
+          setTree(bundle.files.map(file => ({
+            name: file.path,
+            kind: 'file',
+            language: inferMonacoLanguage(file.path)
+          })))
+          setPreviewKey(v => v + 1)
+        } catch {
+          const current = await api<{ files: Array<{ path: string }> }>(`/api/projects/${activePid}/files`)
+          if (currentProjectIdRef.current !== activePid) return true
+          const textFiles = current.files.filter(f => TEXT_FILE_EXT_RE.test(f.path))
+          const fetched = await Promise.all(
+            textFiles.map(f => getFile(activePid, f.path).then(res => ({ path: f.path, content: res.content })).catch(() => null))
+          )
+          if (currentProjectIdRef.current !== activePid) return true
+          const nextCode: Record<string, string> = {}
+          for (const f of textFiles) {
+            if (codeRef.current[f.path] !== undefined) nextCode[f.path] = codeRef.current[f.path]
+          }
+          for (const item of fetched) {
+            if (item) nextCode[item.path] = item.content
+          }
+          setCode(nextCode)
+          setDirtyFiles(new Set())
+          setSaveState('Saved')
+          setTree(current.files.map(file => ({
+            name: file.path,
+            kind: 'file',
+            language: inferMonacoLanguage(file.path)
+          })))
+          setPreviewKey(v => v + 1)
         }
-        setCode(nextCode)
-        setDirtyFiles(new Set())
-        setSaveState('Saved')
-        setTree(current.files.map(file => ({
-          name: file.path,
-          kind: 'file',
-          language: inferMonacoLanguage(file.path)
-        })))
-        setPreviewKey(v => v + 1)
       }
       return true
     } catch (error: any) {
@@ -1131,6 +1165,7 @@ export default function App() {
       total_models?: number
       fallback_used?: boolean
       connected_providers?: ConnectedProviders
+      waterfall?: string[]
     }>(
       `/api/keys/${provider}`,
       { method: 'POST', body: JSON.stringify({ api_key: clean }) },
@@ -1140,6 +1175,9 @@ export default function App() {
     )
     modelsLoadedOnceRef.current = true
     syncConnectedProvidersState(nextMap)
+    if (Array.isArray(verified.waterfall) && verified.waterfall.length > 0) {
+      setUser((curr) => (curr ? { ...curr, waterfall: verified.waterfall } : curr))
+    }
     if (provider === 'gemini' && verified.fallback_used) {
       notify(`Gemini key connected with ${verified.verified_model ?? 'Gemma'} fallback`)
     } else if (verified.total_models) {
@@ -1160,13 +1198,17 @@ export default function App() {
   const removeProviderKey = async (provider: AiProviderId) => {
     const meta = AI_PROVIDER_BY_ID[provider]
     try {
-      const res = await api<{ connected_providers?: ConnectedProviders }>(`/api/keys/${provider}`, { method: 'DELETE' })
+      const res = await api<{ connected_providers?: ConnectedProviders; waterfall?: string[] }>(`/api/keys/${provider}`, { method: 'DELETE' })
       const nextMap = normalizeConnectedProviders(
         res.connected_providers || { ...connectedProviders, [provider]: false },
       )
       syncConnectedProvidersState(nextMap)
+      if (Array.isArray(res.waterfall) && res.waterfall.length > 0) {
+        setUser((curr) => (curr ? { ...curr, waterfall: res.waterfall } : curr))
+      }
       if (hasAnyConnectedProvider(nextMap)) {
-        await refreshModels(true, 'antigravity-auto')
+        // Keep the user's current model if it belongs to a still-connected provider; auto-fallback otherwise
+        await refreshModels(true)
       } else {
         modelsLoadedOnceRef.current = false
         setModels([])

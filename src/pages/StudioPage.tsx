@@ -18,7 +18,8 @@ function isSafeHttpUrl(raw: string): boolean {
 
 function isSafeMediaUrl(raw: string): boolean {
   const s = (raw || '').trim()
-  return /^(\/api\/|https?:\/\/|data:(?:image|audio)\/|blob:)/i.test(s)
+  if (!s || /^\/\//.test(s)) return false
+  return /^(?:\/api\/|https?:\/\/|blob:|data:image\/(?:png|jpe?g|webp|gif);base64,|data:audio\/(?:wav|mpeg|mp3|ogg|mp4|webm);base64,)/i.test(s)
 }
 
 let _termSeq = 0
@@ -351,23 +352,34 @@ function MarkdownBody({ text, projectId, onOpenImage }: { text: string; projectI
               if (imgMatch) {
                 const altText = imgMatch[1] || 'Generated image'
                 const rawSrc = imgMatch[2].trim()
-                const resolvedSrc = /^\/api\//i.test(rawSrc)
-                  ? resolveApiUrl(rawSrc)
-                  : /^https?:\/\/|^data:image\//i.test(rawSrc)
-                  ? rawSrc
-                  : (projectId ? getFileRawUrl(projectId, rawSrc.replace(/^\.\//, '')) : rawSrc)
-                return (
-                  <div key={idx} className="md-inline-image-wrap">
-                    <img
-                      src={resolvedSrc}
-                      alt={altText}
-                      className="md-inline-image"
-                      loading="lazy"
-                      onClick={() => onOpenImage?.(resolvedSrc)}
-                    />
-                    {altText && <span className="md-inline-image-caption">{altText}</span>}
-                  </div>
-                )
+                let resolvedSrc = ''
+                if (/^\/api\//i.test(rawSrc)) {
+                  resolvedSrc = resolveApiUrl(rawSrc)
+                } else if (/^https?:\/\//i.test(rawSrc) || /^data:image\/(?:png|jpe?g|webp|gif);base64,/i.test(rawSrc)) {
+                  resolvedSrc = rawSrc
+                } else if (
+                  projectId &&
+                  !/^(?:javascript|vbscript|data|file):/i.test(rawSrc) &&
+                  !rawSrc.startsWith('//') &&
+                  !rawSrc.includes('..')
+                ) {
+                  resolvedSrc = getFileRawUrl(projectId, rawSrc.replace(/^\.?\//, ''))
+                }
+                if (resolvedSrc && isSafeMediaUrl(resolvedSrc)) {
+                  return (
+                    <div key={idx} className="md-inline-image-wrap">
+                      <img
+                        src={resolvedSrc}
+                        alt={altText}
+                        className="md-inline-image"
+                        loading="lazy"
+                        onClick={() => onOpenImage?.(resolvedSrc)}
+                      />
+                      {altText && <span className="md-inline-image-caption">{altText}</span>}
+                    </div>
+                  )
+                }
+                return <p key={idx} className="md-p">{renderInline(line)}</p>
               }
               return <p key={idx} className="md-p">{renderInline(line)}</p>
             })}
@@ -498,6 +510,8 @@ export default function StudioPage(p: StudioProps) {
   const [chatLightboxUrl, setChatLightboxUrl] = useState<string | null>(null)
   const [chatDragOver, setChatDragOver] = useState(false)
   const [screenShareActive, setScreenShareActive] = useState(false)
+  const screenShareActiveRef = useRef(screenShareActive)
+  screenShareActiveRef.current = screenShareActive
   const [sharedGameFrame, setSharedGameFrame] = useState<{ dataUrl: string; width: number; height: number; time: string } | null>(null)
   const [mobileTab, setMobileTab] = useState<'files' | 'code' | 'preview' | 'chat'>('code')
   const [svgCodeMode, setSvgCodeMode] = useState(false)
@@ -1196,8 +1210,8 @@ export default function StudioPage(p: StudioProps) {
           return
         }
 
-        // Keep headless live thumbnail synced whenever a foreground capture arrives
-        if (rawUrl.length > 500) {
+        // Keep headless live thumbnail synced only while headless screen share is active
+        if (screenShareActiveRef.current && rawUrl.length > 500) {
           setSharedGameFrame({ dataUrl: rawUrl, width: capW, height: capH, time: new Date().toLocaleTimeString() })
         }
 
@@ -1266,7 +1280,7 @@ export default function StudioPage(p: StudioProps) {
     }
     window.addEventListener('message', handleGameMessage)
     return () => window.removeEventListener('message', handleGameMessage)
-  }, [effectiveSrcDoc])
+  }, [])
 
   // Start & Stop AI Playtest handlers
   const startAiPlaytest = () => {
@@ -4084,18 +4098,26 @@ export default function StudioPage(p: StudioProps) {
                       )}
                     </div>
 
-                    {/* Inline Generated Images (Nano Banana), Captured Previews & TTS Audio Players */}
+                    {/* Inline Generated Images (Nano Banana / GPT Image), Captured Previews & AI Voice Audio Players */}
                     {!isUser && msg.media && msg.media.length > 0 && (
                       <div className="chat-media-gallery">
                         {msg.media.map((item, mIdx) => {
                           if (!isSafeMediaUrl(item.url)) return null
                           const resolvedMediaUrl = resolveApiUrl(item.url)
-                          const badgeLabel = item.kind === 'vision' ? 'Vision' : (item.path === 'Arcade Cover' ? 'Arcade Cover' : 'Nano Banana')
+                          const badgeLabel = item.kind === 'vision'
+                            ? 'Vision'
+                            : item.path === 'Arcade Cover'
+                            ? 'Arcade Cover'
+                            : item.engine === 'openai'
+                            ? 'GPT Image'
+                            : 'Nano Banana'
+                          const audioEngineLabel = item.engine === 'openai' ? 'OpenAI Audio' : item.engine === 'gemini' ? 'Gemini TTS' : ''
                           return item.kind === 'audio' ? (
                             <div key={mIdx} className="chat-audio-card">
                               <div className="chat-audio-header">
                                 <Volume2 size={13} className="chat-audio-icon" />
                                 <span className="chat-media-path" title={item.path}>{item.path}</span>
+                                {audioEngineLabel && <span className="chat-media-badge">{audioEngineLabel}</span>}
                                 <a href={resolvedMediaUrl} download={item.path.split('/').pop() || 'voice.wav'} className="chat-media-dl" title="Download WAV">
                                   <Download size={12} />
                                 </a>
@@ -4137,7 +4159,13 @@ export default function StudioPage(p: StudioProps) {
                       <div className="bubble-grounding-section">
                         <div className="grounding-header">
                           <Globe size={11} className="grounding-globe-icon" />
-                          <span className="grounding-title">Grounded with Google Search</span>
+                          <span className="grounding-title">
+                            {msg.grounding.provider === 'openai'
+                              ? 'Grounded with OpenAI Web Search'
+                              : msg.grounding.provider === 'gemini'
+                              ? 'Grounded with Google Search'
+                              : 'Grounded with Web Search'}
+                          </span>
                         </div>
                         {msg.grounding.queries && msg.grounding.queries.length > 0 && (
                           <div className="grounding-queries-list">

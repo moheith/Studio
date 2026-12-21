@@ -9,6 +9,7 @@ import hmac
 import html as html_lib
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -1586,6 +1587,7 @@ async def reset_password(body: ResetPasswordBody, request: Request):
     ip = client_ip(request)
     email = body.email.strip().lower()
     await rate_limit("reset-ip", ip, 10, window=600)
+    await rate_limit("reset-email", email, 10, window=600)
     pending = await store.collection("password_resets").find_one_and_update(
         {"email_norm": email, "expires_at": {"$gt": datetime.now(timezone.utc)}, "attempts": {"$lt": 5}},
         {"$inc": {"attempts": 1}},
@@ -1694,6 +1696,7 @@ async def delete_account(body: DeleteAccountBody, response: Response, user: dict
         await store.collection("password_resets").delete_many({"email_norm": user["email_norm"]})
     await store.collection("sessions").delete_many({"user_id": uid})
     await store.collection("users").delete_one({"id": uid})
+    _evict_live_models_cache(uid)
     _clear_session_cookies(response)
     return {"deleted": True}
 
@@ -1856,8 +1859,8 @@ async def set_gemini_key(body: KeyBody, user: dict[str, Any] = Depends(mutating_
     existing = await store.collection("users").find_one({"api_key_fingerprint": fingerprint})
     if existing and existing["id"] != user["id"]:
         raise HTTPException(409, "This API key is already connected to another account")
-    # Encrypt with versioned AES-256-GCM bound to user_id via AAD (SEC-10)
-    ciphertext = key_cipher.encrypt(key, user["id"])
+    # Encrypt with versioned AES-256-GCM bound to BOTH user_id and provider via v3 AAD (SEC-10)
+    ciphertext = key_cipher.encrypt(key, user["id"], "gemini")
     try:
         await store.collection("users").update_one(
             {"id": user["id"]},
@@ -1865,6 +1868,7 @@ async def set_gemini_key(body: KeyBody, user: dict[str, Any] = Depends(mutating_
         )
     except DuplicateKeyError:
         raise HTTPException(409, "This API key is already connected to another account")
+    _evict_live_models_cache(user["id"])
     updated = await store.collection("users").find_one({"id": user["id"]}) or user
     return {
         "connected": True,
@@ -1872,6 +1876,7 @@ async def set_gemini_key(body: KeyBody, user: dict[str, Any] = Depends(mutating_
         "verified_model": test_model_id,
         "fallback_used": fallback_used,
         "connected_providers": get_connected_providers_map(updated),
+        "waterfall": _default_waterfall_for_user(updated),
     }
 
 
@@ -1882,8 +1887,14 @@ async def delete_gemini_key(user: dict[str, Any] = Depends(mutating_user)):
         {"id": user["id"]},
         {"$unset": {"api_key_ciphertext": "", "api_key_fingerprint": "", "provider_keys.gemini": ""}},
     )
+    _evict_live_models_cache(user["id"])
     updated = await store.collection("users").find_one({"id": user["id"]}) or user
-    return {"connected": False, "provider": "gemini", "connected_providers": get_connected_providers_map(updated)}
+    return {
+        "connected": False,
+        "provider": "gemini",
+        "connected_providers": get_connected_providers_map(updated),
+        "waterfall": _default_waterfall_for_user(updated),
+    }
 
 
 @app.post("/api/keys/anthropic")
@@ -1944,7 +1955,7 @@ async def set_anthropic_key(body: KeyBody, user: dict[str, Any] = Depends(mutati
     existing = await store.collection("users").find_one({"provider_keys.anthropic.fingerprint": fingerprint})
     if existing and existing["id"] != user["id"]:
         raise HTTPException(409, "This Anthropic API key is already connected to another account")
-    ciphertext = key_cipher.encrypt(key, user["id"])
+    ciphertext = key_cipher.encrypt(key, user["id"], "anthropic")
     try:
         await store.collection("users").update_one(
             {"id": user["id"]},
@@ -1960,6 +1971,7 @@ async def set_anthropic_key(body: KeyBody, user: dict[str, Any] = Depends(mutati
         )
     except DuplicateKeyError:
         raise HTTPException(409, "This Anthropic API key is already connected to another account")
+    _evict_live_models_cache(user["id"])
     updated = await store.collection("users").find_one({"id": user["id"]}) or user
     return {
         "connected": True,
@@ -1967,6 +1979,7 @@ async def set_anthropic_key(body: KeyBody, user: dict[str, Any] = Depends(mutati
         "verified_model": test_model_id,
         "total_models": len(available),
         "connected_providers": get_connected_providers_map(updated),
+        "waterfall": _default_waterfall_for_user(updated),
     }
 
 
@@ -1976,8 +1989,14 @@ async def delete_anthropic_key(user: dict[str, Any] = Depends(mutating_user)):
         {"id": user["id"]},
         {"$unset": {"provider_keys.anthropic": ""}},
     )
+    _evict_live_models_cache(user["id"])
     updated = await store.collection("users").find_one({"id": user["id"]}) or user
-    return {"connected": False, "provider": "anthropic", "connected_providers": get_connected_providers_map(updated)}
+    return {
+        "connected": False,
+        "provider": "anthropic",
+        "connected_providers": get_connected_providers_map(updated),
+        "waterfall": _default_waterfall_for_user(updated),
+    }
 
 
 @app.post("/api/keys/openai")
@@ -2049,7 +2068,7 @@ async def set_openai_key(body: KeyBody, user: dict[str, Any] = Depends(mutating_
     existing = await store.collection("users").find_one({"provider_keys.openai.fingerprint": fingerprint})
     if existing and existing["id"] != user["id"]:
         raise HTTPException(409, "This OpenAI API key is already connected to another account")
-    ciphertext = key_cipher.encrypt(key, user["id"])
+    ciphertext = key_cipher.encrypt(key, user["id"], "openai")
     try:
         await store.collection("users").update_one(
             {"id": user["id"]},
@@ -2065,6 +2084,7 @@ async def set_openai_key(body: KeyBody, user: dict[str, Any] = Depends(mutating_
         )
     except DuplicateKeyError:
         raise HTTPException(409, "This OpenAI API key is already connected to another account")
+    _evict_live_models_cache(user["id"])
     updated = await store.collection("users").find_one({"id": user["id"]}) or user
     return {
         "connected": True,
@@ -2072,6 +2092,7 @@ async def set_openai_key(body: KeyBody, user: dict[str, Any] = Depends(mutating_
         "verified_model": test_model_id,
         "total_models": len(available),
         "connected_providers": get_connected_providers_map(updated),
+        "waterfall": _default_waterfall_for_user(updated),
     }
 
 
@@ -2081,8 +2102,14 @@ async def delete_openai_key(user: dict[str, Any] = Depends(mutating_user)):
         {"id": user["id"]},
         {"$unset": {"provider_keys.openai": ""}},
     )
+    _evict_live_models_cache(user["id"])
     updated = await store.collection("users").find_one({"id": user["id"]}) or user
-    return {"connected": False, "provider": "openai", "connected_providers": get_connected_providers_map(updated)}
+    return {
+        "connected": False,
+        "provider": "openai",
+        "connected_providers": get_connected_providers_map(updated),
+        "waterfall": _default_waterfall_for_user(updated),
+    }
 
 
 async def gemini_key(user: dict[str, Any]) -> str:
@@ -2133,6 +2160,12 @@ def _set_cached_live_models(user: dict[str, Any], rows: list[dict[str, Any]]) ->
         if len(_LIVE_MODELS_TTL_CACHE) > 256:
             _LIVE_MODELS_TTL_CACHE.clear()
     _LIVE_MODELS_TTL_CACHE[_live_models_cache_key(user)] = (time.time(), list(rows))
+
+
+def _evict_live_models_cache(user_id: str) -> None:
+    prefix = f"{user_id}:"
+    for k in [key for key in _LIVE_MODELS_TTL_CACHE if key.startswith(prefix)]:
+        _LIVE_MODELS_TTL_CACHE.pop(k, None)
 
 
 async def _iter_lines_with_keepalive(resp: Any, interval: float = 15.0):
@@ -2441,6 +2474,8 @@ async def write_project_file(
     project = await owned_project(user, project_id)
     pid = project["id"]
     rel = files_store._relative(file_path)
+    if not rel.lower().endswith(TEXT_EXTENSIONS):
+        raise HTTPException(415, "Binary assets cannot be overwritten as UTF-8 text; use the asset upload endpoint")
     encoded = body.content.encode("utf-8")
     if len(encoded) > MAX_SINGLE_FILE_BYTES:
         raise HTTPException(413, "Maximum file size is 5 MiB")
@@ -3063,7 +3098,7 @@ async def list_game_scores(username: str, slug: str, request: Request, limit: in
 async def submit_game_score(username: str, slug: str, body: ScoreBody, request: Request, user: dict[str, Any] | None = Depends(optional_user)):
     _check_optional_user_csrf(request, user)
     await rate_limit("score-ip", client_ip(request), 15)
-    if not (-1e9 <= body.score <= 1e9):
+    if not math.isfinite(body.score) or not (-1e9 <= body.score <= 1e9):
         raise HTTPException(400, "Score value out of bounds")
     project = await store.collection("projects").find_one({"username": username.lstrip("@").lower(), "slug": slug.lower(), "visibility": "public"}, {"id": 1})
     if not project:
@@ -3390,7 +3425,7 @@ async def perform_search_grounding(api_key: str, model: str, query: str) -> dict
                         if chunk.get("web") and chunk["web"].get("uri")
                     ]
                     if text:
-                        return {"query": clean_query, "grounded_information": text[:3500], "sources": sources[:6]}
+                        return {"query": clean_query, "grounded_information": text[:3500], "sources": sources[:6], "provider": "gemini"}
         except Exception as exc:
             logger.warning("Google search grounding error on %s: %s", m, exc)
             continue
@@ -3399,6 +3434,7 @@ async def perform_search_grounding(api_key: str, model: str, query: str) -> dict
         "query": clean_query,
         "grounded_information": f"Apply standard modern browser specifications for '{clean_query}'.",
         "sources": [],
+        "provider": "gemini",
     }
 
 
@@ -3906,7 +3942,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
         nonlocal canonical_history, live_models_cache
         response_text: list[str] = []
         thought_text: list[str] = []
-        turn_grounding: dict[str, list[Any]] = {"queries": [], "sources": []}
+        turn_grounding: dict[str, Any] = {"queries": [], "sources": [], "provider": ""}
         turn_media: list[dict[str, Any]] = []
         turn_tools: list[dict[str, str]] = []
         waterfall_transitions: list[dict[str, Any]] = []
@@ -3917,6 +3953,8 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
         disable_thinking_models: set[str] = set()
         disable_summary_models: set[str] = set()
         disable_cache_models: set[str] = set()
+        disable_vision_models: set[str] = set()
+        disable_tools_models: set[str] = set()
         cap_4096_models: set[str] = set()
         prompt_cache: dict[tuple[str, str], str] = {}
         max_tokens_continuations = 0
@@ -3997,8 +4035,6 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                         )
                         if active_model in cap_4096_models:
                             live_out_lim = min(live_out_lim or 4096, 4096)
-                        if active_model in cap_4096_models:
-                            live_out_lim = min(live_out_lim or 4096, 4096)
                         can_think = (
                             active_model not in disable_thinking_models
                             and anthropic_history_supports_thinking(canonical_history, active_model)
@@ -4013,12 +4049,14 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 None,
                                 claude_safe_max_tokens(active_model, 8192, model_output_limit=live_out_lim),
                             )
+                        ant_include_images = active_model not in disable_vision_models
                         ant_messages = canonical_history_to_anthropic(
                             canonical_history,
                             keep_recent_images=2,
                             active_model=active_model,
                             thinking_enabled=bool(think_param),
                             enable_context_cache=use_cache,
+                            include_images=ant_include_images,
                         )
                         ant_tools = format_tools_for_provider(canonical_tools, "anthropic", enable_cache_control=use_cache)
                         ant_body: dict[str, Any] = {
@@ -4075,6 +4113,9 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                         retry_model_config = True
                                     elif resp.status_code == 400 and max_tok > 4096 and "max_tokens" in low_err and active_model not in cap_4096_models:
                                         cap_4096_models.add(active_model)
+                                        retry_model_config = True
+                                    elif resp.status_code == 400 and ant_include_images and any(k in low_err for k in ("image", "vision", "media_type")):
+                                        disable_vision_models.add(active_model)
                                         retry_model_config = True
                                     else:
                                         failed_reason = f"Anthropic API error ({resp.status_code}): {err_text}" if err_text else f"Anthropic API error ({resp.status_code})"
@@ -4248,13 +4289,16 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                 None,
                                 openai_safe_max_output_tokens(active_model, 16384, model_output_limit=live_out_lim),
                             )
+                        oai_include_images = active_model not in disable_vision_models
+                        oai_include_tools = active_model not in disable_tools_models
                         oai_input = canonical_history_to_openai(
                             canonical_history,
                             keep_recent_images=2,
                             active_model=active_model,
                             include_reasoning=bool(oai_reason_cfg),
+                            include_images=oai_include_images,
                         )
-                        oai_tools = format_tools_for_provider(canonical_tools, "openai")
+                        oai_tools = format_tools_for_provider(canonical_tools, "openai") if oai_include_tools else []
                         oai_body: dict[str, Any] = {
                             "model": active_model,
                             "instructions": system_prompt,
@@ -4329,6 +4373,20 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                         and "max_output_tokens" in low_err
                                     ):
                                         cap_4096_models.add(active_model)
+                                        retry_model_config = True
+                                    elif (
+                                        resp.status_code == 400
+                                        and oai_include_images
+                                        and any(k in low_err for k in ("image", "input_image", "vision", "multimodal"))
+                                    ):
+                                        disable_vision_models.add(active_model)
+                                        retry_model_config = True
+                                    elif (
+                                        resp.status_code == 400
+                                        and oai_tools
+                                        and any(k in low_err for k in ("tools", "function calling", "tool_choice"))
+                                    ):
+                                        disable_tools_models.add(active_model)
                                         retry_model_config = True
                                     else:
                                         failed_reason = f"OpenAI API error ({resp.status_code}): {err_text}" if err_text else f"OpenAI API error ({resp.status_code})"
@@ -4493,7 +4551,13 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                             failed_reason = "OpenAI upstream connection interrupted"
                     else:
                         # ---- GOOGLE GEMINI STREAMING ENGINE (:streamGenerateContent?alt=sse) ----
-                        gem_contents = canonical_history_to_gemini(canonical_history, keep_recent_images=2, active_model=active_model)
+                        gem_include_images = active_model not in disable_vision_models
+                        gem_contents = canonical_history_to_gemini(
+                            canonical_history,
+                            keep_recent_images=2,
+                            active_model=active_model,
+                            include_images=gem_include_images,
+                        )
                         gem_tools = format_tools_for_provider(canonical_tools, "gemini")
                         request_body: dict[str, Any] = {
                             "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -4526,8 +4590,12 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                         err_text = json.loads(raw_body.decode()).get("error", {}).get("message", "")
                                     except Exception:
                                         err_text = raw_body.decode("utf-8", "replace")[:400]
-                                    if resp.status_code == 400 and thinking_cfg and any(k in err_text.lower() for k in ("thinking", "includethoughts", "thinkinglevel")):
+                                    low_gem_err = err_text.lower()
+                                    if resp.status_code == 400 and thinking_cfg and any(k in low_gem_err for k in ("thinking", "includethoughts", "thinkinglevel")):
                                         disable_thinking_models.add(active_model)
+                                        retry_model_config = True
+                                    elif resp.status_code == 400 and gem_include_images and any(k in low_gem_err for k in ("image", "inlinedata", "multimodal", "modality")):
+                                        disable_vision_models.add(active_model)
                                         retry_model_config = True
                                     else:
                                         failed_reason = f"API error ({resp.status_code}): {err_text}" if err_text else f"API error ({resp.status_code})"
@@ -4584,7 +4652,11 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                                     for cs in c_sources:
                                                         if cs.get("url") and not any(s.get("url") == cs["url"] for s in turn_grounding["sources"]):
                                                             turn_grounding["sources"].append(cs)
-                                                    yield "event: grounding\ndata: " + json.dumps({"queries": c_queries, "sources": c_sources}) + "\n\n"
+                                                    if not turn_grounding.get("provider"):
+                                                        turn_grounding["provider"] = "gemini"
+                                                    elif turn_grounding["provider"] != "gemini":
+                                                        turn_grounding["provider"] = "mixed"
+                                                    yield "event: grounding\ndata: " + json.dumps({"queries": c_queries, "sources": c_sources, "provider": "gemini"}) + "\n\n"
                                                     last_sse_emit = time.time()
 
                                             for part in candidate.get("content", {}).get("parts", []):
@@ -5231,6 +5303,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                         "caption": prompt_val[:140],
                                         "mime_type": img_mime,
                                         "size": len(raw_img),
+                                        "engine": img_provider_used,
                                     }
                                     turn_media.append(media_item)
                                     if len(raw_img) <= 3_500_000:
@@ -5310,6 +5383,7 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                         "caption": f"{tts_voice}: {tts_text[:120]}",
                                         "mime_type": wav_mime,
                                         "size": len(raw_wav),
+                                        "engine": tts_provider_used,
                                     }
                                     turn_media.append(media_item)
                                     result = {"generated_audio": rel, "url": media_url, "voice": tts_voice, "size": len(raw_wav), "mime_type": wav_mime, "engine": tts_provider_used}
@@ -5492,8 +5566,13 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                     for s in grounding_res.get("sources", []):
                                         if s.get("url") and not any(x.get("url") == s["url"] for x in turn_grounding["sources"]):
                                             turn_grounding["sources"].append(s)
+                                    sg_provider = str(grounding_res.get("provider") or ("openai" if use_oai_search else "gemini"))
+                                    if not turn_grounding.get("provider"):
+                                        turn_grounding["provider"] = sg_provider
+                                    elif turn_grounding["provider"] != sg_provider:
+                                        turn_grounding["provider"] = "mixed"
                                     turn_tools.append({"name": "search_grounding", "path": sq})
-                                    yield "event: grounding\ndata: " + json.dumps({"queries": [sq] if sq else [], "sources": grounding_res.get("sources", [])}) + "\n\n"
+                                    yield "event: grounding\ndata: " + json.dumps({"queries": [sq] if sq else [], "sources": grounding_res.get("sources", []), "provider": sg_provider}) + "\n\n"
                                     yield "event: tool\ndata: " + json.dumps({"name": "search_grounding", "path": sq, "query": sq}) + "\n\n"
                             elif name == "request_reload":
                                 result = {"requested": True}
@@ -5530,14 +5609,14 @@ async def ai_stream(project_id: str, body: ChatBody, user: dict[str, Any] = Depe
                                         tc_images.append((mime_t, b64_img))
                                         yield "event: media\ndata: " + json.dumps({
                                             "kind": "vision",
-                                            "path": f"Live Preview ({dev_mode})",
+                                            "path": f"Live Preview ({dev_mode or 'current'})",
                                             "url": captured.get("dataUrl", ""),
                                             "caption": f"{captured.get('width', 1280)}×{captured.get('height', 720)} · {len(captured.get('consoleErrors', []))} errors",
                                             "mime_type": mime_t,
                                         }) + "\n\n"
                                     result = {
                                         "status": "screen_captured",
-                                        "device_mode": dev_mode,
+                                        "device_mode": dev_mode or "current",
                                         "width": captured.get("width", 1280),
                                         "height": captured.get("height", 720),
                                         "visual_attached": bool(parsed_img),

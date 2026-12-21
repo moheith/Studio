@@ -53,6 +53,7 @@ export type GroundingSource = {
 export type GroundingData = {
   queries: string[]
   sources: GroundingSource[]
+  provider?: string
 }
 
 export type ChatMediaItem = {
@@ -62,6 +63,7 @@ export type ChatMediaItem = {
   caption?: string
   mime_type?: string
   size?: number
+  engine?: string
 }
 
 export type ChatToolAction = string | { name: string; path: string }

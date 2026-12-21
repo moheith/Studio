@@ -2060,6 +2060,9 @@ async def test_openai_only_onboarding_models_responses_streaming_tools_media_and
     assert stream_res.status_code == 200
     assert "event: thought" in stream_res.text and "Planning edits" in stream_res.text
     assert "event: grounding" in stream_res.text and "MDN WebGL2RenderingContext" in stream_res.text
+    assert '"engine": "openai"' in stream_res.text
+    assert '"provider": "openai"' in stream_res.text
+    assert "Live Preview ()" not in stream_res.text
     assert "OpenAI Responses finished and verified everything cleanly!" in stream_res.text
     assert "OpenAI Responses Active!" in (await app_client.get(f"/api/projects/{pid}/files/app.js")).text
     assert (await app_client.get(f"/api/projects/{pid}/files/assets/oai_ship.png")).status_code == 200
@@ -2248,3 +2251,159 @@ async def test_three_provider_cross_ai_delegation_claude_with_openai_and_three_w
     oai_items = canonical_history_to_openai(foreign_hist, active_model="gpt-6.3-astra")
     assert any(it.get("type") == "function_call" and it.get("call_id") == "toolu_9" for it in oai_items)
     assert any(it.get("type") == "function_call_output" and it.get("call_id") == "toolu_9" for it in oai_items)
+
+
+@pytest.mark.asyncio
+async def test_third_pass_t3_forensic_security_and_protocol_regressions(clients):
+    """Verify every security, cryptography, SSRF, protocol, and UX fix from the third-pass T3 forensic audit."""
+    from cryptography.fernet import InvalidToken
+    from fastapi import HTTPException
+    from backend.ai_providers import (
+        canonical_history_to_anthropic,
+        canonical_history_to_gemini,
+        canonical_history_to_openai,
+        parse_provider_model,
+    )
+    from backend.ai_tools import safe_url_fetch
+    from backend.security import KeyCipher, build_sandbox_bridge_html
+
+    app_client, _, _ = clients
+
+    # 1. KeyCipher v3 AAD: bound to BOTH user_id AND provider, with zero-downtime v2 backwards compatibility
+    cipher = KeyCipher("super-strong-primary-encryption-secret-32chars+")
+    ct_oai = cipher.encrypt("sk-proj-secret-1234567890", "user-42", "openai")
+    assert ct_oai.startswith("v3:")
+    assert cipher.decrypt(ct_oai, "user-42", "openai") == "sk-proj-secret-1234567890"
+    with pytest.raises(InvalidToken):
+        cipher.decrypt(ct_oai, "user-42", "anthropic")
+    with pytest.raises(InvalidToken):
+        cipher.decrypt(ct_oai, "user-99", "openai")
+    with pytest.raises(InvalidToken):
+        cipher.decrypt(ct_oai, "user-42", "")
+    # Legacy v2 ciphertext (user-only AAD) continues decrypting seamlessly even when provider is passed
+    ct_v2 = cipher.encrypt("AIzaLegacyKey1234567890", "user-42")
+    assert ct_v2.startswith("v2:")
+    assert cipher.decrypt(ct_v2, "user-42", "gemini") == "AIzaLegacyKey1234567890"
+
+    # 2. Brand & provider shorthand aliases in parse_provider_model (prevents cross-AI delegation 404s)
+    assert parse_provider_model("claude") == ("anthropic", "")
+    assert parse_provider_model("gpt") == ("openai", "")
+    assert parse_provider_model("chatgpt") == ("openai", "")
+    assert parse_provider_model("google") == ("gemini", "")
+    assert parse_provider_model("aistudio") == ("gemini", "")
+    assert parse_provider_model("claude:claude-opus-5-5") == ("anthropic", "claude-opus-5-5")
+    assert parse_provider_model("gpt:gpt-6.3-astra") == ("openai", "gpt-6.3-astra")
+
+    # 3. SSRF hardening: reject URL userinfo smuggling and CR/LF control characters before DNS resolution
+    with pytest.raises(HTTPException) as exc_userinfo:
+        await safe_url_fetch("https://admin:secret@example.com/docs")
+    assert exc_userinfo.value.status_code == 400
+    with pytest.raises(HTTPException) as exc_crlf:
+        await safe_url_fetch("https://example.com/docs\r\nX-Evil: 1")
+    assert exc_crlf.value.status_code == 400
+
+    # 4. Orphan tool_result neutralization across Anthropic, Gemini, and OpenAI (zero HTTP 400 after truncation!)
+    orphan_hist = [
+        {"role": "user", "blocks": [{"type": "text", "text": "Build game"}]},
+        {"role": "assistant", "provider": "truncated", "blocks": [{"type": "text", "text": "Starting..."}]},
+        {"role": "user", "blocks": [{"type": "tool_result", "id": "toolu_orphan_1", "name": "read_file", "result": {"ok": True}}]},
+    ]
+    ant_orph = canonical_history_to_anthropic(orphan_hist, active_model="claude-opus-5-5")
+    assert not any(
+        isinstance(b, dict) and b.get("type") == "tool_result"
+        for m in ant_orph
+        for b in m["content"]
+    )
+    gem_orph = canonical_history_to_gemini(orphan_hist, active_model="gemini-3.8-flash")
+    assert not any(
+        isinstance(p, dict) and "functionResponse" in p
+        for m in gem_orph
+        for p in m["parts"]
+    )
+    oai_orph = canonical_history_to_openai(orphan_hist, active_model="gpt-6.3-astra")
+    assert not any(it.get("type") == "function_call_output" for it in oai_orph)
+
+    # 5. Text-only model vision stripping (`include_images=False`) across ALL 3 providers
+    fake_png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16).decode("ascii")
+    img_hist = [
+        {"role": "user", "blocks": [{"type": "text", "text": "Inspect"}, {"type": "image", "mime_type": "image/png", "data": fake_png_b64}]},
+    ]
+    oai_noimg = canonical_history_to_openai(img_hist, active_model="o3-mini", include_images=False)
+    assert "input_image" not in json.dumps(oai_noimg)
+    ant_noimg = canonical_history_to_anthropic(img_hist, active_model="claude-opus-5-5", include_images=False)
+    assert '"type": "image"' not in json.dumps(ant_noimg)
+    gem_noimg = canonical_history_to_gemini(img_hist, active_model="gemma-3-27b-it", include_images=False)
+    assert "inlineData" not in json.dumps(gem_noimg)
+
+    # 6. Binary overwrite guard on PUT /api/projects/{id}/files/{path}, v3 key storage & waterfall sync
+    auth = await _signup_user(app_client, "forensic3@test.dev", username="forensic3", connect_key=False)
+    oai_set = await app_client.post(
+        "/api/keys/openai",
+        headers=auth["headers"],
+        json={"api_key": "sk-proj-forensic-v3-aad-key-9876543210"},
+    )
+    assert oai_set.status_code == 200
+    assert oai_set.json()["waterfall"][0].startswith("gpt-")
+    user_doc = await service.store.collection("users").find_one({"username": "forensic3"})
+    assert user_doc["provider_keys"]["openai"]["ciphertext"].startswith("v3:")
+
+    proj = (await app_client.post("/api/projects", headers=auth["headers"], json={"title": "Binary Guard", "visibility": "public"})).json()["project"]
+    pid, slug = proj["id"], proj["slug"]
+    bad_bin_put = await app_client.put(
+        f"/api/projects/{pid}/files/assets/sprite.png",
+        headers=auth["headers"],
+        json={"content": "not a real png"},
+    )
+    assert bad_bin_put.status_code == 415
+    ok_svg_put = await app_client.put(
+        f"/api/projects/{pid}/files/assets/icon.svg",
+        headers=auth["headers"],
+        json={"content": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'></svg>"},
+    )
+    assert ok_svg_put.status_code == 200
+
+    # 7. OpenAI media & grounding SSE events carry explicit engine/provider attribution & non-empty vision path
+    CapturingMockClient.mode = "openai_solo_antigravity_vision_and_tools"
+    CapturingMockClient.call_index = 0
+    CapturingMockClient.last_requests = []
+
+    async def _feed_v3():
+        for _ in range(40):
+            await asyncio.sleep(0.03)
+            if service.vision_broker._pending:
+                cid = next(iter(service.vision_broker._pending.keys()))
+                tiny_jpg = "data:image/jpeg;base64," + base64.b64encode(b"\xff\xd8\xff\xe0" + b"\x00" * 64).decode()
+                await app_client.post(
+                    f"/api/projects/{pid}/ai/tool-result/{cid}",
+                    headers=auth["headers"],
+                    json={"dataUrl": tiny_jpg, "width": 1280, "height": 720, "consoleErrors": [], "domElements": [{"tag": "canvas"}]},
+                )
+                return
+
+    v3_feeder = asyncio.create_task(_feed_v3())
+    oai_stream = await app_client.post(
+        f"/api/projects/{pid}/ai/stream",
+        headers=auth["headers"],
+        json={"prompt": "Create sprite, audio, and search Canvas 2D", "model": "gpt-6.3-astra", "antigravity": True},
+    )
+    await v3_feeder
+    assert oai_stream.status_code == 200
+    assert '"engine": "openai"' in oai_stream.text
+    assert '"provider": "openai"' in oai_stream.text
+    assert "Live Preview ()" not in oai_stream.text
+
+    # 8. Sandbox capture bridge includes 1800ms timeout guard + settled latch + largest-visible-canvas ranking
+    bridge_html = build_sandbox_bridge_html(
+        {"title": "Cap", "username": "forensic3"},
+        "<!doctype html><html><head></head><body><canvas></canvas></body></html>",
+        "http://play.testserver/forensic3/binary-guard/",
+        "http://testserver",
+        [{"path": "index.html"}],
+    )
+    assert "var settled = false;" in bridge_html
+    assert "setTimeout(fallbackCanvas, 1800)" in bridge_html
+    assert "ranked.sort" in bridge_html
+
+    # 9. Out-of-bounds score rejection
+    bad_score = await app_client.post(f"/api/games/forensic3/{slug}/scores", headers=auth["headers"], json={"score": 1e12})
+    assert bad_score.status_code == 400

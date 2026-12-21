@@ -496,9 +496,13 @@ def _strip_html_linear(raw_html: str, max_chars: int) -> str:
 async def safe_url_fetch(url: str, max_chars: int = 16000) -> dict[str, Any]:
     """SSRF-hardened fetcher allowing the AI agent to read public documentation, APIs, or CDN manifests safely."""
     clean_url = (url or "").strip()
+    if not clean_url or len(clean_url) > 2048 or any(ord(c) < 32 or ord(c) == 127 for c in clean_url):
+        raise HTTPException(400, "url_fetch URL contains invalid control characters or exceeds length limit")
     parsed = urlparse(clean_url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise HTTPException(400, "url_fetch requires a valid public http:// or https:// URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise HTTPException(400, "url_fetch does not allow embedded credentials in URLs")
     try:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
     except ValueError:

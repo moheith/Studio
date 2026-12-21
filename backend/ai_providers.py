@@ -261,17 +261,29 @@ DEFAULT_SPECIALIST_AGENTS: dict[str, SpecialistAgentProfile] = {
 }
 
 
+PROVIDER_SHORTHAND_ALIASES: dict[str, str] = {
+    "google": "gemini",
+    "aistudio": "gemini",
+    "claude": "anthropic",
+    "gpt": "openai",
+    "chatgpt": "openai",
+}
+
+
 def parse_provider_model(raw_model: str) -> tuple[str, str]:
-    """Resolve (provider, model_id) from 'provider:model', bare provider shorthand, or unqualified model name."""
+    """Resolve (provider, model_id) from 'provider:model', bare provider/brand shorthand, or unqualified model name."""
     cleaned = (raw_model or "").strip().removeprefix("models/")
     if cleaned.lower().startswith("antigravity:"):
         cleaned = cleaned.split(":", 1)[1].strip()
     low = cleaned.lower()
     if low in PROVIDER_CATALOG:
         return low, ""
+    if low in PROVIDER_SHORTHAND_ALIASES:
+        return PROVIDER_SHORTHAND_ALIASES[low], ""
     if ":" in cleaned:
         prefix, rest = cleaned.split(":", 1)
         p_low = prefix.strip().lower()
+        p_low = PROVIDER_SHORTHAND_ALIASES.get(p_low, p_low)
         if p_low in PROVIDER_CATALOG:
             return p_low, normalize_model_id(rest)
     if low.startswith("claude-"):
@@ -1068,6 +1080,7 @@ async def perform_openai_web_search(
                         "query": clean_query,
                         "grounded_information": text[:3500],
                         "sources": sources[:6],
+                        "provider": "openai",
                     }
     finally:
         if owns_client:
@@ -1077,6 +1090,7 @@ async def perform_openai_web_search(
         "query": clean_query,
         "grounded_information": f"Apply standard modern browser specifications for '{clean_query}'.",
         "sources": [],
+        "provider": "openai",
     }
 
 
@@ -1338,10 +1352,12 @@ def canonical_history_to_gemini(
     keep_recent_images: int = 2,
     *,
     active_model: str = "",
+    include_images: bool = True,
 ) -> list[dict[str, Any]]:
     """Serialize canonical multi-provider conversation history into Gemini `contents` (preserving/patching thoughtSignature)."""
     pruned = prune_canonical_images(canonical_history, keep_recent=keep_recent_images)
     raw_out: list[dict[str, Any]] = []
+    prev_model_had_fc = False
     for msg in pruned:
         role = msg.get("role", "user")
         if role == "assistant":
@@ -1377,6 +1393,7 @@ def canonical_history_to_gemini(
                         parts.append(fc_part)
                 if not parts:
                     parts = [{"text": "..."}]
+            prev_model_had_fc = any(isinstance(p, dict) and "functionCall" in p for p in parts)
             raw_out.append({"role": "model", "parts": parts})
         else:
             fn_resp_parts: list[dict[str, Any]] = []
@@ -1387,17 +1404,27 @@ def canonical_history_to_gemini(
                 if btype == "text" and blk.get("text"):
                     text_parts.append({"text": str(blk["text"])})
                 elif btype == "image" and blk.get("data"):
-                    media_parts.append({"inlineData": {"mimeType": _sniff_image_mime(blk["data"], blk.get("mime_type", "image/jpeg")), "data": blk["data"]}})
+                    if include_images:
+                        media_parts.append({"inlineData": {"mimeType": _sniff_image_mime(blk["data"], blk.get("mime_type", "image/jpeg")), "data": blk["data"]}})
+                    else:
+                        text_parts.append({"text": "[User attached an image; omitted because this text-only model does not accept image input.]"})
                 elif btype == "tool_result":
                     resp_payload = dict(blk.get("result") or {}) if isinstance(blk.get("result"), dict) else {"value": blk.get("result")}
                     if blk.get("omitted_images_note"):
                         resp_payload["_vision_note"] = blk["omitted_images_note"]
-                    fr_obj: dict[str, Any] = {"name": blk["name"], "response": resp_payload}
-                    if blk.get("gemini_call_id"):
-                        fr_obj["id"] = str(blk["gemini_call_id"])
-                    fn_resp_parts.append({"functionResponse": fr_obj})
-                    for img_mime, img_b64 in blk.get("images") or []:
-                        media_parts.append({"inlineData": {"mimeType": _sniff_image_mime(img_b64, img_mime), "data": img_b64}})
+                    elif not include_images and blk.get("images"):
+                        resp_payload["_vision_note"] = "[Screenshot omitted because this text-only model does not accept image input.]"
+                    if prev_model_had_fc:
+                        fr_obj: dict[str, Any] = {"name": blk["name"], "response": resp_payload}
+                        if blk.get("gemini_call_id"):
+                            fr_obj["id"] = str(blk["gemini_call_id"])
+                        fn_resp_parts.append({"functionResponse": fr_obj})
+                    else:
+                        text_parts.append({"text": f"[Tool {blk.get('name')} result]: {json.dumps(resp_payload, ensure_ascii=False)}"})
+                    if include_images:
+                        for img_mime, img_b64 in blk.get("images") or []:
+                            media_parts.append({"inlineData": {"mimeType": _sniff_image_mime(img_b64, img_mime), "data": img_b64}})
+            prev_model_had_fc = False
             parts = fn_resp_parts + media_parts + text_parts
             if not parts:
                 parts = [{"text": "Continue."}]
@@ -1449,11 +1476,13 @@ def canonical_history_to_anthropic(
     active_model: str = "",
     thinking_enabled: bool = False,
     enable_context_cache: bool = False,
+    include_images: bool = True,
 ) -> list[dict[str, Any]]:
     """Serialize canonical history into strict Anthropic `messages` (preserving Claude thinking+signatures & tool_result images)."""
     pruned = prune_canonical_images(canonical_history, keep_recent=keep_recent_images)
     raw_msgs: list[dict[str, Any]] = []
     max_ant_img_b64 = 4_850_000
+    prev_assistant_tool_ids: set[str] = set()
     for msg in pruned:
         role = msg.get("role", "user")
         if role == "assistant":
@@ -1491,6 +1520,9 @@ def canonical_history_to_anthropic(
                         )
             if not content:
                 content = [{"type": "text", "text": "..."}]
+            prev_assistant_tool_ids = {
+                str(b["id"]) for b in content if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id")
+            }
             raw_msgs.append({"role": "assistant", "content": content})
         else:
             tool_result_blocks: list[dict[str, Any]] = []
@@ -1499,49 +1531,72 @@ def canonical_history_to_anthropic(
                 btype = blk.get("type")
                 if btype == "tool_result":
                     res_json = json.dumps(blk.get("result") or {}, ensure_ascii=False)
+                    tu_id = _sanitize_anthropic_tool_id(blk.get("tool_call_id") or blk.get("id"), str(blk["name"]))
                     imgs = blk.get("images") or []
-                    valid_imgs = [(m, d) for m, d in imgs if isinstance(d, str) and 0 < len(d) <= max_ant_img_b64]
-                    if valid_imgs or blk.get("omitted_images_note") or (imgs and not valid_imgs):
-                        tr_content: list[dict[str, Any]] = [{"type": "text", "text": res_json}]
+                    valid_imgs = (
+                        [(m, d) for m, d in imgs if isinstance(d, str) and 0 < len(d) <= max_ant_img_b64]
+                        if include_images
+                        else []
+                    )
+                    if tu_id in prev_assistant_tool_ids:
+                        if valid_imgs or blk.get("omitted_images_note") or (imgs and not valid_imgs):
+                            tr_content: list[dict[str, Any]] = [{"type": "text", "text": res_json}]
+                            for img_mime, img_b64 in valid_imgs:
+                                safe_mime = _sniff_image_mime(img_b64, img_mime)
+                                tr_content.append(
+                                    {
+                                        "type": "image",
+                                        "source": {"type": "base64", "media_type": safe_mime, "data": img_b64},
+                                    }
+                                )
+                            if blk.get("omitted_images_note"):
+                                tr_content.append({"type": "text", "text": blk["omitted_images_note"]})
+                            elif not include_images and imgs:
+                                tr_content.append({"type": "text", "text": "[Image omitted because this model does not accept vision input]"})
+                            elif imgs and not valid_imgs:
+                                tr_content.append({"type": "text", "text": "[Image exceeded 5MB inline vision cap; file was saved to project]"})
+                            tool_result_blocks.append(
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": tu_id,
+                                    "content": tr_content,
+                                }
+                            )
+                        else:
+                            tool_result_blocks.append(
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": tu_id,
+                                    "content": res_json,
+                                }
+                            )
+                    else:
+                        # Orphan tool_result after cross-provider truncation: inject safely as text + optional images
+                        other_blocks.append({"type": "text", "text": f"[Tool {blk.get('name')} result]: {res_json}"})
                         for img_mime, img_b64 in valid_imgs:
                             safe_mime = _sniff_image_mime(img_b64, img_mime)
-                            tr_content.append(
+                            other_blocks.append(
                                 {
                                     "type": "image",
                                     "source": {"type": "base64", "media_type": safe_mime, "data": img_b64},
                                 }
                             )
-                        if blk.get("omitted_images_note"):
-                            tr_content.append({"type": "text", "text": blk["omitted_images_note"]})
-                        elif imgs and not valid_imgs:
-                            tr_content.append({"type": "text", "text": "[Image exceeded 5MB inline vision cap; file was saved to project]"})
-                        tool_result_blocks.append(
-                            {
-                                "type": "tool_result",
-                                "tool_use_id": _sanitize_anthropic_tool_id(blk.get("tool_call_id") or blk.get("id"), str(blk["name"])),
-                                "content": tr_content,
-                            }
-                        )
-                    else:
-                        tool_result_blocks.append(
-                            {
-                                "type": "tool_result",
-                                "tool_use_id": _sanitize_anthropic_tool_id(blk.get("tool_call_id") or blk.get("id"), str(blk["name"])),
-                                "content": res_json,
-                            }
-                        )
                 elif btype == "image" and blk.get("data"):
-                    img_b64 = str(blk["data"])
-                    if len(img_b64) <= max_ant_img_b64:
-                        safe_mime = _sniff_image_mime(img_b64, str(blk.get("mime_type") or "image/jpeg"))
-                        other_blocks.append(
-                            {
-                                "type": "image",
-                                "source": {"type": "base64", "media_type": safe_mime, "data": img_b64},
-                            }
-                        )
+                    if include_images:
+                        img_b64 = str(blk["data"])
+                        if len(img_b64) <= max_ant_img_b64:
+                            safe_mime = _sniff_image_mime(img_b64, str(blk.get("mime_type") or "image/jpeg"))
+                            other_blocks.append(
+                                {
+                                    "type": "image",
+                                    "source": {"type": "base64", "media_type": safe_mime, "data": img_b64},
+                                }
+                            )
+                    else:
+                        other_blocks.append({"type": "text", "text": "[User attached an image; omitted because this model does not accept image input.]"})
                 elif btype == "text" and str(blk.get("text") or "").strip():
                     other_blocks.append({"type": "text", "text": str(blk["text"])})
+            prev_assistant_tool_ids = set()
             content = tool_result_blocks + other_blocks
             if not content:
                 content = [{"type": "text", "text": "Continue."}]
@@ -1577,6 +1632,7 @@ def canonical_history_to_openai(
     *,
     active_model: str = "",
     include_reasoning: bool = True,
+    include_images: bool = True,
 ) -> list[dict[str, Any]]:
     """Serialize canonical multi-provider history into OpenAI Responses API `input` items.
 
@@ -1669,9 +1725,13 @@ def canonical_history_to_openai(
                     cid = _sanitize_tool_id(blk.get("tool_call_id") or blk.get("id"), str(blk.get("name") or "tool"), prefix="call_")
                     res_json = json.dumps(blk.get("result") or {}, ensure_ascii=False)
                     imgs = blk.get("images") or []
-                    valid_imgs = [(m, d) for m, d in imgs if isinstance(d, str) and 0 < len(d) <= max_oai_img_b64]
+                    valid_imgs = (
+                        [(m, d) for m, d in imgs if isinstance(d, str) and 0 < len(d) <= max_oai_img_b64]
+                        if include_images
+                        else []
+                    )
                     if cid in emitted_call_ids:
-                        if valid_imgs or blk.get("omitted_images_note"):
+                        if valid_imgs or blk.get("omitted_images_note") or (not include_images and imgs):
                             out_parts: list[dict[str, Any]] = [{"type": "input_text", "text": res_json}]
                             for img_mime, img_b64 in valid_imgs:
                                 safe_mime = _sniff_image_mime(img_b64, img_mime)
@@ -1684,6 +1744,8 @@ def canonical_history_to_openai(
                                 )
                             if blk.get("omitted_images_note"):
                                 out_parts.append({"type": "input_text", "text": blk["omitted_images_note"]})
+                            elif not include_images and imgs:
+                                out_parts.append({"type": "input_text", "text": "[Screenshot omitted because this text-only model does not accept image input.]"})
                             items.append({"type": "function_call_output", "call_id": cid, "output": out_parts})
                         else:
                             items.append({"type": "function_call_output", "call_id": cid, "output": res_json})
@@ -1696,16 +1758,19 @@ def canonical_history_to_openai(
                 elif btype == "text" and str(blk.get("text") or "").strip():
                     user_content.append({"type": "input_text", "text": str(blk["text"])})
                 elif btype == "image" and blk.get("data"):
-                    img_b64 = str(blk["data"])
-                    if len(img_b64) <= max_oai_img_b64:
-                        safe_mime = _sniff_image_mime(img_b64, str(blk.get("mime_type") or "image/jpeg"))
-                        user_content.append(
-                            {
-                                "type": "input_image",
-                                "detail": "auto",
-                                "image_url": f"data:{safe_mime};base64,{img_b64}",
-                            }
-                        )
+                    if include_images:
+                        img_b64 = str(blk["data"])
+                        if len(img_b64) <= max_oai_img_b64:
+                            safe_mime = _sniff_image_mime(img_b64, str(blk.get("mime_type") or "image/jpeg"))
+                            user_content.append(
+                                {
+                                    "type": "input_image",
+                                    "detail": "auto",
+                                    "image_url": f"data:{safe_mime};base64,{img_b64}",
+                                }
+                            )
+                    else:
+                        user_content.append({"type": "input_text", "text": "[User attached an image; omitted because this text-only model does not accept image input.]"})
             if user_content:
                 items.append({"role": "user", "content": user_content})
 
@@ -1732,9 +1797,9 @@ def get_connected_providers_map(user: dict[str, Any]) -> dict[str, bool]:
 def resolve_user_provider_key(
     user: dict[str, Any],
     provider: str,
-    decrypt_fn: Callable[[str, str], str],
+    decrypt_fn: Callable[..., str],
 ) -> str | None:
-    """Decrypt the user's BYOK key for a specific provider, supporting both legacy Gemini field and provider_keys map."""
+    """Decrypt the user's BYOK key for a specific provider (passing provider context for v3 AAD verification)."""
     p = (provider or "gemini").lower()
     provider_keys = user.get("provider_keys") if isinstance(user.get("provider_keys"), dict) else {}
     slot = provider_keys.get(p) if isinstance(provider_keys.get(p), dict) else None
@@ -1745,7 +1810,11 @@ def resolve_user_provider_key(
     if not ciphertext:
         return None
     try:
-        return decrypt_fn(str(ciphertext), str(user["id"]))
+        try:
+            return decrypt_fn(str(ciphertext), str(user["id"]), p)
+        except TypeError:
+            # Backwards-compatible fallback for custom 2-arg decrypt callbacks in tests
+            return decrypt_fn(str(ciphertext), str(user["id"]))
     except Exception:
         return None
 

@@ -592,6 +592,7 @@ export default function PlayGamePage({
               <a href="/" onClick={(e) => { e.preventDefault(); setPage('home') }}>Studio Home</a>
               <a href="/arcade" onClick={(e) => { e.preventDefault(); setPage('arcade') }}>Community Arcade</a>
               <a href="/templates" onClick={(e) => { e.preventDefault(); setPage('templates') }}>Starter Templates</a>
+              <a href="/docs" onClick={(e) => { e.preventDefault(); setPage('docs') }}>Documentation</a>
             </div>
 
             <div className="lp-footer-col">

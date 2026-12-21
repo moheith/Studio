@@ -147,9 +147,14 @@ export function inferModelProvider(modelId: string, explicitProvider?: string): 
   const exp = (explicitProvider || '').trim().toLowerCase()
   if (exp === 'gemini' || exp === 'anthropic' || exp === 'openai') return exp
   const low = (modelId || '').trim().toLowerCase().replace(/^models\//, '')
-  if (low.startsWith('anthropic:') || low.startsWith('claude-')) return 'anthropic'
+  if (low === 'anthropic' || low === 'claude' || low.startsWith('anthropic:') || low.startsWith('claude:') || low.startsWith('claude-')) return 'anthropic'
   if (
+    low === 'openai' ||
+    low === 'gpt' ||
+    low === 'chatgpt' ||
     low.startsWith('openai:') ||
+    low.startsWith('gpt:') ||
+    low.startsWith('chatgpt:') ||
     low.startsWith('gpt-') ||
     low.startsWith('chatgpt-') ||
     low === 'chat-latest' ||
